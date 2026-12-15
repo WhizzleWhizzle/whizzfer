@@ -1,19 +1,63 @@
 """Request checks shared by the engine server and the UI server (both listen on 127.0.0.1 only)."""
+from urllib.parse import urlsplit
+
+LOOPBACK = ("127.0.0.1", "localhost", "[::1]")
 
 
-def local_request_ok(handler, port, allowed_origins=()):
+def split_host(value):
+    """'Name:8093' -> ('name', '8093'); '[::1]:80' -> ('[::1]', '80'); no port -> ('name', '')"""
+    v = (value or "").strip().lower()
+    if v.startswith("["):
+        end = v.find("]")
+        if end < 0:
+            return v, ""
+        rest = v[end + 1:]
+        return v[:end + 1], rest[1:] if rest.startswith(":") else ""
+    name, _, port = v.partition(":")
+    return name.rstrip("."), port
+
+
+def local_request_ok(handler, port, allowed_hosts=()):
     """None if the request may proceed, else an error message.
 
     Blocks other web pages from driving a local server through the user's browser: the Host header must name this
-    machine (defeats DNS rebinding), a browser Origin must be this server (or an allowed one), and POST bodies must be
-    JSON (a cross-site form cannot send that without a CORS preflight, which these servers never answer)."""
-    host = (handler.headers.get("Host") or "").lower()
-    if host not in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"):
-        return "requests must address 127.0.0.1 or localhost"
+    machine (defeats DNS rebinding), a browser Origin must be this server, and POST bodies must be JSON (a cross-site
+    form cannot send that without a CORS preflight, which these servers never answer).
+
+    allowed_hosts (the allowed_hosts setting, lower case, no ports) are further names the request may address, for a
+    reverse proxy on another port that keeps the Host header, such as `tailscale serve`: any port and scheme.
+
+    A refused request's body is read and dropped here: left unread, it would be taken as the start of the next request
+    on a kept-alive connection (a reverse proxy reuses its connections for other clients' requests)."""
+    bad = _refusal(handler, port, allowed_hosts)
+    if bad:
+        _drain(handler)
+    return bad
+
+
+def _drain(handler, limit=1 << 20):
+    try:
+        n = int(handler.headers.get("Content-Length") or 0)
+    except ValueError:
+        n = -1
+    if 0 <= n <= limit and "chunked" not in (handler.headers.get("Transfer-Encoding") or "").lower():
+        if n:
+            handler.rfile.read(n)
+    else:
+        handler.close_connection = True  # too large or not delimited: end the connection after the reply
+
+
+def _refusal(handler, port, allowed_hosts):
+    host, hport = split_host(handler.headers.get("Host"))
+    if not ((host in LOOPBACK and hport == str(port)) or host in allowed_hosts):
+        return "requests must address 127.0.0.1 or localhost (or a name in the allowed_hosts setting)"
     origin = handler.headers.get("Origin")
-    if origin and origin.lower() not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}",
-                                         *(o.lower() for o in allowed_origins)}:
-        return "requests from other web pages are not accepted"
+    if origin:
+        u = urlsplit(origin.strip().lower())
+        ohost, oport = split_host(u.netloc)
+        if not ((u.scheme == "http" and ohost in ("127.0.0.1", "localhost") and oport == str(port)) or
+                (u.scheme in ("http", "https") and ohost in allowed_hosts)):
+            return "requests from other web pages are not accepted"
     if handler.command == "POST":
         ctype = (handler.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype != "application/json":

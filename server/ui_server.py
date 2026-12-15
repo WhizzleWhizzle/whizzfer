@@ -360,6 +360,8 @@ def setup_report(values):
     r = {"files": {}, "platform": platform.platform(), "python": sys.version.split()[0]}
     r["files"]["model"] = file_info(values["model"], gguf=True)
     r["files"]["ngram"] = file_info(values["ngram"], gguf=True)
+    if values.get("mmproj"):
+        r["files"]["mmproj"] = file_info(values["mmproj"], gguf=True)
     td = cfg.abspath(values["tokenizer"])
     miss = [f for f in ("tokenizer.json", "chat_template.jinja") if not td or not os.path.exists(os.path.join(td, f))]
     r["files"]["tokenizer"] = {"path": td, "ok": bool(td) and not miss,
@@ -368,7 +370,7 @@ def setup_report(values):
     if dll["ok"]:
         ex = set(pe_exports(dll["path"])) if WIN else set()
         dll["features"] = {"drafting_switch": "mdl_spec_set" in ex, "long_context_options": "mdl_create4" in ex,
-                           "all_settings": "mdl_create_kv" in ex}
+                           "all_settings": "mdl_create_kv" in ex, "vision": "mdl_prefill_mm" in ex}
     r["files"]["engine_dll"] = dll
     r["files"]["engine_exe"] = file_info(values["engine_exe"])
     # GPUs
@@ -424,6 +426,34 @@ def setup_report(values):
     return r
 
 
+def repo_info():
+    """commit and public repository URL of this checkout (read from .git, no git needed); for the run card"""
+    info = {"commit": None, "repo_url": None}
+    g = os.path.join(ROOT, ".git")
+    try:
+        head = open(os.path.join(g, "HEAD"), encoding="utf-8").read().strip()
+        if head.startswith("ref: "):
+            ref = head[5:]
+            p = os.path.join(g, *ref.split("/"))
+            if os.path.exists(p):
+                info["commit"] = open(p, encoding="utf-8").read().strip()
+            elif os.path.exists(os.path.join(g, "packed-refs")):
+                for ln in open(os.path.join(g, "packed-refs"), encoding="utf-8"):
+                    if ln.strip().endswith(" " + ref):
+                        info["commit"] = ln.split()[0]
+        else:
+            info["commit"] = head
+        m = re.search(r'\[remote "origin"\][^\[]*?url\s*=\s*(\S+)', open(os.path.join(g, "config"), encoding="utf-8").read())
+        if m:
+            url = m.group(1)
+            url = re.sub(r"^git@([^:]+):", r"https://\1/", url)
+            url = re.sub(r"\.git$", "", re.sub(r"https://[^@/]+@", "https://", url))
+            info["repo_url"] = url if url.startswith("https://") else None
+    except OSError:
+        pass
+    return info
+
+
 def find_files(root, max_depth=3, limit=300):
     """GGUF files and tokenizer folders under root"""
     root = os.path.abspath(os.path.expanduser(root))
@@ -452,7 +482,7 @@ def find_files(root, max_depth=3, limit=300):
 
 
 # ------------------------------------------------------------------ HTTP
-def make_handler(eng, sampler, runner, ui_port):
+def make_handler(eng, sampler, runner, ui_port, hosts=()):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -479,7 +509,7 @@ def make_handler(eng, sampler, runner, ui_port):
             return self.rfile.read(n) if n else b""
 
         def _guard(self):
-            bad = local_request_ok(self, ui_port)
+            bad = local_request_ok(self, ui_port, hosts)
             if bad:
                 self._err(403, bad)
                 return False
@@ -517,7 +547,7 @@ def make_handler(eng, sampler, runner, ui_port):
             if p == "/api/schema":
                 return self._json(200, {"groups": cfg.GROUPS, "settings": [s.schema() for s in cfg.SETTINGS],
                                         "modes": cfg.DRAFT_MODES, "presets": cfg.PRESETS,
-                                        "config_path": cfg.CONFIG_PATH})
+                                        "config_path": cfg.CONFIG_PATH, "repo": repo_info()})
             if p == "/api/config":
                 try:
                     saved, err = cfg.load_config(), None
@@ -694,9 +724,13 @@ def main():
             print("could not start the engine:", e, flush=True)
     elif not ready:
         print("model files or the engine build are not set up yet: open the Setup page", flush=True)
-    srv = ThreadingHTTPServer(("127.0.0.1", ui_port), make_handler(eng, sampler, runner, ui_port))
+    hosts = cfg.allowed_hosts(v)  # resolve() already validated the value
+    srv = ThreadingHTTPServer(("127.0.0.1", ui_port), make_handler(eng, sampler, runner, ui_port, hosts))
     url = f"http://127.0.0.1:{ui_port}/"
     print(f"modelator UI on {url} (engine API on http://127.0.0.1:{eng.port}/v1); Ctrl+C stops both", flush=True)
+    if hosts:
+        print("also answering to " + ", ".join(hosts) + " (allowed_hosts, through a reverse proxy such as "
+              "tailscale serve); the API is under /v1 there", flush=True)
     if a.open:
         if WIN:
             os.startfile(url)

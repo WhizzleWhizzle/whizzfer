@@ -1,0 +1,37 @@
+# The Dec 7 ("1207") MTP head vs the old one on prose, conv and code. The new head is in a patched copy of the model
+# file (Unsloth's MTP/graft_mtp.py, only blk.40 changed); MODELATOR_MODEL stays the old file. Same log as
+# basalt.queue, so report.py checks every run's tokens against the plain runs there (main weights are unchanged, so
+# the new head must give the same tokens).
+# MTP1207_GGUF stands for that patched shard 1: put its path in place of it before running.
+#   powershell -File bench\mtp\queue.ps1 -Queue bench\basalt\mtp1207.queue -Log bench\basalt\runs\basalt.log -IdleMinutes 1 -RunMaxMinutes 10 -GpuOnly
+@exe build_dev\modelator.exe
+# ---- checks: verify passes == single steps bit for bit, drafting == plain greedy, with the new head
+!--trunk MTP1207_GGUF --tokens-file bench\basalt\prose.ids --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643 --spec-test 200
+!--trunk MTP1207_GGUF --tokens-file bench\basalt\code.ids --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643 --spec-test 200
+# ---- the default drafting (confidence 0.7/0.4, up to 2) with the new head; code with the old head (and plain code)
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+# ---- confidence up to 3 (new head; old head on code; old conv/prose ran earlier today)
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+# ---- fixed 3 drafts, both heads (how often drafts 2 and 3 are kept)
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--trunk MTP1207_GGUF --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+# ---- the 8-token verify build with the new head: confidence up to 7, fixed 5
+@exe build_ntv8\modelator.exe
+!--trunk MTP1207_GGUF --split 25 --tokens-file bench\basalt\prose.ids --spec 7 --spec-p 0 --spec-pv 0 --draft-vocab 151643 --spec-test 200
+--trunk MTP1207_GGUF --split 25 --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 7 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--trunk MTP1207_GGUF --split 25 --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --spec 7 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--trunk MTP1207_GGUF --split 25 --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 7 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--trunk MTP1207_GGUF --split 25 --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 5 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--trunk MTP1207_GGUF --split 25 --chunked --stop-eos --repeat 2 --tokens-file bench\basalt\code.ids --gen 1200 --spec 5 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+@ps .venv\Scripts\python.exe -I bench\basalt\report.py bench\basalt\runs\basalt.log --out bench\basalt\runs

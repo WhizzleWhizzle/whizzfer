@@ -27,6 +27,36 @@ DEVI int ld_b4(const uint8_t* p) { return *(const int*)p; }
 
 DEVI int dp4a(int a, int b, int c) { return __dp4a(a, b, c); }
 
+// ---------------------------------------------------------------- async copies and programmatic dependent launch
+// cp.async (sm_80+): 16 bytes global -> shared without registers; both addresses 16-byte aligned.
+DEVI void cp_async16(void* smem, const void* gmem) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(s), "l"(gmem) : "memory");
+}
+DEVI void cp_async_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+DEVI void cp_async_wait_all() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+// Programmatic dependent launch (sm_90+; no-ops below, and when the kernel was launched without the attribute).
+// pdl_trigger: the next kernel, if launched with programmatic stream serialization, may start now.
+// pdl_wait: blocks until the previous kernel has finished and its writes are visible. A kernel launched with the
+// attribute must call it (in every block) before reading anything an earlier kernel wrote.
+// 4 consecutive router weights as floats: F32, or BF16 (exact: the high half of the F32 bits)
+DEVI float4 ld_w4(const float* w) { return *(const float4*)w; }
+DEVI float4 ld_w4(const uint16_t* w) {
+    const uint2 u = *(const uint2*)w;
+    return make_float4(__uint_as_float(u.x << 16), __uint_as_float(u.x & 0xffff0000u), __uint_as_float(u.y << 16),
+                       __uint_as_float(u.y & 0xffff0000u));
+}
+DEVI void pdl_trigger() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+DEVI void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
 // ---------------------------------------------------------------- per-type item dot products
 // xq: 8 ints (32 int8 activations), xd: activation scale, xs: sum of the original activations.
 
@@ -158,8 +188,26 @@ DEVI float dot_iq4_xs(const uint8_t* row, int item, const int* xq, float xd, flo
     return __fmul_rn(d * (float)(ls - 32) * xd, (float)s);
 }
 
+// Q4_0: 18-byte block {half d; uint8 qs[16]}, weight i = d * (nibble - 8), low nibbles = weights 0..15. Only the
+// draft-only copy of the LM head uses it (drafts need no exactness).
+DEVI float dot_q4_0(const uint8_t* row, int item, const int* xq, float xd, float xs) {
+    const uint8_t* b = row + item * 18;
+    const float d = h2f(b);
+    int s = 0, sx = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int v = ld_b2(b + 2 + 4 * i);
+        s = dp4a(v & 0x0F0F0F0F, xq[i], s);
+        s = dp4a((v >> 4) & 0x0F0F0F0F, xq[i + 4], s);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sx = dp4a(0x01010101, xq[i], sx);
+    return d * xd * (float)(s - 8 * sx);
+}
+
 // item size in weights is always 32; items per superblock row unit:
 template <int T> struct QInfo;
+template <> struct QInfo<2>  { static constexpr int bytes_per_32 = 18; };    // Q4_0
 template <> struct QInfo<8>  { static constexpr int bytes_per_32 = 34; };    // Q8_0
 template <> struct QInfo<12> { static constexpr int bytes_per_32 = 18; };    // Q4_K (144/8)
 template <> struct QInfo<13> { static constexpr int bytes_per_32 = 22; };    // Q5_K
@@ -168,7 +216,8 @@ template <> struct QInfo<23> { static constexpr int bytes_per_32 = 17; };    // 
 
 template <int T>
 DEVI float dot_item(const uint8_t* row, int item, const int* xq, float xd, float xs) {
-    if constexpr (T == 8) return dot_q8_0(row, item, xq, xd, xs);
+    if constexpr (T == 2) return dot_q4_0(row, item, xq, xd, xs);
+    else if constexpr (T == 8) return dot_q8_0(row, item, xq, xd, xs);
     else if constexpr (T == 12) return dot_q4_k(row, item, xq, xd, xs);
     else if constexpr (T == 13) return dot_q5_k(row, item, xq, xd, xs);
     else if constexpr (T == 14) return dot_q6_k(row, item, xq, xd, xs);
@@ -195,8 +244,13 @@ DEVI float group_sum(float v) {  // sum within aligned groups of W lanes
 }
 
 // Quantize one 32-value block held one value per lane: returns this lane's int8 in q, and d, s for the block.
+// the largest |x| of a warp: non-negative floats order like their bit patterns, so one redux.sync integer max gives
+// exactly warp_max(fabsf(x)) for finite values (sm_80+)
+DEVI float warp_amax(float x) {
+    return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(fabsf(x))));
+}
 DEVI void quant_block_warp(float x, int8_t& q, float& d, float& s) {
-    float amax = warp_max(fabsf(x));
+    float amax = warp_amax(x);
     s = warp_sum(x);
     d = amax / 127.f;
     q = (int8_t)(amax == 0.f ? 0 : __float2int_rn(x / d));

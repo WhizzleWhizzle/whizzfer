@@ -2,6 +2,8 @@
 build/
 build_*/
 build_dev_log.txt
+build_*_log.txt
+bench/hillclimb/*.exe
 *.obj
 *.exp
 *.lib

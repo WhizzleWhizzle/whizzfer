@@ -1,0 +1,20 @@
+{
+ "plain": {
+  "prose": "774e2c41a6c1",
+  "code": "5fe42de52f40",
+  "conv": "3664ec2aa029"
+ },
+ "selftest": {
+  "lo": 5.14e-05,
+  "mixed": 2.81e-05,
+  "qkv-gemm": 0.000772,
+  "lm_head Q6_K gemm": 1.12e-07,
+  "gdn_in Q5_K gemm": 1.59e-07,
+  "MoE update": 0.00534,
+  "MMQ lm_head Q6_K": 2.5e-07,
+  "MMQ gdn_in Q5_K": 2.71e-07,
+  "MMQ MoE update": 0.00538
+ },
+ "multiturn_sha1": "bfbcdeff1b1d",
+ "from": "build_hc"
+}

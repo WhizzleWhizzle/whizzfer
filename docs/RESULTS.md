@@ -95,6 +95,20 @@ layers 22%, DeltaNet 19%, attention 17%, local MoE 11%, QSA block selection 9%, 
   index-ordered QSA selection); those changes alter results at the last-bit level and were not re-measured. The
   self-test gives the same numbers as before, and the trunk's next token agrees with the NumPy reference 95-96% before
   and after. The 2026-12-06 figures in [Long contexts](#long-contexts) are from the current code.
+- **Images** (2026-12-15, `mmproj-BF16.gguf`; test images and prompts in `bench/vision/`):
+  - The CUDA vision encoder against the NumPy reference (`ref_impl/vision_ref.py --dll`, fp32): relative RMS error
+    0.0014, worst row cosine 0.9995 (192- and 640-token images). With BF16 instead of FP16 activations it was 0.0097
+    / 0.983, which moved a near-tied first reply token.
+  - The NumPy reference against llama.cpp b13002's encoder (`llama-mtmd-debug`, its checkerboard and rainbow test
+    patterns, 4 and 36 tokens): the printed values agree to about 0.002.
+  - The language model on image prompts against llama.cpp (60 teacher-forced tokens of its greedy reply, top-20 KL /
+    top-1 agreement): one image 0.011 / 97%, a screenshot 0.028 / 95%, two images 0.033 / 95%, an image after 3.3K
+    tokens of text 0.022 / 98%. The text prompts of the same run: 0.011-0.051 / 92-98%.
+  - Text-only replies are unchanged by the vision code (identical to the build before it). Image replies are the same
+    with drafting on and off, and adding an image to a cached conversation gives the same logits as sending the whole
+    conversation at once.
+  - Encoding speed on the RTX 3070: 51 ms for 192 tokens and 202 ms for 640 with the weights resident; 144 / 221 ms
+    with them streamed from RAM, which is what fits next to the default settings.
 
 ## MTP drafting
 

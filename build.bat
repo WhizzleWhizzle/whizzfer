@@ -8,6 +8,8 @@ REM   OUTDIR      output folder (default build)
 REM   CUDA_ARCH   GPU architectures, e.g. "86 89 120" (default "86 120": RTX 30xx and RTX 50xx; 89 = RTX 40xx,
 REM               80/90 = A100/H100; only 86 and 120 have been tested)
 REM   VCVARS      full path of vcvars64.bat, if vswhere cannot find it
+REM Each source is compiled once into %OUTDIR%\obj (the exe and the DLL share engine.cu, by far the slowest), with the
+REM GPU architectures compiled in parallel (nvcc --threads 0); then both are linked from the objects.
 setlocal enabledelayedexpansion
 cd /d %~dp0
 
@@ -34,7 +36,18 @@ for %%a in (%CUDA_ARCH%) do set ARCH=!ARCH! -gencode arch=compute_%%a,code=sm_%%
 set OPT=-O3 -lineinfo
 if "%1"=="debug" set OPT=-O0 -G
 set COMMON=%OPT% -std=c++17 -Xcompiler "/O2 /EHsc /MD" %ARCH% -Isrc -diag-suppress 550
+set OBJ=%OUTDIR%\obj
+if not exist %OBJ% mkdir %OBJ%
 echo building into %OUTDIR% for sm %CUDA_ARCH%
-if not "%2"=="dll" nvcc %COMMON% src\main.cu src\engine.cu src\gguf.cpp src\sysutil.cpp -o %OUTDIR%\modelator.exe -lcudart_static || exit /b 1
-if not "%2"=="exe" nvcc %COMMON% -shared src\capi.cu src\engine.cu src\gguf.cpp src\sysutil.cpp -o %OUTDIR%\modelator.dll -lcudart_static || exit /b 1
+set SRCS=src\engine.cu src\vision.cu src\gguf.cpp src\sysutil.cpp
+if not "%2"=="dll" set SRCS=!SRCS! src\main.cu
+if not "%2"=="exe" set SRCS=!SRCS! src\capi.cu
+for %%f in (%SRCS%) do (
+  echo compiling %%f
+  nvcc %COMMON% --threads 0 -c %%f -o %OBJ%\%%~nf.obj || exit /b 1
+)
+set SHARED=%OBJ%\engine.obj %OBJ%\vision.obj %OBJ%\gguf.obj %OBJ%\sysutil.obj
+if not "%2"=="dll" nvcc %COMMON% %OBJ%\main.obj %SHARED% -o %OUTDIR%\modelator.exe -lcudart_static || exit /b 1
+if not "%2"=="exe" nvcc %COMMON% -shared %OBJ%\capi.obj %SHARED% -o %OUTDIR%\modelator.dll -lcudart_static || exit /b 1
+echo built %OUTDIR%
 endlocal

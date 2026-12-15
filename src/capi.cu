@@ -1,5 +1,6 @@
 // C API for the Python server (ctypes).
 #include "engine.h"
+#include "vision.h"
 
 #include <cstdio>
 #include <exception>
@@ -12,13 +13,16 @@ static std::string g_err;  // the last create error (mdl_last_error)
 
 extern "C" {
 
-// API version: 5 = mdl_create_kv, mdl_last_error, mdl_version
-__declspec(dllexport) int mdl_version() { return 5; }
+// API version: 5 = mdl_create_kv, mdl_last_error, mdl_version; 6 = mdl_sample_set; 7 = the draft_ids key;
+// 8 = images: the mmproj key, mdl_vision_cell, mdl_encode_image, mdl_prefill_mm, mdl_vision_* (encoder alone)
+__declspec(dllexport) int mdl_version() { return 8; }
 __declspec(dllexport) const char* mdl_last_error() { return g_err.c_str(); }
 
 // Creates the engine from "key=value" lines (unknown keys are an error). Keys: model, ngram, ctx, split, graphs,
-// gpu0, gpu1, prefill_chunk, mtp (load the MTP head), spec_k (most drafts a step, 1..3), draft_vocab, p_draft,
-// p_verify, spec_cond, dedup, hot_list, hot_mb, kv8, pool16, verbose. Booleans: 0/1. Null on failure (mdl_last_error).
+// gpu0, gpu1, prefill_chunk, mtp (load the MTP head), spec_k (most drafts a step, 1..7), draft_vocab, p_draft,
+// p_verify, spec_cond, dedup, hot_list, hot_mb, kv8, pool16, verbose, draft_ids (a file of token ids: the drafts score
+// those, at most draft_vocab of them; version >= 7), mmproj (the vision encoder GGUF; version >= 8). Booleans: 0/1.
+// Null on failure (mdl_last_error).
 __declspec(dllexport) void* mdl_create_kv(const char* text) {
     try {
         EngineConfig c;
@@ -44,6 +48,7 @@ __declspec(dllexport) void* mdl_create_kv(const char* text) {
             else if (k == "mtp") c.mtp = B();
             else if (k == "spec_k") c.spec_k = I();
             else if (k == "draft_vocab") c.draft_vocab = I();
+            else if (k == "draft_ids") c.draft_ids = v;
             else if (k == "p_draft") c.spec_p_draft = F();
             else if (k == "p_verify") c.spec_p_verify = F();
             else if (k == "spec_cond") c.spec_cond = B();
@@ -53,6 +58,7 @@ __declspec(dllexport) void* mdl_create_kv(const char* text) {
             else if (k == "kv8") c.kv8 = B();
             else if (k == "pool16") c.pool16 = B();
             else if (k == "verbose") c.verbose = B();
+            else if (k == "mmproj") c.mmproj = v;
             else throw std::runtime_error("unknown setting: " + k);
         }
         if (c.trunk_path.empty() || c.engram_path.empty()) throw std::runtime_error("model and ngram paths are needed");
@@ -169,10 +175,16 @@ __declspec(dllexport) void mdl_spec_begin(void* h, int next) { ((Engine*)h)->spe
 __declspec(dllexport) int mdl_spec_step(void* h, int* out) {
     try { return ((Engine*)h)->spec_step(out); } catch (const std::exception& e) { fprintf(stderr, "mdl_spec_step: %s\n", e.what()); return -1; }
 }
+// sampling for the next prefill / steps (temperature 0: greedy; top_p 1 and top_k 0: off); 0 on success, -1 on error.
+// Exact and the same tokens with or without drafting; the same seed, prompt and settings give the same output.
+__declspec(dllexport) int mdl_sample_set(void* h, float temperature, float top_p, int top_k, unsigned long long seed) {
+    try { ((Engine*)h)->set_sampling(temperature, top_p, top_k, seed); return 0; }
+    catch (const std::exception& e) { fprintf(stderr, "mdl_sample_set: %s\n", e.what()); g_err = e.what(); return -1; }
+}
 __declspec(dllexport) double mdl_spec_accept_rate(void* h) { return ((Engine*)h)->spec_accept_rate(); }
 __declspec(dllexport) void mdl_reset(void* h) { ((Engine*)h)->reset(); }
 __declspec(dllexport) int mdl_position(void* h) { return ((Engine*)h)->position(); }
-// feeds n tokens, returns the greedy next token (or -1 on error)
+// feeds n tokens, returns the next token (greedy or sampled; -1 on error)
 __declspec(dllexport) int mdl_feed(void* h, const int* tokens, int n) {
     try {
         int nxt = -1;
@@ -193,6 +205,36 @@ __declspec(dllexport) int mdl_launch(void* h, int token) {
 __declspec(dllexport) int mdl_wait(void* h) {
     try { return ((Engine*)h)->step_wait(nullptr); } catch (const std::exception& e) { fprintf(stderr, "mdl_wait: %s\n", e.what()); return -1; }
 }
+// ---- images (version 8)
+// pixels per side of one image token (32), or 0 when no vision encoder is loaded
+__declspec(dllexport) int mdl_vision_cell(void* h) { return ((Engine*)h)->vision_cell(); }
+// rgb: H x W x 3 bytes (sides multiples of mdl_vision_cell); out: (H / 32) * (W / 32) x 2048 floats. 0, or -1 (mdl_last_error)
+__declspec(dllexport) int mdl_encode_image(void* h, const unsigned char* rgb, int H, int W, float* out) {
+    try { ((Engine*)h)->encode_image(rgb, H, W, out); return 0; }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_encode_image: %s\n", e.what()); return -1; }
+}
+// a prompt holding images (Engine::prefill_mm): img = n_img triples (first token index, rows, cols); emb = their
+// embeddings in order. Returns the next token, or -1 (mdl_last_error)
+__declspec(dllexport) int mdl_prefill_mm(void* h, const int* tokens, int n, const float* emb, const int* img, int n_img) {
+    try { return ((Engine*)h)->prefill_mm(tokens, n, emb, img, n_img); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_prefill_mm: %s\n", e.what()); return -1; }
+}
+// the 248320 logits of the last position fed (after mdl_prefill / mdl_prefill_mm / mdl_feed)
+__declspec(dllexport) int mdl_read_logits(void* h, float* out) {
+    try { ((Engine*)h)->read_logits(out); return 0; }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_read_logits: %s\n", e.what()); return -1; }
+}
+// the encoder alone (tests): loads it on CUDA device dev; null on failure (mdl_last_error)
+__declspec(dllexport) void* mdl_vision_create(const char* path, int dev) {
+    try { g_err.clear(); return new VisionEncoder(path, std::vector<int>{dev}, 256, true); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_vision_create: %s\n", e.what()); return nullptr; }
+}
+__declspec(dllexport) int mdl_vision_encode(void* v, const unsigned char* rgb, int H, int W, float* out) {
+    try { ((VisionEncoder*)v)->encode(rgb, H, W, out); return 0; }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_vision_encode: %s\n", e.what()); return -1; }
+}
+__declspec(dllexport) void mdl_vision_destroy(void* v) { delete (VisionEncoder*)v; }
+
 __declspec(dllexport) int mdl_step_logits(void* h, int token, float* logits) {
     try {
         return ((Engine*)h)->step(token, logits);

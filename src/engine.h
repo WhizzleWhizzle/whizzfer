@@ -15,8 +15,10 @@ struct EngineConfig {
     int prefill_chunk = 1024;    // tokens per prefill chunk (max TMAX)
     bool verbose = true;
     bool mtp = false;            // load the MTP head (blk.40) for speculative decoding
-    int spec_k = 2;              // drafts per speculative step (1..3): the most drafts a step may use
+    int spec_k = 2;              // drafts per speculative step (1..7, NTV - 1): the most drafts a step may use
     int draft_vocab = 0;         // MTP logits over the first N token ids only (0: all)
+    std::string draft_ids;       // file of token ids (text): the drafts score these, in this order (the first
+                                 // draft_vocab of them if draft_vocab > 0) instead of the first ids
     // confidence-based draft length (chain confidence after draft j = product of the drafts' softmax probabilities):
     float spec_p_draft = 0.f;    // compute draft j+1 only while the chain after draft j >= this (0: always spec_k drafts)
     float spec_p_verify = 0.f;   // verify draft j only while the chain after draft j >= this (0: every computed draft)
@@ -24,7 +26,8 @@ struct EngineConfig {
                                  // all spec_k and drop them afterwards (same tokens and pass lengths, for checking)
     // MoE kernels: 0 = per-token kernels (the verified ones); 1 = one read of each expert for all tokens of a pass that
     // route to it, gate/up and down, in decode and verify (needed for hot experts; other summation grouping than 0);
-    // 2 = only the verify passes' gate/up deduplicated (same arithmetic as 0, so decode output is unchanged)
+    // 2 = only the verify passes' gate/up deduplicated (same arithmetic as 0, so decode output is unchanged);
+    // 3 = as 2 on the second GPU only (its small L2 cannot serve a pass's repeated experts; the main GPU's can)
     int moe_dedup = 0;
     // hot experts: copies of the most used routed experts of the 3070's layers on the 5070 Ti (that card computes
     // them, the 3070 the rest). hot_path: list "layer expert count" (most used first, from --route-stats); hot_mb: budget
@@ -35,6 +38,8 @@ struct EngineConfig {
     // Both off = the verified path. Either on also sizes the GPU split with every per-token buffer counted.
     bool kv8 = false;
     bool pool16 = false;
+    // images: the vision encoder (llama.cpp mmproj GGUF of this model); empty: text only
+    std::string mmproj;
 };
 
 struct StepTimings {
@@ -48,17 +53,28 @@ public:
 
     // Reset the sequence state (KV cache, recurrent state, histories).
     void reset();
-    // Feed one token at position pos (must be the next position). Returns the greedy next token.
+    // Feed one token at position pos (must be the next position). Returns the next token (greedy, or sampled: set_sampling).
     // If logits != nullptr, copies the 248320 logits there.
     int step(int token, float* logits = nullptr);
-    // asynchronous form: launch one step, do host work, then wait for the greedy next token
+    // asynchronous form: launch one step, do host work, then wait for the next token
     void step_launch(int token);
     int step_wait(float* logits = nullptr);
-    // Feed a prompt token by token; returns greedy prediction after the last one.
+    // Feed a prompt token by token; returns the next token after the last one.
     int prefill(const std::vector<int>& tokens);
     int position() const;
 
-    // ---- speculative decoding with the MTP head (needs cfg.mtp), greedy.
+    // ---- images (needs cfg.mmproj)
+    bool has_vision() const;
+    int vision_cell() const;  // pixels per side of one image token (32)
+    // rgb: H x W x 3 bytes, sides multiples of vision_cell(). out: (H / 32) * (W / 32) rows of 2048 floats, row-major.
+    void encode_image(const uint8_t* rgb, int H, int W, float* out);
+    // Feeds a prompt holding images: image i is the run of rows * cols tokens starting at tokens[img[3i]] (rows img[3i+1],
+    // cols img[3i+2]; runs in prompt order, each token the image token id), whose embeddings are the next rows * cols
+    // rows of emb (2048 floats each). The rope positions follow M-RoPE: an image's tokens share the time position and
+    // spread over rows and columns; the text after it continues max(rows, cols) positions later. Returns the next token.
+    int prefill_mm(const int* tokens, int n, const float* emb, const int* img, int n_img);
+
+    // ---- speculative decoding with the MTP head (needs cfg.mtp), greedy or sampled (set_sampling).
     // After prefill()/step() returned `next` (the token to feed next): spec_begin(next), then spec_step() repeatedly.
     // Each spec_step feeds the pending token and its drafts in one verify pass and writes the new tokens to out
     // (1..spec_k+1 of them; the last one is the next pending token). Returns the count.
@@ -74,16 +90,39 @@ public:
     double spec_accept_rate() const;       // accepted drafts / drafted, since the last spec_begin
     // thresholds of the confidence-based draft length (see EngineConfig); takes effect from the next pass
     void set_spec_thresholds(float p_draft, float p_verify);
-    // drafting settings while running (between requests): k = most drafts a step (1..3), thresholds as above.
+    // drafting settings while running (between requests): k = most drafts a step (1..7), thresholds as above.
     // Any setting gives the same tokens; only the speed changes.
     void set_spec(int k, float p_draft, float p_verify);
     // since the last spec_begin: out[0] passes, out[1] tokens verified, out[2] draft rows computed, out[3] drafts accepted
     void spec_stats(double* out) const;
+    // since the last spec_begin: out[nt * 8 + a] = passes that verified nt tokens (1..8) and accepted a drafts (9 x 8)
+    void spec_hist(long long* out) const;
+    // run tracking since the last xstat_reset (two GPUs): out[0] s the main GPU spent waiting on the second one's
+    // replies, out[1] s the second GPU spent on its layers (input received to reply sent), out[2] routed experts it read
+    // (distinct per layer and pass), out[3] bytes of one routed expert, out[4] main-GPU bytes of one pass besides routed
+    // experts and drafts (attention / GDN / hc / shared experts / router / LM head), out[5] bytes of one draft row (the
+    // MTP layer with 8 routed experts, the draft head), out[6] / out[7] layers whose experts are on the main / second GPU,
+    // out[8] s of main-GPU graph time (MODELATOR_HOSTGAP; else 0)
+    void xstat_reset();
+    // MODELATOR_LMSK=probe: prints what the sketched greedy LM head would have done since the last xstat_reset
+    void lsk_report();
+    void xstat_read(double* out);
     // routing statistics: count the routed experts of every decode/verify token per layer (write: 40 lines x 256 counts)
     void set_route_stats(bool on);
     void write_route_stats(const char* path);
+    // routing dump: every prefill token's 8 routed experts per layer (chunked prefill only; slow, for analysis)
+    void set_route_dump(bool on);
+    void write_route_dump(const char* path);
     // checks of the dedup MoE kernels (and the hot split, if hot experts are loaded) on real weights; 0: passed
     int moe_test();
+    // ---- sampling. temperature > 0 turns it on (0: greedy); top_p in (0, 1] (1: off); top_k >= 0 (0: off); seed picks
+    // the noise (same seed, prompt and settings: same output). Exact (softmax(l/T) over the top_k / top_p set), and the
+    // same tokens with or without drafting: plain steps, verify rows and drafts share one noise per position
+    // (kernels_sample.cuh). Applies from the next prefill / step / verify pass.
+    void set_sampling(float temperature, float top_p, int top_k, unsigned long long seed);
+    // check of the sampling kernels: after prefill(), N samples per setting of the last position's distribution against
+    // the exact one (chi-square); 0: passed
+    int samp_test(int N);
 
     // debugging: copy the hc residual (4*2048 floats) after the last step
     void read_residual(float* out);

@@ -11,7 +11,7 @@
 #include <cmath>
 #include <algorithm>
 
-constexpr int NTV_MAX = 4;
+constexpr int NTV_MAX = 8;  // = NTV (kernels_verify.cuh)
 
 // token ids separated by commas, spaces or newlines
 static std::vector<int> parse_ids(const char* s) {
@@ -40,7 +40,7 @@ static int run_spec_test(Engine& eng, const std::vector<int>& prompt, int N) {
         g.push_back(eng.step(g[i], lg.data()));
         L.push_back(lg);
     }
-    printf("plain greedy: %d tokens\n", (int)g.size());
+    printf("plain decoding: %d tokens\n", (int)g.size());
     auto cmp = [&](const float* a, const std::vector<float>& b, double& worst) {
         int nd = 0;
         for (int i = 0; i < V; ++i) { const double d = fabs((double)a[i] - b[i]); if (d > 0) ++nd; worst = std::max(worst, d); }
@@ -73,13 +73,40 @@ static int run_spec_test(Engine& eng, const std::vector<int>& prompt, int N) {
                names[mode], steps, acc_tot, ndiff, nlog, worst);
         if (ndiff) ++fails;
     }
+    // verify passes and plain steps interleaved: a plain step right after a pass with accepted drafts (the deferred
+    // GDN state commit is flushed there) and a pass right after a plain step
+    {
+        eng.reset();
+        if (eng.prefill(prompt) != g[0]) { printf("prefill token differs\n"); ++fails; }
+        int i = 0, n_v = 0, n_s = 0, ndiff = 0, nlog = 0;
+        double worst = 0;
+        while (i + K + 1 <= N) {
+            const int kind = (n_v + n_s) % 4;  // 0: all drafts right, 1 and 3: a plain step, 2: first draft right
+            if (kind & 1) {
+                eng.step(g[i], lg.data());
+                ndiff += cmp(lg.data(), L[i], worst) > 0;
+                ++nlog; ++i; ++n_s;
+                continue;
+            }
+            int toks[NTV_MAX];
+            toks[0] = g[i];
+            for (int t = 1; t <= K; ++t) toks[t] = (kind == 0 || t == 1) ? g[i + t] : rnd();
+            const int a = eng.verify(toks, K + 1, lv.data());
+            for (int t = 0; t <= a; ++t) { ndiff += cmp(lv.data() + (size_t)t * V, L[i + t], worst) > 0; ++nlog; }
+            i += a + 1;
+            ++n_v;
+        }
+        printf("verify and steps mixed  : %d passes, %d steps, %d of %d logit vectors differ from the steps (max |diff| %.3g)\n",
+               n_v, n_s, ndiff, nlog, worst);
+        if (ndiff) ++fails;
+    }
     // speculative decoding vs greedy, with MTP drafts and with random drafts
     for (int r = 0; r < 2; ++r) {
         eng.reset();
         eng.set_spec_random_drafts(r == 1);
         std::vector<int> out{eng.prefill(prompt)};
         eng.spec_begin(out[0]);
-        int buf[8];
+        int buf[16];
         while ((int)out.size() < N) { const int n = eng.spec_step(buf); for (int k = 0; k < n; ++k) out.push_back(buf[k]); }
         int same = 0;
         while (same < N && out[same] == g[same]) ++same;
@@ -247,22 +274,27 @@ Model and memory (the same settings as docs/SETTINGS.md)
   --kv8                  int8 attention cache            --pool16        fp16 pooled index keys
   --prefill-chunk N      tokens per prompt-reading pass (default 1024)
   --no-graphs            no CUDA graphs (slow; debugging)
-  --dedup | --dedup2     MoE kernels that read each expert once per pass (all passes | verify gate/up only)
+  --dedup | --dedup2 | --dedup3   MoE kernels that read each expert once per pass (all passes | verify gate/up only |
+                         verify gate/up on the second GPU only)
   --hot LIST --hot-mb N  copies of the listed experts of second-GPU layers on the main GPU
 
 Running
   --tokens LIST | --tokens-file FILE   the prompt
   --gen N                generate N tokens after the prompt and print speed and ids
+  --stop-eos             stop generating at <|im_end|> or <|endoftext|> (the count printed is what was generated)
   --chunked              read the prompt in chunks (as the server does) instead of token by token
   --chunk N              the same with N-token chunks
   --repeat N             run N times (the first run includes CUDA graph capture)
   --mtp                  load the MTP draft head without drafting
-  --spec K               draft up to K tokens a step with the MTP head (1..3)
+  --spec K               draft up to K tokens a step with the MTP head (1..7)
   --spec-p P --spec-pv V confidence thresholds to draft / verify another draft (0: always)
   --draft-vocab N        drafts score only the first N token ids (151643 recommended)
+  --draft-ids FILE       drafts score the token ids listed in FILE (the first N with --draft-vocab N)
 
 Checks (exit code 0 = passed)
-  --spec-test N          verify passes == single steps bit for bit, drafting == plain greedy (N tokens)
+  --spec-test N          verify passes == single steps bit for bit, drafting == plain decoding (N tokens)
+  --temp T               sample at temperature T (0: greedy, the default); with --top-p P, --top-k K, --seed S
+  --samp-test N          check the sampling kernels: N samples per setting vs the exact distribution
   --vcmp                 one verify pass vs one step, every intermediate value
   --mtp-check FILE       MTP drafts vs the NumPy reference (server/test_data/mtp_ref_ids.txt)
   --moe-test             the dedup MoE kernels (and hot experts) vs the per-token kernels
@@ -275,6 +307,7 @@ Debugging and analysis
   --debug-layer L FILE   intermediates of layer L (1000: all) at the --dump-layers position
   --profile              per-kernel times      --bench-kernels   kernel micro-benchmarks   --bench-moe   MoE timings
   --route-stats FILE     count routed experts per layer (for bench/hot/make_hot.py)
+  --route-dump FILE      with --chunked: every prompt token's routed experts per layer (bench/basalt/simulate.py)
   --spec-sweep "P,V;P,V" try several confidence thresholds in one run    --no-cond   compute every draft row
   --help                 this text
 )";
@@ -300,10 +333,14 @@ int main(int argc, char** argv) {
     std::string taps_out;
     bool spec = false;
     int spec_test = 0;
+    float temp = 0.f, top_p = 1.f;
+    int top_k = 0, samp_test = 0;
+    unsigned long long seed = 1;
     std::string mtp_check;
     bool vcmp = false;
     bool moe_test = false;
-    std::string route_stats;
+    std::string route_stats, route_dump;
+    bool stop_eos = false;
     std::vector<std::pair<float, float>> sweep;  // --spec-sweep "pd,pv;pd,pv;..."
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -342,6 +379,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") cfg.mtp = true;
         else if (a == "--spec") { cfg.mtp = true; spec = true; cfg.spec_k = atoi(next()); }
         else if (a == "--draft-vocab") cfg.draft_vocab = atoi(next());
+        else if (a == "--draft-ids") cfg.draft_ids = next();
         else if (a == "--spec-test") { cfg.mtp = true; spec_test = atoi(next()); }
         else if (a == "--mtp-check") { cfg.mtp = true; mtp_check = next(); }
         else if (a == "--vcmp") { cfg.mtp = true; vcmp = true; }
@@ -358,9 +396,17 @@ int main(int argc, char** argv) {
         }
         else if (a == "--dedup") cfg.moe_dedup = 1;
         else if (a == "--dedup2") cfg.moe_dedup = 2;
+        else if (a == "--dedup3") cfg.moe_dedup = 3;
         else if (a == "--hot") { cfg.moe_dedup = 1; cfg.hot_path = next(); if (!cfg.hot_mb) cfg.hot_mb = 512; }
         else if (a == "--hot-mb") cfg.hot_mb = atoi(next());
         else if (a == "--route-stats") route_stats = next();
+        else if (a == "--route-dump") route_dump = next();
+        else if (a == "--stop-eos") stop_eos = true;
+        else if (a == "--temp") temp = (float)atof(next());
+        else if (a == "--top-p") top_p = (float)atof(next());
+        else if (a == "--top-k") top_k = atoi(next());
+        else if (a == "--seed") seed = strtoull(next(), nullptr, 10);
+        else if (a == "--samp-test") samp_test = atoi(next());
         else if (a == "--moe-test") moe_test = true;
         else if (a == "--kv8") cfg.kv8 = true;          // int8 attention cache (q8_0-style), long contexts
         else if (a == "--pool16") cfg.pool16 = true;    // fp16 pooled indexer keys
@@ -381,7 +427,11 @@ int main(int argc, char** argv) {
         Engine eng(cfg);
         eng.set_debug_layer(dbg_layer);
         if (moe_test) return eng.moe_test();
+        if (temp > 0.f) eng.set_sampling(temp, top_p, top_k, seed);
+        if (samp_test > 0) { eng.reset(); eng.prefill(tokens); return eng.samp_test(samp_test); }
         if (!route_stats.empty()) eng.set_route_stats(true);
+        if (!route_dump.empty() && !chunked) { fprintf(stderr, "--route-dump needs --chunked\n"); return 2; }
+        auto is_eos = [](int t) { return t == 248046 || t == 248044; };
         if (!mtp_check.empty()) return run_mtp_check(eng, mtp_check.c_str());
         if (vcmp) return run_vcmp(eng, tokens);
         if (spec_test > 0) return run_spec_test(eng, tokens, spec_test);
@@ -409,7 +459,9 @@ int main(int argc, char** argv) {
                 if (!layers_out.empty()) eng.set_dump_layers(true);
                 if (lf) eng.set_all_logits(true);
                 if (profile) eng.set_profile(true);
+                if (!route_dump.empty()) eng.set_route_dump(true);
                 nxt = eng.prefill(tokens);
+                if (!route_dump.empty()) { eng.write_route_dump(route_dump.c_str()); eng.set_route_dump(false); }
                 if (profile) { eng.print_profile(); eng.set_profile(false); }
                 if (lf) { fwrite(eng.all_logits().data(), 4, eng.all_logits().size(), lf); eng.set_all_logits(false); }
                 if (!layers_out.empty()) {
@@ -442,6 +494,7 @@ int main(int argc, char** argv) {
                 FILE* ff = fopen(final_out.c_str(), "wb");
                 fwrite(r.data(), 4, r.size(), ff); fwrite(lgts.data(), 4, lgts.size(), ff); fclose(ff);
             }
+            eng.xstat_reset();
             auto t1 = std::chrono::steady_clock::now();
             const double tp = std::chrono::duration<double>(t1 - t0).count();
             std::vector<int> out;
@@ -449,14 +502,16 @@ int main(int argc, char** argv) {
             if (spec && gen) {
                 out.push_back(nxt);
                 eng.spec_begin(nxt);
-                int buf[8];
-                while ((int)out.size() < gen) {
+                int buf[16];
+                bool eos = stop_eos && is_eos(nxt);
+                while (!eos && (int)out.size() < gen) {
                     const int n = eng.spec_step(buf);
-                    for (int i = 0; i < n; ++i) out.push_back(buf[i]);
+                    for (int i = 0; i < n && !eos; ++i) { out.push_back(buf[i]); eos = stop_eos && is_eos(buf[i]); }
                 }
-                out.resize(gen);
+                if ((int)out.size() > gen) out.resize(gen);
             } else for (int g = 0; g < gen; ++g) {
                 out.push_back(nxt);
+                if (stop_eos && is_eos(nxt)) break;
                 nxt = eng.step(nxt);
             }
             auto t2 = std::chrono::steady_clock::now();
@@ -464,7 +519,7 @@ int main(int argc, char** argv) {
             if (profile) { eng.print_profile(); eng.set_profile(false); }
             if (bench_k) eng.bench_kernels();
             printf("prompt %zu tok %.3f s (%.1f tok/s)", tokens.size(), tp, tokens.size() / tp);
-            if (gen) printf("  gen %d tok %.3f s (%.2f tok/s)", gen, tg, gen / tg);
+            if (gen) printf("  gen %zu tok %.3f s (%.2f tok/s)", out.size(), tg, out.size() / tg);
             if (gen && spec) {
                 double st[4];
                 eng.spec_stats(st);
@@ -473,6 +528,40 @@ int main(int argc, char** argv) {
                        st[0] ? st[2] / st[0] : 0.0);
             }
             printf("\n");
+            if (gen && spec && getenv("MODELATOR_SPEC_HIST")) {
+                // passes by tokens verified and drafts accepted: "spec_hist NT a0 a1 ... a7"
+                long long h[(NTV_MAX + 1) * NTV_MAX];
+                eng.spec_hist(h);
+                for (int nt = 1; nt <= NTV_MAX; ++nt) {
+                    long long sum = 0;
+                    for (int a = 0; a < NTV_MAX; ++a) sum += h[nt * NTV_MAX + a];
+                    if (!sum) continue;
+                    printf("spec_hist %d", nt);
+                    for (int a = 0; a < NTV_MAX; ++a) printf(" %lld", h[nt * NTV_MAX + a]);
+                    printf("\n");
+                }
+            }
+            if (gen && out.size() > 1 && tg > 0) {
+                // the two GPUs: how long the main one waits on the second per token, and each one's weight reads per
+                // second against its peak (routed experts per layer and pass: the second GPU's count, the same mean
+                // assumed for the main GPU's layers; plain decode: one pass a token, no drafts)
+                double xs[9], st[4] = {0, 0, 0, 0};
+                eng.xstat_read(xs);
+                if (spec) eng.spec_stats(st);
+                const double passes = spec ? st[0] : (double)out.size(), rows = spec ? st[2] : 0.0, n = (double)out.size();
+                if (xs[7] > 0 && passes > 0) {
+                    const double epl = xs[2] / (xs[7] * passes);  // distinct routed experts per layer and pass
+                    const double b1 = xs[2] * xs[3], b0 = passes * (xs[4] + xs[6] * epl * xs[3]) + rows * xs[5];
+                    printf("two GPUs: main waits %.3f ms/token on the second (%.1f%% of the time), second busy %.3f ms/token; "
+                           "experts/layer/pass %.2f; weight reads main %.0f GB/s (%.0f%% of 896), second %.0f GB/s (%.0f%% of 448)\n",
+                           xs[0] / n * 1e3, xs[0] / tg * 100.0, xs[1] / n * 1e3, epl, b0 / tg * 1e-9, b0 / tg / 896e9 * 100.0,
+                           b1 / tg * 1e-9, b1 / tg / 448e9 * 100.0);
+                }
+                if (xs[8] > 0 && passes > 0)
+                    printf("host: main-GPU graphs %.3f ms a pass, wall %.3f ms a pass, outside the graphs %.3f ms (%.1f%%)\n",
+                           xs[8] / passes * 1e3, tg / passes * 1e3, (tg - xs[8]) / passes * 1e3, (tg - xs[8]) / tg * 100.0);
+                eng.lsk_report();
+            }
             if (gen) {
                 printf("ids:");
                 for (int t : out) printf(" %d", t);

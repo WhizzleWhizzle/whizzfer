@@ -3,7 +3,7 @@
 A fast single-user inference engine for **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** on two NVIDIA
 GPUs, with an OpenAI-compatible API and a web UI to set it up, tune it, test it and watch its speed.
 
-![The web UI: a chat reply with its speed and drafting stats](docs/ui-chat.jpg)
+![The web UI: a reply in the Tokens view (blue = drafted by the MTP head, kept by the verify pass) beside live measurements](docs/ui-chat.png)
 
 It was written for one PC (RTX 5070 Ti 16 GB + RTX 3070 8 GB, 64 GB RAM, Windows) and generates faster there than the
 general-purpose engines, on the same model file:
@@ -17,23 +17,38 @@ general-purpose engines, on the same model file:
 With its default drafting mode it also does about 244 tok/s on code and 254 on edits. llama.cpp still reads long
 prompts faster. Full measurements and method: [docs/RESULTS.md](docs/RESULTS.md).
 
-**Status:** a research engine for one model. Greedy decoding only, one request at a time, text only, Windows only, two
-NVIDIA GPUs required. Tested only on the PC above with Unsloth's UD-IQ4_XS GGUF.
+**Status:** a research engine for one model. Greedy or sampled decoding, one request at a time, text only, Windows only,
+two NVIDIA GPUs required. Tested only on the PC above with Unsloth's UD-IQ4_XS GGUF.
 
 ## Features
 
 - **Both GPUs at once:** the main GPU holds the dense weights, the caches and the first layers' experts; the second
   GPU holds the last layers' experts. CUDA graphs, int8 dot products, int8 tensor cores for reading prompts.
-- **Speculative decoding with the model's own MTP head:** the head drafts up to 3 tokens and one pass checks them. The
-  output is exactly that of plain greedy decoding (bit for bit, tested).
+- **Speculative decoding with the model's own MTP head:** the head drafts up to 6 tokens and one pass checks them. The
+  output is exactly that of plain decoding (greedy: bit for bit; sampling: the same tokens for the same seed, tested).
 - **Long contexts:** 64K tokens with the defaults; about 100K with the experimental int8 attention cache.
-- **OpenAI-compatible server:** `/v1/chat/completions`, streaming or not, reusing the cached conversation across turns.
-- **Web UI** with five pages:
-  - **Chat:** live tokens per second and drafting stats, and a comparison of drafting modes;
-  - **Settings:** every engine option, with presets;
-  - **Tests:** correctness checks and benchmarks;
-  - **Stats:** speed per request, GPU load and memory over time;
-  - **Setup:** finds the model files and checks the hardware.
+- **OpenAI-compatible server:** `/v1/chat/completions` and `/v1/responses`, streaming or not, reusing the cached
+  conversation across turns.
+- **Images:** with the model's vision encoder file, chat messages may hold images (`image_url` parts with a `data:`
+  URL); the Chat page takes them from its attach button, the clipboard or drag and drop.
+- **Web UI** (dark and light themes) with five pages:
+  - **Chat:** beside the conversation, a panel of live measurements: speed and its trace, tokens per verify pass,
+    which GPU holds each of the 40 layers, context use, and the exactness measured by the tests. The *Tokens* view
+    colours each token that the MTP head drafted and the verify pass kept; hovering a token lights up the rest of its
+    pass. Any reply exports as a **run card** (PNG or Markdown). The drafting mode switches from the composer, and
+    *Compare modes* runs one prompt in every mode;
+  - **Settings:** every engine option with presets, showing which values differ from the running engine;
+  - **Tests:** correctness checks and benchmarks with their measured results (e.g. *0 / 378 logit vectors differ*), and
+    their history;
+  - **Stats:** speed per request, prompt reading, GPU load and memory over time;
+  - **Setup:** finds the model files, links the downloads and checks the hardware.
+
+  The top bar shows each GPU's load and memory live; the engine panel has the API URL, the loaded settings and the log.
+  `?ask=TEXT` in the UI's URL sends that prompt once the model is loaded.
+
+![A run card exported from the Chat page](docs/ui-card.png)
+
+![The Stats page](docs/ui-stats.png)
 
 ## Requirements
 
@@ -50,6 +65,10 @@ NVIDIA GPUs required. Tested only on the PC above with Unsloth's UD-IQ4_XS GGUF.
   | `Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf` (the weights) | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-IQ4_XS), folder `UD-IQ4_XS` | 20.5 GB |
   | `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (the n-gram embedding table) | [the same repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/engram), folder `engram` | 21.8 GB |
   | `tokenizer.json` and `chat_template.jinja` | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/main/tokenizer-compat), folder `tokenizer-compat` | 13 MB |
+
+  For images, also `mmproj-BF16.gguf` (the vision encoder, 0.9 GB) from [the same
+  repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main), set as *Vision encoder GGUF* on the Setup
+  page (setting `mmproj`). Without it the engine reads text only.
 
   Only the first of the two `UD-IQ4_XS` files is needed: the second holds a smaller copy of the n-gram table, which
   modelator does not use. The `.gguf_file` ending is Unsloth's (it keeps model-scanning tools from listing the table as
@@ -109,7 +128,7 @@ The main ones:
 | Setting | Default | What it does |
 |---|---|---|
 | `ctx` | 32768 | context length; the engine refuses sizes that do not fit and names the options that would help |
-| `drafts`, `p_draft`, `p_verify` | 2, 0.7, 0.4 | drafting: the most drafts a step, and the confidence needed to draft and to verify another one |
+| `drafts`, `p_draft`, `p_verify` | 6, 0.95, 0.6 | drafting: the most drafts a step, and the confidence needed to draft and to verify another one |
 | `mtp` | on | load the MTP head (off frees ~0.8 GB on the main GPU, but drafting cannot be switched on without a reload) |
 | `split` | auto | the first layer whose experts live on the second GPU |
 | `kv8`, `pool16`, `prefill_chunk` | off, off, 1024 | memory savers for long contexts (experimental) |
@@ -119,12 +138,40 @@ word; only the speed differs.
 
 ## API
 
-Local only (127.0.0.1); requests from other web pages are refused.
+Local only (127.0.0.1; see below for other computers); requests from other web pages are refused.
 - `POST /v1/chat/completions`, `GET /v1/models`: OpenAI-compatible. `chat_template_kwargs: {"enable_thinking":
-  false}` or `reasoning_effort: "off"` turns the model's thinking off. Sampling options are ignored (decoding is greedy).
+  false}` or `reasoning_effort: "off"` turns the model's thinking off. `temperature`, `top_p`, `top_k` and `seed` sample
+  exactly from the model's distribution (temperature 0 = greedy, the default). With `mmproj` set, a message's
+  `content` may be a list of parts: `{"type": "text", ...}` and `{"type": "image_url", "image_url": {"url":
+  "data:image/png;base64,..."}}` (PNG, JPEG, WebP, GIF, BMP; up to 32 MB; web URLs are not fetched). Each image is
+  scaled to whole 32-pixel cells, one token per cell, at most `image_max_tokens` (1,024) tokens; `timings.images` and
+  `timings.image_tokens` report them.
+- `POST /v1/responses`, `GET /v1/responses/ID`: the OpenAI Responses API. `input` as a string or a list of items
+  (messages with `input_text` and `input_image` parts, earlier `reasoning`, `function_call` and `function_call_output`
+  items), `instructions`, `previous_response_id` (the last 64 stored responses are kept in memory),
+  `max_output_tokens`, `reasoning.effort` (`none`/`minimal` = no thinking, `low`, `medium`/`high`, `xhigh`; default:
+  the model thinks), `stream` with the Responses event sequence. The model's thinking comes back as a `reasoning` item
+  before the `message`. Tool calls are returned as the model's text (not parsed), as on `/v1/chat/completions`;
+  structured output formats and file inputs are not supported.
 - `GET /api/status`, `GET /api/settings`, `GET /api/stats`: engine state, its settings, and per-request stats.
 - `POST /api/settings` with `{"mode": "draft1"}` or `{"drafts": 2, "p_draft": 0.7, "p_verify": 0.4}`: changes drafting
   while running.
+
+### From other computers (Tailscale)
+
+The servers listen on 127.0.0.1 only. To use the UI and the API from your other devices, put a reverse proxy in front
+that only your devices can reach, such as [`tailscale serve`](https://tailscale.com/kb/1312/serve) on this PC, and list
+the names it is reached by in `allowed_hosts`:
+
+```
+tailscale serve --bg --http=8093 http://127.0.0.1:8093
+```
+
+Then set `allowed_hosts` to the PC's short and full tailnet names, as `tailscale serve status` prints them (for
+example `mypc, mypc.tail1234.ts.net`), and restart the UI. Open `http://mypc:8093/` on the other device (`tailscale
+serve` answers by name, not by IP address); the API is the same address with `/v1` (the UI passes it to the engine).
+`tailscale serve --http=8093 off` stops it. Anyone who can reach the proxy can use and reconfigure modelator, so do
+not expose it beyond your own devices (no Tailscale Funnel).
 
 ## Tests
 

@@ -1,0 +1,43 @@
+# modelator on Basalt's three decode fixtures (bench/basalt/make_fixtures.py), greedy, prompt read in chunks as the
+# server does, stop at <|im_end|>. --repeat 2: report.py keeps the second run (the first includes graph capture).
+# Struct first (the one fixture both engines decode greedily), so a short GPU window still gives the cost model.
+# Run from the repository root with the model paths in the environment:
+#   $env:MODELATOR_MODEL = '...gguf'; $env:MODELATOR_NGRAM = '...gguf_file'
+#   powershell -File bench\mtp\queue.ps1 -Queue bench\basalt\basalt.queue -Log bench\basalt\runs\basalt.log -IdleMinutes 10 -RunMaxMinutes 15
+@exe build_dev\modelator.exe
+# ---- struct 1. plain greedy decoding with the MTP head loaded (same expert split as the drafting runs); the reference
+# ids every drafting run must reproduce. A check: a failed load stops the queue.
+!--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --mtp
+# ---- struct 2. fixed draft counts (every pass verifies K drafts): cost of a K+1-token pass
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 1 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 2 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643
+# 3 draft rows a pass, only the first draft verified: separates the draft-row cost from the verify cost
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 3 --spec-p 0 --spec-pv 2 --draft-vocab 151643
+# ---- struct 3. the server's default drafting (confidence-based, up to 2 drafts) and the same with up to 3
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+# ---- struct 4. expert de-duplication (consecutive struct tokens share experts): cost of an extra verified token
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 151643 --dedup
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643 --dedup
+# ---- struct 5. smaller draft vocabularies: cost of a draft row against its vocabulary (and what acceptance it keeps)
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 65536
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\struct.ids --gen 8192 --spec 3 --spec-p 0 --spec-pv 0 --draft-vocab 32768
+# ---- struct 6. routing of the greedy reply (prompt + reply read as one prompt): expert overlap between nearby tokens
+@ps .venv\Scripts\python.exe -I bench\basalt\report.py bench\basalt\runs\basalt.log --teacher bench\basalt\runs
+--chunked --mtp --tokens-file bench\basalt\runs\teacher_struct.ids --route-dump bench\basalt\runs\route_struct.bin
+@ps .venv\Scripts\python.exe -I bench\basalt\report.py bench\basalt\runs\basalt.log --out bench\basalt\runs
+@ps .venv\Scripts\python.exe -I bench\basalt\simulate.py bench\basalt\runs
+# ---- conv and prose: plain, the default drafting, up to 3 drafts
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --mtp
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --mtp
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 2 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\conv.ids --gen 1200 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+--chunked --stop-eos --repeat 2 --tokens-file bench\basalt\prose.ids --gen 1200 --spec 3 --spec-p 0.7 --spec-pv 0.4 --draft-vocab 151643
+@ps .venv\Scripts\python.exe -I bench\basalt\report.py bench\basalt\runs\basalt.log --teacher bench\basalt\runs
+--chunked --mtp --tokens-file bench\basalt\runs\teacher_conv.ids --route-dump bench\basalt\runs\route_conv.bin
+--chunked --mtp --tokens-file bench\basalt\runs\teacher_prose.ids --route-dump bench\basalt\runs\route_prose.bin
+# ---- results: bench\basalt\runs\results.md (table, exactness vs plain), simulate.md (cost model, copy drafting, overlap)
+@ps .venv\Scripts\python.exe -I bench\basalt\report.py bench\basalt\runs\basalt.log --out bench\basalt\runs
+@ps .venv\Scripts\python.exe -I bench\basalt\simulate.py bench\basalt\runs

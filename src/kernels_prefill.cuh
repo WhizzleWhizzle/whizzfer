@@ -411,7 +411,7 @@ __global__ void k_qk_prep_b(const float* qkv, const float* qn_w, const float* kn
     float y = x;
     if (t < n_rot) {
         const int i = t < half ? t : t - half;
-        const float theta = (float)p * powf(rope_base, -2.f * (float)i / (float)n_rot);
+        const float theta = rope_p(p, i) * powf(rope_base, -2.f * (float)i / (float)n_rot);
         float sn, cs; sincosf(theta, &sn, &cs);
         if (t < half) y = xs[t] * cs - xs[t + half] * sn;
         else y = xs[t - half] * sn + xs[t] * cs;
@@ -459,7 +459,8 @@ __global__ void __launch_bounds__(256) k_attn_prefill(const float* q, const __ha
 
 // ---------------------------------------------------------------------------------------------- MoE
 // router logits for T tokens (F32 weights, float x): grid (ceil(T/4), 65), block 128 (warp = row, 4 tokens)
-__global__ void __launch_bounds__(128) k_router_b(const float* Wr, const float* Wsg, const float* x, int T, float* logits) {
+template <class W>
+__global__ void __launch_bounds__(128) k_router_b(const W* Wr, const W* Wsg, const float* x, int T, float* logits) {
     __shared__ __align__(16) float xs[4 * NE];
     const int t0 = blockIdx.x * 4, nt = min(4, T - t0);
     for (int i = threadIdx.x; i < 4 * NE / 4; i += 128) {
@@ -470,11 +471,11 @@ __global__ void __launch_bounds__(128) k_router_b(const float* Wr, const float* 
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.y * 4 + warp;
     if (r > NEXP) return;
-    const float* w = r < NEXP ? Wr + (size_t)r * NE : Wsg;
+    const W* w = r < NEXP ? Wr + (size_t)r * NE : Wsg;
     float acc[4] = {0, 0, 0, 0};
 #pragma unroll 4
     for (int k = lane * 4; k < NE; k += 128) {
-        const float4 a = *(const float4*)(w + k);
+        const float4 a = ld_w4(w + k);
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
             const float4 b = *(const float4*)(xs + t * NE + k);

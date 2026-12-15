@@ -9,7 +9,9 @@ python server/settings.py --check      validates modelator.json and prints the r
 """
 import json
 import os
+import re
 import sys
+from urllib.parse import urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.environ.get("MODELATOR_CONFIG") or os.path.join(ROOT, "modelator.json")
@@ -88,6 +90,11 @@ SETTINGS = [
       "The per-layer token embeddings (tensor per_layer_token_embd; Unsloth's \"engram\" file, tested: "
       "Qwen4-35B-A3B-engram-Q8_0.gguf_file, ~22 GB). It is read "
       "into RAM; the CPU gathers its rows for every token.", cli="--engram"),
+    S("mmproj", "Vision encoder GGUF (mmproj)", "files", "path", "",
+      "The model's vision encoder, for images in chat messages (llama.cpp mmproj file; tested: Unsloth "
+      "mmproj-BF16.gguf, 0.9 GB). It loads after the language model, onto the second GPU if it has room, else the "
+      "first; when neither has 1.3 GB free, its large matrices stay in RAM and are copied in for each image (about "
+      "0.5 GB of GPU memory instead, and ~0.1 s more per image). Empty = text only.", note="Needs an engine built after 2026-12-15 (API 8)."),
     S("tokenizer", "Tokenizer folder", "files", "path", "",
       "Folder with tokenizer.json and chat_template.jinja from the model's original repository. Used by the server "
       "(chat template, detokenizing) and the tests (tokenizing test prompts).", apply=SERVER),
@@ -108,6 +115,10 @@ SETTINGS = [
       "Tokens per prompt-reading pass; also sizes those passes' buffers. 512 saves about 0.3 GB on the first GPU "
       "(needed for ~100K tokens with drafting) and costs some prompt speed.",
       cli="--prefill-chunk", lo=128, hi=1024, step=128, unit="tokens"),
+    S("image_max_tokens", "Most tokens an image may use", "context", "int", 1024,
+      "Images are resized so that each 32 x 32 pixel cell is one token, at most this many (1,024 tokens = about one "
+      "megapixel; small images are enlarged to at least 64 tokens). More tokens show finer detail, such as small "
+      "text, but take longer to read and use more context.", apply=SERVER, lo=64, hi=16384, step=64, unit="tokens"),
     S("kv8", "Int8 attention cache", "context", "bool", False,
       "Stores the attention cache (10 attention layers + the MTP head) as int8 with an fp16 scale per 32 values, "
       "like llama.cpp's q8_0 cache: 10.6 instead of 20 KB per token. For long contexts.", cli="--kv8", experimental=True),
@@ -120,19 +131,30 @@ SETTINGS = [
       "The model's multi-token-prediction head drafts tokens that one verify pass checks. With it loaded, drafting "
       "can be switched on and off while running. Off frees ~0.8 GB on the first GPU (one or two more expert layers "
       "fit there) but drafting cannot be switched on without a reload.", cli="--mtp"),
-    S("drafts", "Most drafts a step", "drafting", "int", 2,
+    S("drafts", "Most drafts a step", "drafting", "int", 6,
       "How many tokens the MTP head may draft for one verify pass (0 = plain decoding). Every value gives the same "
-      "text; only the speed differs.", apply=LIVE, cli="--spec", lo=0, hi=3, step=1),
-    S("p_draft", "Draft again while confidence is at least", "drafting", "float", 0.7,
+      "text; only the speed differs.", apply=LIVE, cli="--spec", lo=0, hi=7, step=1),
+    S("p_draft", "Draft again while confidence is at least", "drafting", "float", 0.95,
       "Confidence-based draft length: draft j+1 is computed only while the drafts' chain confidence (the product of "
       "their probabilities) is at least this. 0 = always draft the maximum.", apply=LIVE, cli="--spec-p",
       lo=0.0, hi=0.99, step=0.05),
-    S("p_verify", "Check drafts while confidence is at least", "drafting", "float", 0.4,
+    S("p_verify", "Check drafts while confidence is at least", "drafting", "float", 0.6,
       "A computed draft is sent to the verify pass only while the chain confidence is at least this (the first draft "
       "always is). 0 = check every computed draft.", apply=LIVE, cli="--spec-pv", lo=0.0, hi=0.99, step=0.05),
     S("draft_vocab", "Draft vocabulary", "drafting", "int", 151643,
-      "The MTP head scores only the first N token ids (151,643 covers the common vocabulary; drafting outside it "
-      "rarely pays off). 0 = all 248,320 ids.", cli="--draft-vocab", lo=0, hi=248320, step=1, unit="ids"),
+      "The MTP head scores at most N token ids: the first N of the draft token list, or without a list the first N "
+      "ids (151,643 covers the common vocabulary; drafting outside it rarely pays off). 0 = all of them. Without a "
+      "list, 98,304 is ~2.5% faster for English (cheaper draft rows, same accepted drafts) but slower for other "
+      "languages, whose tokens sit higher (Chinese text: 64% of its tokens below 98,304, 85% below 151,643).",
+      cli="--draft-vocab", lo=0, hi=248320, step=1, unit="ids"),
+    S("draft_ids", "Draft token list", "drafting", "path", "server/draft_ids.txt",
+      "File of the token ids the MTP drafts score (ids or a-b ranges). The default (129,438 ids, made by "
+      "bench/hillclimb/draft_ids.py) is every id below 98,304, the special tokens, the 16K most common Han tokens and "
+      "2K tokens each of Cyrillic, Arabic, Hangul, kana, Thai, accented Latin, Greek and Devanagari: faster than the "
+      "first 151,643 ids for English (+1-2%), Chinese (+1%), Russian (+3%), Japanese and Korean (+7%). A list must "
+      "leave out the end tokens <|im_end|> and <|endoftext|>: a drafted end would be fed, and the next turn could not "
+      "reuse the cached conversation. Empty = the first ids.",
+      cli="--draft-ids", advanced=True, note="Needs an engine built after 2026-12-08 (API 7); older ones ignore it."),
     S("spec_cond", "Skip unused drafts inside the CUDA graph", "drafting", "bool", True,
       "Conditional graph nodes skip drafts the confidence rule does not need. Off computes them anyway (same output; "
       "for checking).", cli="--no-cond", advanced=True, note="Needs an engine built after 2026-12-06."),
@@ -158,11 +180,14 @@ SETTINGS = [
       env="MODELATOR_CPU_MASK", advanced=True),
 
     # ---- moe
-    S("dedup", "Expert de-duplication", "moe", "choice", 0,
-      "MoE kernels that read each expert once per verify pass for all tokens routed to it. Measured no faster on "
-      "the reference PC.", cli="--dedup", choices=[(0, "Off (per-token kernels)"),
+    S("dedup", "Expert de-duplication", "moe", "choice", 3,
+      "MoE kernels that read each expert once per verify pass for all tokens routed to it. On the second GPU only "
+      "(3) is the fastest on the reference PC (+1.5% with up to 3 drafts, +5% at 8 tokens a pass): the main GPU's "
+      "large L2 already serves its repeated expert reads.", cli="--dedup", choices=[(0, "Off (per-token kernels)"),
                                                      (1, "Gate/up and down, decode and verify (other rounding)"),
-                                                     (2, "Verify gate/up only (same output)")], advanced=True),
+                                                     (2, "Verify gate/up only (same output)"),
+                                                     (3, "Verify gate/up on the second GPU only (same output)")],
+      advanced=True),
     S("hot_list", "Hot expert list", "moe", "path", "",
       "File of 'layer expert count' lines (most used first; make one with modelator.exe --route-stats and "
       "bench/hot/make_hot.py). Copies of those experts of the second GPU's layers go to the main GPU. Needs a budget. "
@@ -186,18 +211,33 @@ SETTINGS = [
       lo=1024, hi=65535, step=1),
     S("ui_port", "UI port", "server", "int", 8093, "The web UI. Applies when the UI restarts.", apply=SERVER,
       lo=1024, hi=65535, step=1),
+    S("allowed_hosts", "Names for access from other computers", "server", "text", "",
+      "Further host names or addresses the UI and the API answer to (comma-separated, e.g. mypc, mypc.tail1234.ts.net"
+      "), for a reverse proxy that keeps the Host header, such as tailscale serve. The servers "
+      "still listen on 127.0.0.1 only; anyone who can reach the proxy can use and reconfigure modelator. Empty = "
+      "this computer only. Applies when the UI restarts (the API: at the next load).", apply=SERVER),
     S("max_tokens", "Default reply length", "server", "int", 1024,
       "max_tokens when a request gives none (and the chat page's default).", apply=SERVER, lo=1, hi=1048576,
       step=64, unit="tokens"),
     S("thinking", "Thinking on by default", "server", "bool", False,
       "Whether the chat page starts with the model's thinking turned on.", apply=SERVER),
+    S("temperature", "Default temperature", "server", "float", 0.0,
+      "Sampling temperature when a request gives none (0 = greedy). Sampling is exact (the model's distribution over "
+      "the top_k / top_p set) and drafting keeps the same tokens; a request's seed makes the output repeatable.",
+      apply=SERVER, lo=0.0, hi=2.0, step=0.05),
+    S("top_p", "Default top_p", "server", "float", 1.0,
+      "Nucleus sampling when a request gives none: the smallest set of likeliest tokens holding this much "
+      "probability (1 = off).", apply=SERVER, lo=0.01, hi=1.0, step=0.01),
+    S("top_k", "Default top_k", "server", "int", 0,
+      "Sample only among the k likeliest tokens when a request gives none (0 = off).", apply=SERVER, lo=0,
+      hi=100000, step=1),
 ]
 BY_KEY = {s.key: s for s in SETTINGS}
 
 # drafting presets (every preset gives the same text; only the speed differs)
 DRAFT_MODES = {
-    "confidence": {"drafts": 2, "p_draft": 0.7, "p_verify": 0.4, "label": "Confidence",
-                   "help": "Up to 2 drafts; the second only when the draft head is confident. Best on code and edits."},
+    "confidence": {"drafts": 6, "p_draft": 0.95, "p_verify": 0.6, "label": "Confidence",
+                   "help": "Up to 6 drafts; each further one only while the draft head is very confident. Fastest overall."},
     "draft1": {"drafts": 1, "p_draft": 0.0, "p_verify": 0.0, "label": "1 draft a step",
                "help": "Slightly faster on plain prose."},
     "draft2": {"drafts": 2, "p_draft": 0.0, "p_verify": 0.0, "label": "2 drafts a step",
@@ -207,11 +247,14 @@ DRAFT_MODES = {
 
 # whole-setup presets for the Settings page (applied over the current values)
 PRESETS = {
-    "default": {"label": "Default", "values": {"ctx": 32768, "prefill_chunk": 1024, "kv8": False, "pool16": False,
-                                                "mtp": True, "drafts": 2, "p_draft": 0.7, "p_verify": 0.4}},
+    "default": {"label": "Default", "desc": "32K context, fp16 caches, up to 6 drafts by confidence. The tested setup.",
+                "values": {"ctx": 32768, "prefill_chunk": 1024, "kv8": False, "pool16": False,
+                                                "mtp": True, "drafts": 6, "p_draft": 0.95, "p_verify": 0.6}},
     "long100k": {"label": "Long context (~100K, experimental)",
+                 "desc": "102,400 tokens: int8 attention cache, fp16 index keys, 512-token prompt chunks. Drafting stays on.",
                  "values": {"ctx": 102400, "prefill_chunk": 512, "kv8": True, "pool16": True, "mtp": True}},
     "no_drafting": {"label": "No MTP head (most layers on the main GPU)",
+                    "desc": "Leaves the draft head out: ~0.8 GB more room on the main GPU, plain decoding only.",
                     "values": {"mtp": False, "drafts": 0}},
 }
 
@@ -250,7 +293,37 @@ def validate(values, partial=False):
             errs.append("gpu1: the two GPUs must be different devices")
         if full["hot_list"] and not full["hot_mb"]:
             errs.append("hot_mb: a hot expert list needs a budget")
+    if "allowed_hosts" in out:
+        try:
+            allowed_hosts(out)
+        except ValueError as e:
+            errs.append(str(e))
     return out, errs
+
+
+_HOST_RE = re.compile(r"\[[0-9a-f:.]+\]|[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*")
+
+
+def allowed_hosts(values):
+    """the allowed_hosts setting as a tuple of lower-case names / addresses without ports (ValueError if malformed).
+    Accepts commas or spaces between entries, a port or a pasted URL (both dropped) and bare IPv6 addresses."""
+    out = []
+    for h in (values.get("allowed_hosts") or "").replace(",", " ").split():
+        raw, h = h, h.lower()
+        if "://" in h:
+            h = urlsplit(h).netloc
+        if h.count(":") >= 2 and not h.startswith("["):
+            h = f"[{h}]"  # a bare IPv6 address
+        elif h.startswith("["):
+            h = h[:h.find("]") + 1] if "]" in h else h
+        else:
+            h = h.partition(":")[0]
+        h = h.rstrip(".")
+        if not _HOST_RE.fullmatch(h):
+            raise ValueError(f"allowed_hosts: {raw!r} is not a host name or address (list each name; no wildcards)")
+        if h not in out:
+            out.append(h)
+    return tuple(out)
 
 
 def load_config(path=None):
@@ -317,6 +390,26 @@ def engine_env(values):
     return env
 
 
+_exe_help = {}
+
+
+def exe_knows(exe, flag):
+    """whether the engine CLI's --help lists a flag (cached by path and modification time)"""
+    import subprocess
+    p = abspath(exe)
+    try:
+        key = (p, os.path.getmtime(p))
+    except OSError:
+        return False
+    if key not in _exe_help:
+        try:
+            r = subprocess.run([p, "--help"], capture_output=True, text=True, timeout=30)
+            _exe_help[key] = (r.stdout or "") + (r.stderr or "")
+        except (OSError, subprocess.SubprocessError):
+            _exe_help[key] = ""
+    return flag in _exe_help[key]
+
+
 def cli_args(values, drafting=True):
     """modelator.exe flags for the load-time settings (the Tests page). drafting=False: no MTP flags (the test adds
     its own)."""
@@ -341,8 +434,12 @@ def cli_args(values, drafting=True):
         a.append("--dedup")
     elif v["dedup"] == 2:
         a.append("--dedup2")
+    elif v["dedup"] == 3:
+        a.append("--dedup3")
     if drafting and v["mtp"]:
         a += ["--draft-vocab", str(v["draft_vocab"])]
+        if v["draft_ids"] and exe_knows(v["engine_exe"], "--draft-ids"):  # older CLIs reject the flag
+            a += ["--draft-ids", abspath(v["draft_ids"])]
         if v["drafts"]:
             a += ["--spec", str(v["drafts"]), "--spec-p", str(v["p_draft"]), "--spec-pv", str(v["p_verify"])]
         else:
