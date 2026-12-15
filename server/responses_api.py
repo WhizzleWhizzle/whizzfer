@@ -62,10 +62,12 @@ class Store:
 
 class JsonGate:
     """passes the text of the first JSON object in a stream of text (from its "{" to the matching "}"), tracking
-    strings and escapes; done once the object has closed"""
+    strings and escapes; done once the object has closed, or at once if the reply is a JSON array of objects (a "{"
+    right after a "[": the array is no answer, and its first element must not pass for it)"""
 
     def __init__(self):
-        self.started = self.done = self.in_str = self.esc = False
+        self.started = self.done = self.in_str = self.esc = self.array = False
+        self.prev = ""  # the last character other than white space before the object
         self.depth = 0
         self.text = ""
 
@@ -75,9 +77,14 @@ class JsonGate:
             if self.done:
                 break
             if not self.started:
+                if ch == "{" and self.prev == "[":
+                    self.array = self.done = True
+                    break
                 if ch == "{":
                     self.started, self.depth = True, 1
                     out.append(ch)
+                elif not ch.isspace():
+                    self.prev = ch
                 continue
             out.append(ch)
             if self.in_str:
@@ -101,6 +108,8 @@ class JsonGate:
 
     def problem(self):
         """None if the text is one valid JSON object, else what is wrong"""
+        if self.array:
+            return "the reply is a JSON array, not an object"
         if not self.started:
             return "the reply holds no JSON object"
         if not self.done:
@@ -422,6 +431,7 @@ class Stream:
                 status, error = "failed", {"code": "invalid_json", "message": "JSON mode: " + bad}
         if not self.m_open and (status == "completed" or not self.had_thinking):
             self._open_message()
+        item_status = "completed" if status == "completed" else "incomplete"  # failed: no item status of its own
         if self.m_open:
             part = {"type": "output_text", "text": answer, "annotations": [], "logprobs": []}
             self.send("response.output_text.done", item_id=self.ids["msg"], output_index=self.m_idx, content_index=0,
@@ -429,7 +439,7 @@ class Stream:
             self.send("response.content_part.done", item_id=self.ids["msg"], output_index=self.m_idx,
                       content_index=0, part=part)
             self.send("response.output_item.done", output_index=self.m_idx,
-                      item={"type": "message", "id": self.ids["msg"], "status": status, "role": "assistant",
+                      item={"type": "message", "id": self.ids["msg"], "status": item_status, "role": "assistant",
                             "content": [part]})
         reasoning = self.acc[:self.r_sent].strip() if self.had_thinking else None
         items = []
@@ -437,7 +447,7 @@ class Stream:
             items.append({"type": "reasoning", "id": self.ids["rs"], "summary": [],
                           "content": [{"type": "reasoning_text", "text": reasoning}], "status": "completed"})
         if self.m_open:
-            items.append({"type": "message", "id": self.ids["msg"], "status": status, "role": "assistant",
+            items.append({"type": "message", "id": self.ids["msg"], "status": item_status, "role": "assistant",
                           "content": [{"type": "output_text", "text": answer, "annotations": [], "logprobs": []}]})
         r = self.req.response(status, items, usage_obj, incomplete, self.model_id, error)
         self.send("response." + status, response=r)
