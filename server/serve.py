@@ -32,6 +32,7 @@ import responses_api as rapi  # noqa: E402
 from httpguard import local_request_ok  # noqa: E402
 
 MODEL_ID = "qwen4-35b-a3b"
+JSON_TAIL = 16  # JSON mode: tokens the model may still write after its object closes (see json_stop)
 EOS = {248046, 248044}  # <|im_end|>, <|endoftext|>
 IMAGE_PAD = 248056       # <|image_pad|>: the chat template writes one per image; each becomes rows * cols of them
 IMAGE_MIN_TOKENS = 64    # transformers' Qwen3-VL processor: at least 65,536 pixels (256 x 256)
@@ -573,10 +574,24 @@ def make_handler(model, chat, port, defaults):
                     self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
                     self.wfile.flush()
 
-                rstream = None
-                if resp and stream:
-                    rstream = rapi.Stream(resp, lambda typ, payload: send(payload, typ), thinking, MODEL_ID)
+                rstream = None  # Responses requests: their events (sent when streaming) and JSON mode
+                if resp:
+                    rstream = rapi.Stream(resp, (lambda typ, payload: send(payload, typ)) if stream else
+                                          (lambda typ, payload: None), thinking, MODEL_ID)
                     rstream.begin()
+
+                closed_at = None  # JSON mode: len(out) when the object closed
+
+                def json_stop():
+                    """JSON mode, once the object has closed: let the model end its reply (a closing ``` fence, as a
+                    rule) for up to JSON_TAIL tokens, so that the cached state is what a follow-up prompt repeats (the
+                    engine cannot drop tokens it has fed); the answer is the object either way"""
+                    nonlocal closed_at
+                    if not (rstream and rstream.done):
+                        return False
+                    if closed_at is None:
+                        closed_at = len(out)
+                    return len(out) - closed_at >= JSON_TAIL
 
                 prefix_off = read_off = 0
                 finish = "length"
@@ -599,7 +614,7 @@ def make_handler(model, chat, port, defaults):
 
                 def emit():
                     nonlocal prefix_off, read_off
-                    if not stream:
+                    if not stream and not rstream:
                         return
                     # incremental detokenization over a short window
                     prefix_text = chat.tok.decode(out[prefix_off:read_off], skip_special_tokens=False)
@@ -644,6 +659,9 @@ def make_handler(model, chat, port, defaults):
                         else:
                             nxt, nxt_pass = new[-1], passno
                             emit()
+                            if json_stop():
+                                finish = "stop"
+                                break
                             continue
                         finish = "stop" if len(out) < max_tokens else "length"
                         break
@@ -659,6 +677,11 @@ def make_handler(model, chat, port, defaults):
                     if more:
                         model.launch(nxt)  # the GPU works on the next token while the text is sent
                     emit()
+                    if json_stop():
+                        if more:
+                            model.wait()
+                        finish = "stop"
+                        break
                     if not more:
                         break
                     nxt = model.wait()
@@ -684,19 +707,17 @@ def make_handler(model, chat, port, defaults):
                     else:
                         n_reason = 0
                     u = rapi.usage(len(ids), reused, len(out), n_reason)
-                    status = "completed" if finish == "stop" else "incomplete"
-                    incomplete = None if finish == "stop" else "max_output_tokens"
-                    if rstream:
-                        r, reasoning, answer = rstream.finish(status, u, incomplete)
+                    done = finish == "stop" or rstream.done  # JSON mode: complete once the object has closed
+                    status = "completed" if done else "incomplete"
+                    incomplete = None if done else "max_output_tokens"
+                    r, reasoning, answer = rstream.finish(status, u, incomplete)
+                    if stream:
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                     else:
-                        reasoning, answer = rapi.split_thinking(text, thinking)
-                        r = resp.response(status, rapi.output_items(reasoning, answer, status), u, incomplete,
-                                          MODEL_ID)
                         self._json(200, dict(r, timings=timings))
                     if resp.store:
-                        reply = {"role": "assistant", "content": answer}
+                        reply = {"role": "assistant", "content": rstream.raw_answer}
                         if reasoning:
                             reply["reasoning_content"] = reasoning
                         rstore.put(resp.id, r, resp.messages + [reply])

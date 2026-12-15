@@ -151,8 +151,11 @@ Local only (127.0.0.1; see below for other computers); requests from other web p
   items), `instructions`, `previous_response_id` (the last 64 stored responses are kept in memory),
   `max_output_tokens`, `reasoning.effort` (`none`/`minimal` = no thinking, `low`, `medium`/`high`, `xhigh`; default:
   the model thinks), `stream` with the Responses event sequence. The model's thinking comes back as a `reasoning` item
-  before the `message`. Tool calls are returned as the model's text (not parsed), as on `/v1/chat/completions`;
-  structured output formats and file inputs are not supported.
+  before the `message`. JSON mode, `text: {"format": {"type": "json_object"}}`: as on OpenAI, the instructions or the
+  input must mention JSON; the answer is the first JSON object the model writes, without a ```` ```json ```` fence or
+  text around it. It is not grammar-constrained: a reply that holds no valid object ends with status `failed` (error
+  code `invalid_json`). Tool calls are returned as the model's text (not parsed), as on `/v1/chat/completions`;
+  `json_schema` formats and file inputs are not supported.
 - `GET /api/status`, `GET /api/settings`, `GET /api/stats`: engine state, its settings, and per-request stats.
 - `POST /api/settings` with `{"mode": "draft1"}` or `{"drafts": 2, "p_draft": 0.7, "p_verify": 0.4}`: changes drafting
   while running.

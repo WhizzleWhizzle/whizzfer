@@ -5,8 +5,14 @@ conversation of previous_response_id in front), runs through the same prompt ren
 is reshaped: the model's thinking (the text before </think>) becomes a "reasoning" item, the rest a "message" item.
 Streaming sends the Responses event sequence (response.created ... response.completed).
 
+JSON mode (text.format {"type": "json_object"}): as OpenAI's, the input must mention JSON. The answer is the first JSON
+object the model writes (text around it, such as a ```json fence, is left out); generation stops at the end of the
+reply or 16 tokens after the object closes. This is not grammar-constrained
+decoding: a reply that still is not a valid JSON object ends with status "failed" (error code "invalid_json"), one
+cut off by max_output_tokens with status "incomplete", as OpenAI's.
+
 Not supported: tool calls in the output (the model's text is returned as it is, as by /v1/chat/completions),
-structured output formats (text.format other than "text"), file inputs and file ids, background mode.
+text.format json_schema, file inputs and file ids, background mode.
 """
 import collections
 import json
@@ -52,6 +58,67 @@ class Store:
             raise NotFound(f"response {rid!r} not found (the server keeps the last {self.cap} stored responses, "
                            f"in memory)")
         return v
+
+
+class JsonGate:
+    """passes the text of the first JSON object in a stream of text (from its "{" to the matching "}"), tracking
+    strings and escapes; done once the object has closed"""
+
+    def __init__(self):
+        self.started = self.done = self.in_str = self.esc = False
+        self.depth = 0
+        self.text = ""
+
+    def feed(self, s):
+        out = []
+        for ch in s:
+            if self.done:
+                break
+            if not self.started:
+                if ch == "{":
+                    self.started, self.depth = True, 1
+                    out.append(ch)
+                continue
+            out.append(ch)
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif ch == "\\":
+                    self.esc = True
+                elif ch == '"':
+                    self.in_str = False
+            elif ch == '"':
+                self.in_str = True
+            elif ch in "{[":
+                self.depth += 1
+            elif ch in "}]":
+                self.depth -= 1
+                if self.depth == 0:
+                    self.done = True
+        t = "".join(out)
+        self.text += t
+        return t
+
+    def problem(self):
+        """None if the text is one valid JSON object, else what is wrong"""
+        if not self.started:
+            return "the reply holds no JSON object"
+        if not self.done:
+            return "the JSON object is not closed"
+        try:
+            v = json.loads(self.text)
+        except ValueError as e:
+            return f"not valid JSON: {e}"
+        return None if isinstance(v, dict) else "not a JSON object"
+
+
+def _mentions_json(msgs):
+    for m in msgs:
+        c = m.get("content")
+        texts = [c] if isinstance(c, str) else [p.get("text", "") for p in c or [] if isinstance(p, dict)]
+        if any("json" in (t or "").lower() for t in texts):
+            return True
+    return False
 
 
 def _text_of(part):
@@ -183,8 +250,10 @@ class Request:
         if body.get("background"):
             raise BadRequest("background mode is not supported")
         fmt = ((body.get("text") or {}).get("format") or {}).get("type", "text")
-        if fmt != "text":
-            raise BadRequest(f"text.format {fmt!r} is not supported (plain text only)")
+        if fmt not in ("text", "json_object"):
+            raise BadRequest(f"text.format {fmt!r} is not supported (text or json_object)")
+        self.fmt = fmt
+        self.json = fmt == "json_object"
         self.body, self.id, self.created = body, new_id("resp"), int(time.time())
         self.prev = body.get("previous_response_id")
         self.store = body.get("store", True) is not False
@@ -198,6 +267,8 @@ class Request:
             raise BadRequest("input is required")
         msgs += input_messages(body["input"])
         self.messages = msgs  # what the conversation is after this request's input
+        if self.json and not _mentions_json(msgs):
+            raise BadRequest("text.format json_object needs the word JSON in the instructions or the input (as OpenAI)")
         chat = {"messages": [{k: v for k, v in m.items() if k != "_instructions"} for m in msgs]}
         eff = (body.get("reasoning") or {}).get("effort")
         if eff is not None:
@@ -215,41 +286,18 @@ class Request:
         chat["stream"] = bool(body.get("stream"))
         self.chat = chat
 
-    def response(self, status, output, usage=None, incomplete=None, model_id=""):
+    def response(self, status, output, usage=None, incomplete=None, model_id="", error=None):
         b = self.body
         return {"id": self.id, "object": "response", "created_at": self.created, "status": status,
-                "background": False, "error": None,
+                "background": False, "error": error,
                 "incomplete_details": {"reason": incomplete} if incomplete else None,
                 "instructions": b.get("instructions"), "max_output_tokens": self.chat["max_tokens"],
                 "model": model_id, "output": output, "parallel_tool_calls": False,
                 "previous_response_id": self.prev, "reasoning": {"effort": self.effort, "summary": None},
                 "store": self.store, "temperature": self.chat.get("temperature", 0.0),
-                "text": {"format": {"type": "text"}}, "tool_choice": b.get("tool_choice", "auto"),
+                "text": {"format": {"type": self.fmt}}, "tool_choice": b.get("tool_choice", "auto"),
                 "tools": b.get("tools") or [], "top_p": self.chat.get("top_p", 1.0), "truncation": "disabled",
                 "usage": usage, "user": b.get("user"), "metadata": b.get("metadata") or {}}
-
-
-def split_thinking(text, thinking):
-    """(reasoning, answer) of a reply; thinking: the prompt left the model inside <think>"""
-    if not thinking:
-        return None, text
-    i = text.find(THINK_END)
-    if i < 0:
-        return text, ""  # cut off while thinking
-    return text[:i].strip(), text[i + len(THINK_END):].lstrip()
-
-
-def output_items(reasoning, answer, status="completed", ids=None):
-    ids = ids or {}
-    items = []
-    if reasoning is not None:
-        items.append({"type": "reasoning", "id": ids.get("rs") or new_id("rs"), "summary": [],
-                      "content": [{"type": "reasoning_text", "text": reasoning}], "status": status})
-    if reasoning is None or answer or status == "completed":
-        items.append({"type": "message", "id": ids.get("msg") or new_id("msg"), "status": status,
-                      "role": "assistant", "content": [{"type": "output_text", "text": answer, "annotations": [],
-                                                        "logprobs": []}]})
-    return items
 
 
 def usage(n_in, cached, n_out, n_reasoning):
@@ -268,8 +316,9 @@ class Stream:
         self.acc = ""              # all reply text so far
         self.r_sent = 0            # reasoning chars sent
         self.ans_from = None if thinking else 0  # index in acc after </think>
-        self.ans_at = None         # index in acc where the answer starts (after </think> and leading white space)
-        self.a_sent = 0            # answer chars sent
+        self.a_raw = 0             # answer chars (from ans_from) looked at
+        self.answer = ""           # answer text sent
+        self.gate = JsonGate() if req.json else None
         self.ids = {"rs": new_id("rs"), "msg": new_id("msg")}
         self.items = []            # open / closed output items, in order: ("rs" | "msg", output_index)
         self.r_open = self.m_open = False
@@ -338,26 +387,39 @@ class Stream:
             self._close_reasoning()
             self.thinking = False
             self.ans_from = i + len(THINK_END)
-        if self.ans_at is None:
-            rest = self.acc[self.ans_from:]
-            lead = len(rest) - len(rest.lstrip())
-            if lead == len(rest):
-                return  # only white space so far
-            self.ans_at = self.ans_from + lead
-        delta = self.acc[self.ans_at + self.a_sent:]
+        new = self.acc[self.ans_from + self.a_raw:]
+        self.a_raw += len(new)
+        if self.gate is not None:
+            delta = self.gate.feed(new)
+        else:
+            delta = new if self.answer else new.lstrip()  # the answer's leading white space is left out
         if delta:
             if not self.m_open:
                 self._open_message()
             self.send("response.output_text.delta", item_id=self.ids["msg"], output_index=self.m_idx,
                       content_index=0, delta=delta, logprobs=[])
-            self.a_sent += len(delta)
+            self.answer += delta
+
+    @property
+    def done(self):
+        """JSON mode: the object has closed, generation can stop"""
+        return self.gate is not None and self.gate.done
 
     def finish(self, status, usage_obj, incomplete=None):
-        """closes the open items and sends response.completed / response.incomplete; returns the response object"""
+        """closes the open items and sends response.completed / incomplete / failed; returns (the response object,
+        reasoning, answer)"""
         if self.r_open:
             self.r_sent = len(self.acc)
             self._close_reasoning()
-        answer = self.acc[self.ans_at:] if self.ans_at is not None else ""
+        answer = self.answer
+        # what the model wrote after its thinking: the conversation continues from it (previous_response_id), so a
+        # follow-up prompt repeats the tokens fed and reuses the cache, also when JSON mode cut text around the object
+        self.raw_answer = self.acc[self.ans_from:].strip() if self.ans_from is not None else ""
+        error = None
+        if self.gate is not None and status == "completed":
+            bad = self.gate.problem()
+            if bad:
+                status, error = "failed", {"code": "invalid_json", "message": "JSON mode: " + bad}
         if not self.m_open and (status == "completed" or not self.had_thinking):
             self._open_message()
         if self.m_open:
@@ -377,6 +439,6 @@ class Stream:
         if self.m_open:
             items.append({"type": "message", "id": self.ids["msg"], "status": status, "role": "assistant",
                           "content": [{"type": "output_text", "text": answer, "annotations": [], "logprobs": []}]})
-        r = self.req.response(status, items, usage_obj, incomplete, self.model_id)
-        self.send("response.completed" if status == "completed" else "response.incomplete", response=r)
+        r = self.req.response(status, items, usage_obj, incomplete, self.model_id, error)
+        self.send("response." + status, response=r)
         return r, reasoning, answer
