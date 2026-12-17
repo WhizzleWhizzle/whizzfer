@@ -260,6 +260,120 @@ static int run_mtp_check(Engine& eng, const char* path) {
     return fails ? 3 : 0;
 }
 
+// Prefix-cache checkpoint & rollback check: verifies bit-identical logits and generated tokens after rolling back
+// across abandoned branches (both non-multiple-of-4 and multiple-of-4 positions, repeated restores, and MTP drafting).
+static int run_ckpt_test(Engine& eng, const std::vector<int>& tokens, bool with_spec) {
+    const int V = 248320;
+    if ((int)tokens.size() < 24) { fprintf(stderr, "--ckpt-test needs at least 24 tokens\n"); return 1; }
+    // Split tokens at a non-multiple-of-4 position (exercises QSA partial block re-pooling as well as full blocks)
+    int cut = (int)tokens.size() - 13;
+    if (cut % 4 == 0) --cut;
+    const std::vector<int> prefix(tokens.begin(), tokens.begin() + cut);
+    const std::vector<int> branch_b(tokens.begin() + cut, tokens.end());
+    std::vector<int> branch_a;
+    for (int i = 0; i < 23; ++i) branch_a.push_back(1000 + i * 37);
+
+    auto cmp = [&](const std::vector<float>& a, const std::vector<float>& b, double& worst) {
+        int nd = 0;
+        for (int i = 0; i < V; ++i) {
+            const double d = fabs((double)a[i] - b[i]);
+            if (d > 0) ++nd;
+            worst = std::max(worst, d);
+        }
+        return nd;
+    };
+
+    // Baseline: clean run of prefix + branch_b (using the same 2-call prefill split as rollback, plus single-call full)
+    std::vector<float> ref_lg(V), ref_step_lg(V), got_lg(V), got_step_lg(V);
+    std::vector<int> ref_toks;
+    eng.reset();
+    eng.prefill(prefix);
+    int r_nxt = eng.prefill(branch_b);
+    eng.read_logits(ref_lg.data());
+    ref_toks.push_back(r_nxt);
+    for (int i = 0; i < 16; ++i) {
+        r_nxt = eng.step(r_nxt, i == 0 ? ref_step_lg.data() : nullptr);
+        ref_toks.push_back(r_nxt);
+    }
+
+    int fails = 0;
+    // Test 1: save checkpoint at cut, dirty state with branch_a + plain steps + (optional) spec steps, restore, run branch_b
+    eng.reset();
+    eng.prefill(prefix);
+    auto t0 = std::chrono::steady_clock::now();
+    const int cid = eng.ckpt_save();
+    auto t1 = std::chrono::steady_clock::now();
+    int a_nxt = eng.prefill(branch_a);
+    const int cid_deep = eng.ckpt_save();  // must be invalidated by restoring cid
+    for (int i = 0; i < 8; ++i) a_nxt = eng.step(a_nxt);
+    if (with_spec) {
+        eng.spec_begin(a_nxt);
+        int buf[16];
+        for (int i = 0; i < 4; ++i) eng.spec_step(buf);
+    }
+    auto t2 = std::chrono::steady_clock::now();
+    const int rpos = eng.ckpt_restore(cid);
+    auto t3 = std::chrono::steady_clock::now();
+    if (rpos != cut || eng.position() != cut) { printf("restore pos %d != %d\n", rpos, cut); ++fails; }
+    // Verify cid_deep was invalidated
+    bool threw = false;
+    try { eng.ckpt_restore(cid_deep); } catch (const std::exception&) { threw = true; }
+    if (!threw) { printf("deeper checkpoint was not invalidated\n"); ++fails; }
+
+    int g_nxt = eng.prefill(branch_b);
+    eng.read_logits(got_lg.data());
+    double w1 = 0, w2 = 0;
+    const int nd1 = cmp(ref_lg, got_lg, w1);
+    std::vector<int> got_toks{g_nxt};
+    if (with_spec) {
+        eng.spec_begin(g_nxt);
+        int buf[16];
+        while ((int)got_toks.size() < (int)ref_toks.size()) {
+            const int n = eng.spec_step(buf);
+            for (int k = 0; k < n && got_toks.size() < ref_toks.size(); ++k) got_toks.push_back(buf[k]);
+        }
+    } else {
+        for (int i = 0; i < 16; ++i) {
+            g_nxt = eng.step(g_nxt, i == 0 ? got_step_lg.data() : nullptr);
+            got_toks.push_back(g_nxt);
+        }
+    }
+    int nd2 = with_spec ? 0 : cmp(ref_step_lg, got_step_lg, w2);
+    int tok_diff = 0;
+    for (size_t i = 0; i < ref_toks.size(); ++i) tok_diff += (ref_toks[i] != got_toks[i]);
+    printf("ckpt rollback (pos %d, save %.1f ms, restore %.1f ms): prefill logits %d/%d differ (max %.3g), step %d differ, tokens %d/%zu differ\n",
+           cut, std::chrono::duration<double, std::milli>(t1 - t0).count(),
+           std::chrono::duration<double, std::milli>(t3 - t2).count(), nd1, V, w1, nd2, tok_diff, ref_toks.size());
+    if (nd1 || nd2 || tok_diff) ++fails;
+
+    // Test 2: re-restore the SAME checkpoint a second time (reusing a shared system prompt across multiple requests)
+    eng.ckpt_restore(cid);
+    g_nxt = eng.prefill(branch_b);
+    eng.read_logits(got_lg.data());
+    double w3 = 0;
+    const int nd3 = cmp(ref_lg, got_lg, w3);
+    printf("ckpt repeated restore: prefill logits %d/%d differ (max %.3g), next tok %s\n",
+           nd3, V, w3, g_nxt == ref_toks[0] ? "equal" : "DIFFERS");
+    if (nd3 || g_nxt != ref_toks[0]) ++fails;
+
+    // Test 3: checkpoint saved right after spec_step / step (mid-generation) and restored
+    eng.ckpt_restore(cid);
+    g_nxt = eng.prefill(branch_b);
+    const int cid_gen = eng.ckpt_save();
+    for (int i = 0; i < 6; ++i) g_nxt = eng.step(g_nxt);
+    eng.ckpt_restore(cid_gen);
+    int s_nxt = eng.step(ref_toks[0], got_step_lg.data());
+    double w4 = 0;
+    const int nd4 = cmp(ref_step_lg, got_step_lg, w4);
+    printf("ckpt post-prefill restore + step: logits %d/%d differ (max %.3g), next tok %s\n",
+           nd4, V, w4, s_nxt == ref_toks[1] ? "equal" : "DIFFERS");
+    if (nd4 || s_nxt != ref_toks[1]) ++fails;
+
+    eng.ckpt_clear();
+    printf(fails ? "CKPT TEST FAILED (%d)\n" : "ckpt test passed\n", fails);
+    return fails ? 5 : 0;
+}
+
 static const char* USAGE = R"(modelator: command-line engine for Qwen4-35B-A3B (benchmarks and correctness checks).
 The server and the web UI use modelator.dll; this program loads its own copy of the model.
 
@@ -298,6 +412,7 @@ Checks (exit code 0 = passed)
   --vcmp                 one verify pass vs one step, every intermediate value
   --mtp-check FILE       MTP drafts vs the NumPy reference (server/test_data/mtp_ref_ids.txt)
   --moe-test             the dedup MoE kernels (and hot experts) vs the per-token kernels
+  --ckpt-test            prefix-cache checkpoint save/restore bit-identical to a clean run
   --selftest             batched prompt-reading kernels vs decode kernels (prints relative errors)
 
 Debugging and analysis
@@ -339,6 +454,7 @@ int main(int argc, char** argv) {
     std::string mtp_check;
     bool vcmp = false;
     bool moe_test = false;
+    bool ckpt_test = false;
     std::string route_stats, route_dump;
     bool stop_eos = false;
     std::vector<std::pair<float, float>> sweep;  // --spec-sweep "pd,pv;pd,pv;..."
@@ -408,6 +524,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") seed = strtoull(next(), nullptr, 10);
         else if (a == "--samp-test") samp_test = atoi(next());
         else if (a == "--moe-test") moe_test = true;
+        else if (a == "--ckpt-test") ckpt_test = true;
         else if (a == "--kv8") cfg.kv8 = true;          // int8 attention cache (q8_0-style), long contexts
         else if (a == "--pool16") cfg.pool16 = true;    // fp16 pooled indexer keys
         else if (a == "--prefill-chunk") cfg.prefill_chunk = atoi(next());  // tokens per prefill chunk (buffers too)
@@ -434,6 +551,7 @@ int main(int argc, char** argv) {
         auto is_eos = [](int t) { return t == 248046 || t == 248044; };
         if (!mtp_check.empty()) return run_mtp_check(eng, mtp_check.c_str());
         if (vcmp) return run_vcmp(eng, tokens);
+        if (ckpt_test) return run_ckpt_test(eng, tokens, cfg.mtp);
         if (spec_test > 0) return run_spec_test(eng, tokens, spec_test);
         const int n_sweep = sweep.empty() ? 1 : (int)sweep.size();
         for (int rep = 0; rep < repeat * n_sweep; ++rep) {

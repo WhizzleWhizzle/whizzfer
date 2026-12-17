@@ -294,6 +294,9 @@ details.think .txt { color: var(--ink2); font-size: 14px; margin-top: 6px; }
 
 /* the instrument column */
 .inst { border-left: 1px solid var(--line); background: var(--p1); overflow-y: auto; display: flex; flex-direction: column; }
+.inst-bar { display: flex; align-items: center; gap: 8px; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.inst-meta { font: 500 11px var(--mono); color: var(--ink3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.inst-meta.live { color: var(--live); }
 .isec { padding: 14px 16px 16px; border-bottom: 1px solid var(--line); }
 .isec .lbl { display: flex; justify-content: space-between; margin-bottom: 8px; }
 .isec .lbl em { font-style: normal; color: var(--ink3); text-transform: none; letter-spacing: 0; font-weight: 500; }
@@ -328,6 +331,7 @@ details.think .txt { color: var(--ink2); font-size: 14px; margin-top: 6px; }
 .vrow small { grid-column: 2 / -1; font: 10.5px var(--mono); color: var(--ink3); margin-top: -3px; }
 @media (max-width: 1180px) {
   .inst { order: -1; flex-direction: row; border-left: 0; border-bottom: 1px solid var(--line); overflow-x: auto; overflow-y: hidden; }
+  .inst-bar { display: none; }
   .isec { flex: none; border-bottom: 0; border-right: 1px solid var(--line); padding: 8px 16px 10px; }
   .isec .lbl { margin-bottom: 2px; gap: 14px; }
   .readout b { font-size: 28px; }
@@ -483,10 +487,16 @@ details.think .txt { color: var(--ink2); font-size: 14px; margin-top: 6px; }
           </div>
         </div>
         <aside class="inst" id="inst">
+          <div class="inst-bar">
+            <span class="seg sm" id="instScope"><button type="button" data-scope="session" class="on">Session</button><button type="button" data-scope="last">Last</button></span>
+            <span class="grow"></span>
+            <span class="inst-meta" id="instMeta"></span>
+          </div>
           <div class="isec"><div class="lbl">Generation <em id="spdNote">tok/s</em></div>
             <div class="readout" id="spdRead"><b id="spdVal">–</b><span>tok/s</span></div>
             <svg id="spdTrace" viewBox="0 0 300 46" preserveAspectRatio="none"></svg>
-            <div class="subrow"><span>first token <b id="spdTtft">–</b></span><span>tokens <b id="spdTok">–</b></span></div></div>
+            <div class="subrow"><span id="spdTtftWrap">first token <b id="spdTtft">–</b></span><span>tokens <b id="spdTok">–</b></span></div>
+            <div class="subrow" id="spdCacheRow" hidden><span>cache <b id="spdCache">–</b></span><span id="spdCacheSub"></span></div></div>
           <div class="isec"><div class="lbl">Tokens per verify pass <em id="tppNote"></em></div>
             <div class="readout"><b id="tppVal">–</b><span id="tppSub"></span></div>
             <div class="hist" id="hist"></div></div>
@@ -719,7 +729,8 @@ async function poll() {
   try { st = await api("/api/state"); } catch (e) { st = null; }
   renderState();
   clearTimeout(pollTimer);
-  pollTimer = setTimeout(poll, st && st.engine === "loading" ? 800 : 2500);
+  const active = !!(st && st.status && st.status.active);
+  pollTimer = setTimeout(poll, st && st.engine === "loading" ? 800 : active ? 500 : 2500);
 }
 function engineSplit() {  // first layer on the second GPU, from the engine log ("layers 0-24 experts on dev0, 25-39 on dev1")
   if (!st || (st.engine !== "ready" && st.engine !== "loading")) return null;
@@ -749,6 +760,7 @@ function renderState() {
   $("loadedKv").innerHTML = ev && s ? kvHtml([["Context", `${fmt(ev.ctx)} tokens`], ["In use", `${fmt(s.position)} tokens`],
     ["Drafting", s.spec ? `${modeName(s.mode)} · ≤${s.spec}` + (s.p_draft ? ` · ${s.p_draft}/${s.p_verify}` : "") : "off"],
     ["Attention cache", ev.kv8 ? "int8" : "fp16"], ["Pooled keys", ev.pool16 ? "fp16" : "fp32"], ["Prompt chunk", fmt(ev.prefill_chunk)],
+    ["Prefix rollback", s.engine_features && s.engine_features.prefix_rollback ? `on (${fmt(s.checkpoints || 0)} saved)` : "off"],
     ["Split", engineSplit() != null ? `layers 0–${engineSplit() - 1} | ${engineSplit()}–39` : "–"], ["Loaded in", st.loaded_s ? `${fmt(st.loaded_s, 0)} s` : "–"]])
     : kvHtml([["Engine", e === "loading" ? "loading" : "not loaded"]]);
   $("memKv").innerHTML = kvHtml([
@@ -834,40 +846,184 @@ function verification() {
   return rows;
 }
 const live = { pts: [], rates: [], t0: null, n: 0 };
+let instScope = localStorage.getItem("mdl-inst-scope") === "last" ? "last" : "session";
+function epLabel(ep) { return ep === "/v1/responses" ? "responses" : ep === "/v1/chat/completions" ? "chat" : ""; }
+function mergeHist(a, b) {
+  const out = {};
+  for (const src of [a, b]) if (src) for (const [k, v] of Object.entries(src)) if (v > 0) out[+k] = (out[+k] || 0) + v;
+  return out;
+}
+function mergeRawSpec(a, b) {
+  if (!a && !b) return null;
+  const x = a || [0, 0, 0, 0], y = b || [0, 0, 0, 0];
+  const r = [x[0] + y[0], x[1] + y[1], x[2] + y[2], x[3] + y[3]];
+  return r[0] > 0 ? r : null;
+}
+function renderScopeBtns() {
+  $("instScope").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.scope === instScope));
+}
+$("instScope").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-scope]");
+  if (!b) return;
+  instScope = b.dataset.scope;
+  localStorage.setItem("mdl-inst-scope", instScope);
+  renderScopeBtns();
+  renderInstrument();
+});
+renderScopeBtns();
 function renderInstrument() {
   if (!schema) return;
   const m = lastReply(), s = st && st.status, ev = st && st.engine_values;
+  const srvActive = s && s.active, sess = s && s.session, last = s && s.last;
+  const tot = sess && sess.totals;
+  const localStreaming = !!(busy && ctrl && live.t0 !== null);
+  const isLive = localStreaming || !!srvActive;
+  const wantSess = instScope === "session";
+
+  // scope header status
+  let metaText = "";
+  if (localStreaming) metaText = "live · chat";
+  else if (srvActive) metaText = `${srvActive.phase === "prefill" ? "prefill" : "live"} · ${epLabel(srvActive.endpoint) || "api"}`;
+  else if (wantSess && tot && tot.requests > 0) metaText = `${fmt(tot.requests)} ${tot.requests === 1 ? "reply" : "replies"}`;
+  else if (last) metaText = [epLabel(last.endpoint), last.t ? new Date(last.t * 1000).toLocaleTimeString(LOCALE) : ""].filter(Boolean).join(" · ");
+  $("instMeta").textContent = metaText;
+  $("instMeta").classList.toggle("live", isLive);
+
   // generation
-  const streaming = busy && ctrl && live.t0 !== null;
-  const tps = streaming ? (live.n > 1 ? ((live.n - 1) * 1000) / (performance.now() - live.t0) : null) : m && m.final ? m.final.timings.predicted_per_second : null;
-  $("spdVal").textContent = tps ? fmt(tps, streaming ? 0 : 1) : "–";
+  let tps = null, note = "", ttftLbl = "first token", ttft = null, tokStr = "–", trace = [], cacheVal = null, cacheSub = "";
+  if (localStreaming) {
+    tps = live.n > 1 ? ((live.n - 1) * 1000) / (performance.now() - live.t0) : null;
+    note = "live";
+    ttft = live.ttft;
+    tokStr = fmt(live.n);
+    trace = live.rates;
+    if (srvActive && srvActive.prompt_tokens) {
+      cacheVal = `${fmt(srvActive.reused_tokens)} / ${fmt(srvActive.prompt_tokens)}`;
+      if (srvActive.reused_tokens === 0 && srvActive.matched_tokens > 0) cacheSub = `${compact(srvActive.matched_tokens)} match`;
+    }
+  } else if (srvActive) {
+    tps = srvActive.predicted_per_second;
+    note = srvActive.phase === "prefill" ? "prefilling…" : "live" + (epLabel(srvActive.endpoint) ? ` · ${epLabel(srvActive.endpoint)}` : "");
+    ttft = srvActive.prompt_ms;
+    tokStr = srvActive.completion_tokens ? fmt(srvActive.completion_tokens) : "–";
+    trace = srvActive.rates || [];
+    if (srvActive.prompt_tokens) {
+      cacheVal = srvActive.phase === "prefill" ? `${fmt(srvActive.prompt_tokens)} prompt` : `${fmt(srvActive.reused_tokens)} / ${fmt(srvActive.prompt_tokens)}`;
+      if (srvActive.phase !== "prefill" && srvActive.reused_tokens === 0 && srvActive.matched_tokens > 0) cacheSub = `${compact(srvActive.matched_tokens)} match`;
+    }
+  } else if (wantSess && tot && tot.requests > 0) {
+    tps = tot.gen_s > 0 && tot.completion_tokens > 0 ? tot.completion_tokens / tot.gen_s : (last ? last.predicted_per_second : null);
+    note = "session avg";
+    ttftLbl = "avg ttft";
+    ttft = (tot.prompt_s / tot.requests) * 1000;
+    tokStr = compact(tot.completion_tokens);
+    trace = (sess.recent_tps && sess.recent_tps.length > 1) ? sess.recent_tps : (last && last.rates) || [];
+    if (tot.prompt_tokens > 0) {
+      const pct = (100 * tot.reused_tokens) / tot.prompt_tokens;
+      cacheVal = `${fmt(pct, 0)}%`;
+      cacheSub = `${compact(tot.reused_tokens)} / ${compact(tot.prompt_tokens)}`;
+    }
+  } else if (last) {
+    tps = last.predicted_per_second;
+    note = epLabel(last.endpoint) ? `last · ${epLabel(last.endpoint)}` : "last reply";
+    ttft = last.prompt_ms;
+    tokStr = fmt(last.completion_tokens);
+    trace = (last.rates && last.rates.length > 1) ? last.rates : (m && m.rates) || [];
+    if (last.prompt_tokens > 0) {
+      cacheVal = `${fmt(last.reused_tokens)} / ${fmt(last.prompt_tokens)}`;
+      if (last.reused_tokens === 0 && last.matched_tokens > 0) cacheSub = `${compact(last.matched_tokens)} match`;
+    }
+  } else if (m && m.final) {
+    tps = m.final.timings.predicted_per_second;
+    note = "last reply";
+    ttft = m.ttft;
+    tokStr = fmt(m.final.usage.completion_tokens);
+    trace = m.rates || [];
+  }
+
+  $("spdVal").textContent = tps ? fmt(tps, isLive ? 0 : 1) : "–";
   $("spdVal").classList.toggle("nil", !tps);
-  $("spdRead").classList.toggle("live", !!streaming);
-  $("spdNote").textContent = streaming ? "live" : m && m.final ? "last reply" : "";
-  $("spdTok").textContent = streaming ? fmt(live.n) : m && m.final ? fmt(m.final.usage.completion_tokens) : "–";
-  const ttft = streaming ? live.ttft : m && m.ttft;
-  $("spdTtft").textContent = ttft != null ? `${fmt(ttft, 0)} ms` : "–";
-  const r = streaming ? live.rates : (m && m.rates) || [];
-  if (r.length > 1) {
-    const mx = niceMax(Math.max(...r) * 1.1), W = 300, H = 46;
-    const pts = r.map((v, i) => `${((i / (r.length - 1)) * W).toFixed(1)},${(H - 3 - (v / mx) * (H - 8)).toFixed(1)}`).join(" ");
+  $("spdRead").classList.toggle("live", isLive);
+  $("spdNote").textContent = note;
+  $("spdTtftWrap").innerHTML = `${ttftLbl} <b id="spdTtft">${ttft != null ? `${fmt(ttft, 0)} ms` : "–"}</b>`;
+  $("spdTok").textContent = tokStr;
+  $("spdCacheRow").hidden = cacheVal == null;
+  if (cacheVal != null) {
+    $("spdCache").textContent = cacheVal;
+    $("spdCacheSub").textContent = cacheSub;
+  }
+  if (trace.length > 1) {
+    const mx = niceMax(Math.max(...trace) * 1.1), W = 300, H = 46;
+    const pts = trace.map((v, i) => `${((i / (trace.length - 1)) * W).toFixed(1)},${(H - 3 - (v / mx) * (H - 8)).toFixed(1)}`).join(" ");
     $("spdTrace").innerHTML = `<line x1="0" x2="${W}" y1="${H - 3}" y2="${H - 3}" stroke="var(--axis)"/><polyline points="0,${H - 3} ${pts} ${W},${H - 3}" fill="var(--live)" opacity=".08"/>` +
       `<polyline points="${pts}" fill="none" stroke="var(--live)" stroke-width="1.6" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>` +
       `<text x="${W}" y="9" text-anchor="end" font-family="var(--mono)" font-size="9" fill="var(--ink3)">${fmt(mx)} tok/s</text>`;
   } else $("spdTrace").innerHTML = `<line x1="0" x2="300" y1="43" y2="43" stroke="var(--axis)"/>`;
-  // tokens per pass
-  const spans = m ? m.spans : [];
-  const { h, passes } = passHist(spans);
-  const n = spans.filter((x) => x[1] !== "p").length;
-  const dd = m && m.final && m.final.timings.drafting;
-  $("tppVal").textContent = dd ? fmt(dd.tokens_per_pass, 2) : passes ? fmt(n / passes, 2) : "–";
-  $("tppSub").textContent = dd && dd.passes ? `${fmt(dd.passes)} passes` : passes ? `${fmt(passes)} passes` : "";
-  $("tppVal").classList.toggle("nil", $("tppVal").textContent === "–");
-  const d = m && m.final && m.final.timings.drafting;
-  $("tppNote").textContent = d && d.drafts_kept != null ? `${fmt(100 * d.drafts_kept, 0)}% drafts kept` : "";
-  const keys = [1, 2, 3, 4].filter((k) => h[k] || k <= ((s && s.spec) || 2) + 1);
+
+  // tokens per verify pass (session-wide across all endpoints, or last/live request)
+  let h = {}, passes = 0, tpp = null, kept = null;
+  if (wantSess && sess) {
+    h = mergeHist(sess.pass_hist, srvActive ? srvActive.pass_hist : null);
+    const raw = mergeRawSpec(sess.raw_spec, srvActive ? srvActive.raw_spec : null);
+    const hPasses = Object.values(h).reduce((a, b) => a + b, 0);
+    if (raw && raw[0] > 0) {
+      passes = raw[0];
+      tpp = (raw[3] + raw[0]) / raw[0];
+      kept = raw[1] - raw[0] > 0 ? raw[3] / (raw[1] - raw[0]) : null;
+    } else if (hPasses > 0) {
+      passes = hPasses;
+      tpp = Object.entries(h).reduce((a, [k, v]) => a + (+k) * v, 0) / hPasses;
+    }
+  } else if (wantSess && !sess) {
+    // fallback for an older serve.py without s.session: sum across local chat replies
+    let allSpans = [];
+    for (const msg of msgs) if (msg.role === "assistant" && msg.spans.length) allSpans = allSpans.concat(msg.spans);
+    const ph = passHist(allSpans);
+    h = ph.h; passes = ph.passes;
+    const n = allSpans.filter((x) => x[1] !== "p").length;
+    tpp = passes ? n / passes : null;
+  } else if (localStreaming && m && m.spans.length) {
+    const ph = passHist(m.spans);
+    h = ph.h; passes = ph.passes;
+    const n = m.spans.filter((x) => x[1] !== "p").length;
+    tpp = passes ? n / passes : null;
+    if (srvActive && srvActive.drafting && srvActive.drafting.drafts_kept != null) kept = srvActive.drafting.drafts_kept;
+  } else if (srvActive) {
+    h = mergeHist(srvActive.pass_hist, null);
+    const d = srvActive.drafting;
+    const hPasses = Object.values(h).reduce((a, b) => a + b, 0);
+    passes = d && d.passes ? d.passes : hPasses;
+    tpp = d ? d.tokens_per_pass : (hPasses ? Object.entries(h).reduce((a, [k, v]) => a + (+k) * v, 0) / hPasses : null);
+    kept = d ? d.drafts_kept : null;
+  } else if (last) {
+    h = mergeHist(last.pass_hist, null);
+    const d = last.drafting;
+    const hPasses = Object.values(h).reduce((a, b) => a + b, 0);
+    passes = d && d.passes ? d.passes : hPasses;
+    tpp = d ? d.tokens_per_pass : (hPasses ? Object.entries(h).reduce((a, [k, v]) => a + (+k) * v, 0) / hPasses : null);
+    kept = d ? d.drafts_kept : null;
+    if (!hPasses && m && m.spans.length) { const ph = passHist(m.spans); h = ph.h; if (!passes) passes = ph.passes; }
+  } else if (m) {
+    const ph = passHist(m.spans);
+    h = ph.h; passes = ph.passes;
+    const d = m.final && m.final.timings.drafting;
+    const n = m.spans.filter((x) => x[1] !== "p").length;
+    tpp = d ? d.tokens_per_pass : (passes ? n / passes : null);
+    if (d && d.passes) passes = d.passes;
+    kept = d ? d.drafts_kept : null;
+  }
+  const hTotal = Object.values(h).reduce((a, b) => a + b, 0);
+  $("tppVal").textContent = tpp != null ? fmt(tpp, 2) : "–";
+  $("tppSub").textContent = passes ? `${fmt(passes)} passes` : "";
+  $("tppVal").classList.toggle("nil", tpp == null);
+  $("tppNote").textContent = kept != null ? `${fmt(100 * kept, 0)}% drafts kept` : "";
+  const maxKey = Math.max(0, ...Object.keys(h).map(Number).filter((k) => h[k] > 0));
+  const minRows = Math.min(4, ((s && s.spec) || 2) + 1);
+  const topKey = Math.max(minRows, maxKey);
+  const keys = [];
+  for (let k = 1; k <= topKey; k++) if (h[k] || k <= minRows) keys.push(k);
   const hmax = Math.max(1, ...Object.values(h));
-  $("hist").innerHTML = keys.map((k) => `<div class="hrow"><span>${k} token${k > 1 ? "s" : ""}</span><div class="hbar"><i style="width:${(100 * (h[k] || 0)) / hmax}%"></i></div><b>${passes ? fmt((100 * (h[k] || 0)) / passes, 0) + "%" : "–"}</b></div>`).join("");
+  $("hist").innerHTML = keys.map((k) => `<div class="hrow"><span>${k} token${k > 1 ? "s" : ""}</span><div class="hbar"><i style="width:${(100 * (h[k] || 0)) / hmax}%"></i></div><b>${hTotal ? fmt((100 * (h[k] || 0)) / hTotal, 0) + "%" : "–"}</b></div>`).join("");
   // placement
   const split = engineSplit(), mtp = s && s.mtp;
   let cells = "";
@@ -1172,8 +1328,8 @@ function renderStats(d) {
     tile("Context", compact(e.position), "tok", `of ${fmt(e.ctx)}`),
     tile("Engine RAM", smp && smp.engine_ram_mb ? gb(smp.engine_ram_mb) : "–", "GB", e.loaded_s ? `loaded in ${fmt(e.loaded_s, 0)} s` : ""),
   ].join("") : `<div class="tile wide"><div class="grow"><div class="v" style="font-size:20px">Engine not loaded</div></div><button class="btn primary" onclick="loadEngine()">Load</button></div>`;
-  const tipReq = (r, i) => `<b>#${i + 1}</b> · ${new Date(r.t * 1000).toLocaleTimeString(LOCALE)}<br>${fmt(r.predicted_per_second, 1)} tok/s · ${fmt(r.completion_tokens)} tok<br>` +
-    `prompt ${fmt(r.prompt_tokens)} (${fmt(r.reused_tokens)} reused) · ${fmt(r.prompt_ms, 0)} ms` + (r.drafting ? `<br>${fmt(r.drafting.tokens_per_pass, 2)} tok/pass · ${r.drafting.drafts_kept == null ? "–" : fmt(100 * r.drafting.drafts_kept, 0) + "% kept"}` : "");
+  const tipReq = (r, i) => `<b>#${i + 1}</b>${epLabel(r.endpoint) ? " · " + epLabel(r.endpoint) : ""} · ${new Date(r.t * 1000).toLocaleTimeString(LOCALE)}<br>${fmt(r.predicted_per_second, 1)} tok/s · ${fmt(r.completion_tokens)} tok<br>` +
+    `prompt ${fmt(r.prompt_tokens)} (${fmt(r.reused_tokens)} reused${r.reused_tokens === 0 && r.matched_tokens > 0 ? `, matched ${fmt(r.matched_tokens)}/${fmt(r.prev_seq_tokens)}` : ""}) · ${fmt(r.prompt_ms, 0)} ms` + (r.drafting ? `<br>${fmt(r.drafting.tokens_per_pass, 2)} tok/pass · ${r.drafting.drafts_kept == null ? "–" : fmt(100 * r.drafting.drafts_kept, 0) + "% kept"}` : "");
   lineChart($("chGen"), { series: [{ name: "tok/s", color: "--s1", pts: reqs.map((r, i) => [i + 1, r.predicted_per_second]) }],
     xFmt: (x) => "#" + x, yFmt: (y) => fmt(y), tip: (i) => tipReq(reqs[i], i), empty: "NO REQUESTS YET", dots: true });
   const pre = reqs.map((r, i) => [i, r]).filter(([, r]) => r.prompt_tokens - r.reused_tokens >= 128);
@@ -1185,11 +1341,16 @@ function renderStats(d) {
   const memMax = Math.max(1, ...totals.slice(0, 2)) / 1024;
   lineChart($("chUtil"), { series: ser((g) => g.util), yMax: 100, xFmt: tfmt, yFmt: (y) => fmt(y) + "%", empty: "COLLECTING SAMPLES", time: true });
   lineChart($("chMem"), { series: ser((g) => g.mem_mb / 1024), yMax: niceMax(memMax), xFmt: tfmt, yFmt: (y) => fmt(y), empty: "COLLECTING SAMPLES", time: true });
-  $("reqTable").innerHTML = reqs.length ? `<tr><th>#</th><th class="l">Time</th><th>Prompt</th><th>Reused</th><th>Prompt tok/s</th><th>Reply</th><th>tok/s</th><th>tok/pass</th><th>Kept</th><th class="l">Mode</th></tr>` +
-    reqs.map((r, i) => [r, i]).reverse().map(([r, i]) => `<tr><td>${i + 1}</td><td class="l">${new Date(r.t * 1000).toLocaleTimeString(LOCALE)}</td>
-      <td>${fmt(r.prompt_tokens)}</td><td>${fmt(r.reused_tokens)}</td><td>${r.prompt_tokens - r.reused_tokens >= 128 ? fmt(r.prompt_per_second, 0) : "–"}</td>
+  $("reqTable").innerHTML = reqs.length ? `<tr><th>#</th><th class="l">Time</th><th class="l">API</th><th>Prompt</th><th>Reused</th><th>Prompt tok/s</th><th>Reply</th><th>tok/s</th><th>tok/pass</th><th>Kept</th><th class="l">Mode</th></tr>` +
+    reqs.map((r, i) => [r, i]).reverse().map(([r, i]) => {
+      const reusedCell = r.reused_tokens === 0 && r.matched_tokens > 0
+        ? `<span title="matched ${fmt(r.matched_tokens)} / ${fmt(r.prev_seq_tokens)} cached tokens before diverging (reset)">0 <small style="color:var(--ink3)">(${compact(r.matched_tokens)} match)</small></span>`
+        : fmt(r.reused_tokens);
+      return `<tr><td>${i + 1}</td><td class="l">${new Date(r.t * 1000).toLocaleTimeString(LOCALE)}</td><td class="l">${esc(epLabel(r.endpoint) || "–")}</td>
+      <td>${fmt(r.prompt_tokens)}</td><td>${reusedCell}</td><td>${r.prompt_tokens - r.reused_tokens >= 128 ? fmt(r.prompt_per_second, 0) : "–"}</td>
       <td>${fmt(r.completion_tokens)}</td><td><b>${fmt(r.predicted_per_second, 1)}</b></td><td>${r.drafting ? fmt(r.drafting.tokens_per_pass, 2) : "1.00"}</td>
-      <td>${r.drafting && r.drafting.drafts_kept != null ? fmt(100 * r.drafting.drafts_kept, 0) + "%" : "–"}</td><td class="l">${esc(modeName(r.mode))}</td></tr>`).join("")
+      <td>${r.drafting && r.drafting.drafts_kept != null ? fmt(100 * r.drafting.drafts_kept, 0) + "%" : "–"}</td><td class="l">${esc(modeName(r.mode))}</td></tr>`;
+    }).join("")
     : `<tr><td class="l note">No requests yet.</td></tr>`;
 }
 function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p; return 10 * p; }

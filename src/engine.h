@@ -51,8 +51,14 @@ public:
     explicit Engine(const EngineConfig& cfg);
     ~Engine();
 
-    // Reset the sequence state (KV cache, recurrent state, histories).
+    // Reset the sequence state (KV cache, recurrent state, histories, saved checkpoints).
     void reset();
+    // ---- prefix-cache checkpoints: snapshot/restore the fixed-size recurrent/conv states in host RAM (~64 MiB);
+    // KV cache slots 0..pos-1 remain untouched in VRAM so rolling back reuses the cached prefix bit-identically.
+    int ckpt_save();               // snapshot at position() (> 0); returns checkpoint id (> 0)
+    int ckpt_restore(int id);      // roll back to a saved checkpoint (invalidates deeper ones); returns restored pos
+    void ckpt_drop(int id);        // free one saved checkpoint (no-op if unknown)
+    void ckpt_clear();             // free all saved checkpoints
     // Feed one token at position pos (must be the next position). Returns the next token (greedy, or sampled: set_sampling).
     // If logits != nullptr, copies the 248320 logits there.
     int step(int token, float* logits = nullptr);

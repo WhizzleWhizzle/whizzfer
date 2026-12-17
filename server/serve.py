@@ -84,10 +84,18 @@ class Model:
         self.sampling = (0.0, 1.0, 0, 0)  # temperature, top_p, top_k, seed now set in the engine
         self.has_v3 = hasattr(L, "mdl_spec_set")    # switch drafting while running
         self.has_v4 = hasattr(L, "mdl_create4")     # int8 cache, fp16 pooled keys, prefill chunk size
+        self.has_ckpt = hasattr(L, "mdl_ckpt_save")  # prefix-cache rollback checkpoints (API 9)
         if self.has_v3:
             L.mdl_spec_set.restype = ctypes.c_int
             L.mdl_spec_set.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float]
             L.mdl_spec_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
+        if self.has_ckpt:
+            L.mdl_ckpt_save.restype = ctypes.c_int
+            L.mdl_ckpt_save.argtypes = [ctypes.c_void_p]
+            L.mdl_ckpt_restore.restype = ctypes.c_int
+            L.mdl_ckpt_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.mdl_ckpt_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.mdl_ckpt_clear.argtypes = [ctypes.c_void_p]
         drafts = v["drafts"] if v["mtp"] else 0
         # with the MTP head loaded the engine always has drafting set up (at least 1 draft); "no drafting" is then
         # plain decoding in this server, switchable back on without a reload
@@ -165,12 +173,19 @@ class Model:
         self.ctx = v["ctx"]
         self.seq = []             # tokens fed so far
         self.seq_images = []      # Img.key() of the images among them (their tokens are all IMAGE_PAD)
+        self.ckpts = []           # [(ckpt_id, pos, pinned)] along self.seq, ascending by pos
+        self.max_ckpts = 16       # ~1 GiB host RAM budget (16 x ~64 MiB recurrent-state checkpoints)
+        self.ckpt_stride = 2048   # periodic checkpoint interval during long prefills
         self.inflight = False     # a launched step not yet waited for
         self.pending = None       # greedy prediction after self.seq
         self.lock = threading.Lock()
+        self.stats_lock = threading.Lock()
         self.history = collections.deque(maxlen=500)
         self.totals = {"requests": 0, "prompt_tokens": 0, "reused_tokens": 0, "completion_tokens": 0,
                        "prompt_s": 0.0, "gen_s": 0.0}
+        self.session_pass_hist = {}  # tokens per verify pass (str "1".."8") -> count across the whole session
+        self.session_draft = {"passes": 0, "verified": 0, "rows": 0, "accepted": 0}
+        self.active = None           # live state of the currently running request (any endpoint), or None
         self.started = time.time()
         self.loaded_s = None
 
@@ -226,41 +241,130 @@ class Model:
         self.v.update(drafts=drafts, p_draft=p_draft, p_verify=p_verify)
         self.mode = cfg.mode_of(self.v)
 
-    def spec_stats(self):
-        """since the last spec_begin: passes, tokens per pass, drafts verified per pass, draft rows per pass, kept"""
+    def spec_stats_raw(self):
+        """since the last spec_begin: (passes, verified, rows, accepted), or None"""
         if not self.has_v3:
             return None
         st = (ctypes.c_double * 4)()
         self.lib.mdl_spec_stats(self.h, st)
-        passes, verified, rows, accepted = st[0], st[1], st[2], st[3]
-        if passes <= 0:
-            return None
-        drafted = verified - passes
-        return {"passes": int(passes), "tokens_per_pass": (accepted + passes) / passes,
-                "drafts_per_pass": drafted / passes, "draft_rows_per_pass": rows / passes,
-                "drafts_kept": accepted / drafted if drafted > 0 else None}
+        passes, verified, rows, accepted = int(st[0]), int(st[1]), int(st[2]), int(st[3])
+        return (passes, verified, rows, accepted) if passes > 0 else None
+
+    @staticmethod
+    def _drafting_summary(raw, pass_hist=None):
+        """format drafting summary from (passes, verified, rows, accepted), falling back to pass_hist"""
+        if raw and raw[0] > 0:
+            passes, verified, rows, accepted = raw
+            drafted = verified - passes
+            return {"passes": passes, "tokens_per_pass": (accepted + passes) / passes,
+                    "drafts_per_pass": drafted / passes, "draft_rows_per_pass": rows / passes,
+                    "drafts_kept": accepted / drafted if drafted > 0 else None}
+        if pass_hist:
+            passes = sum(pass_hist.values())
+            if passes > 0:
+                toks = sum(int(k) * v for k, v in pass_hist.items())
+                return {"passes": passes, "tokens_per_pass": toks / passes,
+                        "drafts_per_pass": None, "draft_rows_per_pass": None, "drafts_kept": None}
+        return None
+
+    def spec_stats(self):
+        """since the last spec_begin: passes, tokens per pass, drafts verified per pass, draft rows per pass, kept"""
+        return self._drafting_summary(self.spec_stats_raw())
+
+    def begin_request(self, endpoint, prompt_tokens):
+        with self.stats_lock:
+            self.active = {"endpoint": endpoint, "phase": "prefill", "started": time.time(),
+                           "prompt_tokens": prompt_tokens, "reused_tokens": 0, "matched_tokens": 0,
+                           "prev_seq_tokens": len(self.seq), "prompt_ms": None, "completion_tokens": 0,
+                           "predicted_per_second": None, "rates": [], "pass_hist": {},
+                           "drafting": None, "raw_spec": None, "mode": self.mode or "custom", "spec": self.spec}
+
+    def update_prefill(self, reused, matched, prev_n, prompt_ms):
+        with self.stats_lock:
+            if self.active is not None:
+                self.active.update(phase="generating", reused_tokens=reused, matched_tokens=matched,
+                                   prev_seq_tokens=prev_n, prompt_ms=prompt_ms)
+
+    def update_progress(self, completion_tokens, tps, rates, pass_hist, raw_spec=None):
+        with self.stats_lock:
+            if self.active is not None:
+                self.active["completion_tokens"] = completion_tokens
+                self.active["predicted_per_second"] = tps
+                self.active["rates"] = list(rates)
+                self.active["pass_hist"] = dict(pass_hist)
+                self.active["drafting"] = self._drafting_summary(raw_spec, pass_hist)
+                self.active["raw_spec"] = raw_spec
+
+    def end_request(self):
+        with self.stats_lock:
+            self.active = None
+
+    class _RunGuard:
+        def __init__(self, m):
+            self.m = m
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.m.end_request()
+
+    def run_guard(self):
+        return self._RunGuard(self)
+
+    def _session_snapshot(self):
+        """must be called with self.stats_lock held"""
+        sd = self.session_draft
+        raw = (sd["passes"], sd["verified"], sd["rows"], sd["accepted"]) if sd["passes"] > 0 else None
+        drafting = self._drafting_summary(raw, self.session_pass_hist)
+        recent_tps = [round(r["predicted_per_second"], 1) for r in list(self.history)[-80:]
+                      if r.get("completion_tokens", 0) > 0 and r.get("predicted_per_second")]
+        return {"totals": dict(self.totals), "pass_hist": dict(self.session_pass_hist),
+                "drafting": drafting, "raw_spec": raw, "recent_tps": recent_tps}
 
     def status(self):
+        with self.stats_lock:
+            last = self.last
+            active = (dict(self.active, rates=list(self.active["rates"]), pass_hist=dict(self.active["pass_hist"]))
+                      if self.active is not None else None)
+            session = self._session_snapshot()
         return {"loaded": True, "mode": self.mode, "spec": self.spec, "drafts": self.spec, "p_draft": self.p_draft,
                 "p_verify": self.p_verify, "ctx": self.ctx, "mtp": self.mtp, "can_switch": self.mtp and self.has_v3,
-                "position": len(self.seq), "modes": {k: m["label"] for k, m in cfg.DRAFT_MODES.items()},
-                "last": self.last, "loaded_s": self.loaded_s, "uptime_s": time.time() - self.started,
+                "position": len(self.seq), "checkpoints": len(self.ckpts),
+                "modes": {k: m["label"] for k, m in cfg.DRAFT_MODES.items()},
+                "last": last, "active": active, "session": session, "loaded_s": self.loaded_s,
+                "uptime_s": time.time() - self.started,
                 "engine_features": {"switch_drafting": self.has_v3, "long_context_options": self.has_v4,
-                                    "vision": self.vision}}
+                                    "vision": self.vision, "prefix_rollback": self.has_ckpt}}
 
-    def record(self, rec):
-        self.last = rec
-        self.history.append(rec)
-        t = self.totals
-        t["requests"] += 1
-        t["prompt_tokens"] += rec["prompt_tokens"]
-        t["reused_tokens"] += rec["reused_tokens"]
-        t["completion_tokens"] += rec["completion_tokens"]
-        t["prompt_s"] += rec["prompt_ms"] / 1e3
-        t["gen_s"] += rec["predicted_ms"] / 1e3
+    def record(self, rec, raw_spec=None):
+        with self.stats_lock:
+            self.last = rec
+            self.history.append(rec)
+            t = self.totals
+            t["requests"] += 1
+            t["prompt_tokens"] += rec["prompt_tokens"]
+            t["reused_tokens"] += rec["reused_tokens"]
+            t["completion_tokens"] += rec["completion_tokens"]
+            t["prompt_s"] += rec["prompt_ms"] / 1e3
+            t["gen_s"] += rec["predicted_ms"] / 1e3
+            for k, v in (rec.get("pass_hist") or {}).items():
+                self.session_pass_hist[k] = self.session_pass_hist.get(k, 0) + v
+            if raw_spec and raw_spec[0] > 0:
+                sd = self.session_draft
+                sd["passes"] += raw_spec[0]
+                sd["verified"] += raw_spec[1]
+                sd["rows"] += raw_spec[2]
+                sd["accepted"] += raw_spec[3]
 
     def stats(self, n=200):
-        return {"requests": list(self.history)[-n:], "totals": dict(self.totals), "position": len(self.seq),
+        with self.stats_lock:
+            reqs = list(self.history)[-n:]
+            session = self._session_snapshot()
+            active = (dict(self.active, rates=list(self.active["rates"]), pass_hist=dict(self.active["pass_hist"]))
+                      if self.active is not None else None)
+        return {"requests": reqs, "totals": session["totals"], "pass_hist": session["pass_hist"],
+                "drafting": session["drafting"], "active": active, "position": len(self.seq),
                 "ctx": self.ctx, "uptime_s": time.time() - self.started, "loaded_s": self.loaded_s}
 
     def spec_step(self, nxt):
@@ -317,22 +421,121 @@ class Model:
         self.pending = r
         return r
 
-    def start(self, prompt, images=()):
-        """feeds the prompt (with its images, if any); returns (greedy next token, prompt tokens reused from the
-        previous request). The cached state is reused when the prompt extends the whole previous sequence, the images
-        in that part included (same pixels at the same place)."""
+    def save_ckpt(self, pinned=False):
+        """snapshots the recurrent state at len(self.seq) for fast prefix rollback; evicts interior ones past max_ckpts"""
+        if not self.has_ckpt or not self.seq:
+            return
+        pos = len(self.seq)
+        for i, (cid, p, pin) in enumerate(self.ckpts):
+            if p == pos:
+                if pinned and not pin:
+                    self.ckpts[i] = (cid, p, True)
+                return
+        cid = self.lib.mdl_ckpt_save(self.h)
+        if cid <= 0:
+            return
+        self.ckpts.append((cid, pos, pinned))
+        self.ckpts.sort(key=lambda x: x[1])
+        while len(self.ckpts) > self.max_ckpts:
+            # keep pinned system-prefix checkpoints and the 2 most recent turn checkpoints; thin the tightest gap
+            best_i, best_gap = None, 1 << 60
+            for i in range(len(self.ckpts) - 2):
+                if self.ckpts[i][2]:
+                    continue
+                lo = self.ckpts[i - 1][1] if i > 0 else 0
+                hi = self.ckpts[i + 1][1]
+                if hi - lo < best_gap:
+                    best_gap, best_i = hi - lo, i
+            if best_i is None:
+                best_i = 0
+            drop_id, _, _ = self.ckpts.pop(best_i)
+            self.lib.mdl_ckpt_drop(self.h, drop_id)
+
+    def _feed_with_ckpts(self, prompt, images, base, sys_end=0):
+        """prefills prompt[base:] in segments, saving checkpoints at sys_end, periodic strides, and end of prompt"""
+        total = len(prompt)
+        if not self.has_ckpt:
+            new = [im for im in images if im.start >= base]
+            return self.prefill_mm(prompt[base:], new, base) if new else self.prefill(prompt[base:])
+        cuts = set()
+        if base < sys_end < total:
+            cuts.add(sys_end)
+        p = ((base // self.ckpt_stride) + 1) * self.ckpt_stride
+        while p < total:
+            if (not sys_end or abs(p - sys_end) >= 256) and total - p >= 256:
+                cuts.add(p)
+            p += self.ckpt_stride
+        safe_cuts = [c for c in sorted(cuts) if not any(im.start < c < im.start + im.n for im in images)]
+        safe_cuts.append(total)
+        cur, nxt = base, -1
+        for end in safe_cuts:
+            seg_imgs = [im for im in images if cur <= im.start < end]
+            nxt = self.prefill_mm(prompt[cur:end], seg_imgs, cur) if seg_imgs else self.prefill(prompt[cur:end])
+            cur = end
+            if end < total:
+                self.save_ckpt(pinned=(end == sys_end))
+            elif total >= 16:
+                self.save_ckpt(pinned=False)
+        return nxt
+
+    def _prefix_match(self, prompt, images):
+        """length of the common prefix between prompt and self.seq, clamped before any differing or straddling image"""
+        m = min(len(prompt), len(self.seq))
+        k = 0
+        while k < m and prompt[k] == self.seq[k]:
+            k += 1
+        p_imgs = [im.key() for im in images if im.start < k]
+        s_imgs = [im for im in self.seq_images if im[0] < k]
+        for i in range(max(len(p_imgs), len(s_imgs))):
+            a = p_imgs[i] if i < len(p_imgs) else None
+            b = s_imgs[i] if i < len(s_imgs) else None
+            if a != b:
+                k = min(k, a[0] if a else k, b[0] if b else k)
+                break
+            if a[0] + a[1] * a[2] > k:
+                k = a[0]
+                break
+        return k
+
+    def start(self, prompt, images=(), endpoint="", sys_end=0):
+        """feeds the prompt (with its images, if any); returns (next token, reused tokens, matched prefix tokens,
+        previous cached length). Reuses the live state directly when extending the full previous sequence, or rolls
+        back to the deepest saved checkpoint within the matching prefix when diverging."""
         if self.inflight:  # a previous request ended (client gone) between launch and wait
             self.wait()
         n = len(self.seq)
-        if (n and len(prompt) > n and prompt[:n] == self.seq and
-                [im.key() for im in images if im.start < n] == self.seq_images and
-                all(im.start >= n or im.start + im.n <= n for im in images)):
-            new = [im for im in images if im.start >= n]
-            return (self.prefill_mm(prompt[n:], new, n) if new else self.prefill(prompt[n:])), n
+        matched = self._prefix_match(prompt, images) if n else 0
+        if n and len(prompt) > n and matched == n:
+            return self._feed_with_ckpts(prompt, images, n, sys_end), n, n, n
+        if self.has_ckpt and matched > 0 and self.ckpts:
+            best = None
+            for cid, cpos, _ in self.ckpts:
+                if cpos <= matched and cpos < len(prompt):
+                    best = (cid, cpos)
+            if best is not None:
+                cid, cpos = best
+                rpos = self.lib.mdl_ckpt_restore(self.h, cid)
+                if rpos == cpos:
+                    self.seq = self.seq[:cpos]
+                    self.seq_images = [im for im in self.seq_images if im[0] < cpos]
+                    self.ckpts = [(i, p, pin) for i, p, pin in self.ckpts if p <= cpos]
+                    tag = f" ({endpoint})" if endpoint else ""
+                    print(f"[cache] rollback{tag}: reused {cpos}/{len(prompt)} tok "
+                          f"(matched {matched}/{n} cached) -> prefill {len(prompt) - cpos}",
+                          file=sys.stderr, flush=True)
+                    return self._feed_with_ckpts(prompt, images, cpos, sys_end), cpos, matched, n
+        if n:
+            tag = f" ({endpoint})" if endpoint else ""
+            if matched == n and len(prompt) == n:
+                print(f"[cache] miss{tag}: exact same prompt ({n} tok) -> reset", file=sys.stderr, flush=True)
+            else:
+                print(f"[cache] miss{tag}: matched {matched}/{n} cached tok (new prompt {len(prompt)}) -> reset",
+                      file=sys.stderr, flush=True)
         self.lib.mdl_reset(self.h)
         self.seq = []
         self.seq_images = []
-        return (self.prefill_mm(prompt, list(images), 0) if images else self.prefill(prompt)), 0
+        self.ckpts = []
+        return self._feed_with_ckpts(prompt, images, 0, sys_end), 0, matched, n
 
 
 class Chat:
@@ -402,6 +605,33 @@ class Chat:
             kw.pop("reasoning_effort")
         text = self.tpl.render(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, **kw)
         return self.tok.encode(text, add_special_tokens=False).ids
+
+    def sys_prefix_len(self, body, full_ids):
+        """token length of the leading system/developer/tools prefix for pinning a prefix-cache checkpoint (0 if none)"""
+        msgs = body.get("messages") or []
+        k = 0
+        while k < len(msgs) and isinstance(msgs[k], dict) and msgs[k].get("role") in ("system", "developer"):
+            k += 1
+        if (k == 0 and not body.get("tools")) or k >= len(msgs):
+            return 0
+        for m in msgs[:k]:
+            c = m.get("content")
+            if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image")
+                                           for p in c):
+                return 0
+        kw = dict(body.get("chat_template_kwargs") or {})
+        if "reasoning_effort" in body and "reasoning_effort" not in kw:
+            kw["reasoning_effort"] = body["reasoning_effort"]
+        if kw.get("enable_thinking") is False and kw.get("reasoning_effort") not in (None, "off"):
+            kw.pop("reasoning_effort")
+        try:
+            text = self.tpl.render(messages=msgs[:k], tools=body.get("tools"), add_generation_prompt=False, **kw)
+            p_ids = self.tok.encode(text, add_special_tokens=False).ids
+        except Exception:
+            return 0
+        if 32 <= len(p_ids) < len(full_ids) and full_ids[:len(p_ids)] == p_ids:
+            return len(p_ids)
+        return 0
 
 
 class Server(ThreadingHTTPServer):
@@ -547,18 +777,24 @@ def make_handler(model, chat, port, defaults):
             cid = resp.id if resp else "chatcmpl-" + uuid.uuid4().hex[:12]
             # the prompt ends inside <think> when the model is to think first (the template closes it when off)
             thinking = chat.tok.decode(ids[-3:], skip_special_tokens=False).endswith("<think>")
-            with model.lock:
+            endpoint = "/v1/responses" if resp else "/v1/chat/completions"
+            sys_end = chat.sys_prefix_len(body, ids) if model.has_ckpt else 0
+            with model.lock, model.run_guard():
                 try:
                     model.set_sampling(temperature, top_p, top_k, seed)
                 except ValueError as e:
                     return self._err(400, str(e))
+                model.begin_request(endpoint, len(ids))
                 t0 = time.perf_counter()
                 try:
-                    nxt, reused = model.start(ids, images)
+                    nxt, reused, matched, prev_n = model.start(ids, images, endpoint=endpoint, sys_end=sys_end)
                 except RuntimeError as e:
-                    model.seq, model.seq_images = [], []  # the engine state is unknown: the next request starts over
+                    model.seq, model.seq_images, model.ckpts = [], [], []
+                    if model.has_ckpt:
+                        model.lib.mdl_ckpt_clear(model.h)
                     return self._err(500, str(e), "server_error")
                 t1 = time.perf_counter()
+                model.update_prefill(reused, matched, prev_n, (t1 - t0) * 1e3)
                 out = []
                 if stream:
                     self.send_response(200)
@@ -596,6 +832,30 @@ def make_handler(model, chat, port, defaults):
                 prefix_off = read_off = 0
                 finish = "length"
                 origin, pass_of = [], []  # per token of out (see want_spans)
+                pass_hist = {}            # tokens per verify pass (str "1".."8") -> count
+                rate_pts = []             # recent (perf_counter, n_tokens) over a 0.5 s window
+                rates = []                # windowed tok/s sparkline (up to 120 samples)
+                last_pub = 0.0
+
+                def tick_live():
+                    nonlocal last_pub
+                    n_tok = len(out)
+                    if n_tok <= 0:
+                        return
+                    now = time.perf_counter()
+                    rate_pts.append((now, n_tok))
+                    while len(rate_pts) > 2 and now - rate_pts[1][0] >= 0.5:
+                        rate_pts.pop(0)
+                    a_t, a_n = rate_pts[0]
+                    if now - a_t > 0.04 and n_tok > a_n:
+                        rates.append(round((n_tok - a_n) / (now - a_t), 1))
+                        if len(rates) > 120:
+                            del rates[0]
+                    if now - last_pub >= 0.15:
+                        last_pub = now
+                        avg = (n_tok - 1) / (now - t1) if n_tok > 1 and now > t1 else None
+                        raw_s = model.spec_stats_raw() if model.spec else None
+                        model.update_progress(n_tok, avg, rates, pass_hist, raw_s)
 
                 def spans_of(p_off, first, prefix_text, piece):
                     """piece split per token out[first:], as [text, origin, pass]; the texts concatenate to piece"""
@@ -633,6 +893,7 @@ def make_handler(model, chat, port, defaults):
                         prefix_off, read_off = read_off, len(out)
                         send(chunk)
 
+                last_gen_ckpt = 0
                 if model.spec:
                     # speculative: each step feeds the pending token plus MTP drafts and returns 1..k+1 new tokens
                     model.spec_begin(nxt)
@@ -648,8 +909,23 @@ def make_handler(model, chat, port, defaults):
                             break
                         if len(out) == 1:
                             emit()  # the first token goes out before the first verify pass
+                            tick_live()
+                        if max_tokens - len(out) <= model.spec:
+                            # near max_tokens: plain 1-token steps avoid feeding unreturned drafts into self.seq
+                            model.launch(nxt)
+                            emit()
+                            nxt = model.wait()
+                            passno += 1
+                            nxt_pass = passno
+                            tick_live()
+                            if json_stop():
+                                finish = "stop"
+                                break
+                            continue
                         new = model.spec_step(nxt)
                         passno += 1
+                        pk = str(len(new))
+                        pass_hist[pk] = pass_hist.get(pk, 0) + 1
                         for tok in new[:-1]:  # accepted drafts (already fed)
                             if tok in EOS or len(out) >= max_tokens:
                                 break
@@ -659,6 +935,10 @@ def make_handler(model, chat, port, defaults):
                         else:
                             nxt, nxt_pass = new[-1], passno
                             emit()
+                            tick_live()
+                            if model.has_ckpt and len(out) - last_gen_ckpt >= 1024:
+                                model.save_ckpt(pinned=False)
+                                last_gen_ckpt = len(out)
                             if json_stop():
                                 finish = "stop"
                                 break
@@ -677,6 +957,7 @@ def make_handler(model, chat, port, defaults):
                     if more:
                         model.launch(nxt)  # the GPU works on the next token while the text is sent
                     emit()
+                    tick_live()
                     if json_stop():
                         if more:
                             model.wait()
@@ -685,7 +966,12 @@ def make_handler(model, chat, port, defaults):
                     if not more:
                         break
                     nxt = model.wait()
+                    if model.has_ckpt and len(out) - last_gen_ckpt >= 1024:
+                        model.save_ckpt(pinned=False)
+                        last_gen_ckpt = len(out)
                 t2 = time.perf_counter()
+                raw_spec = model.spec_stats_raw() if model.spec else None
+                drafting = model._drafting_summary(raw_spec, pass_hist) if model.spec else None
                 usage = {"prompt_tokens": len(ids), "completion_tokens": len(out), "total_tokens": len(ids) + len(out),
                          "prompt_tokens_details": {"cached_tokens": reused}}
                 new_prompt = len(ids) - reused
@@ -693,13 +979,15 @@ def make_handler(model, chat, port, defaults):
                            "prompt_per_second": new_prompt / max(t1 - t0, 1e-9),
                            "predicted_per_second": len(out) / max(t2 - t1, 1e-9),
                            "mode": model.mode or "custom", "spec": model.spec,
-                           "drafting": model.spec_stats() if model.spec else None, "sampling": sampling}
+                           "drafting": drafting, "sampling": sampling}
                 if images:
                     timings["images"] = len(images)
                     timings["image_tokens"] = sum(im.n for im in images)
-                model.record(dict(timings, t=time.time(), prompt_tokens=len(ids), reused_tokens=reused,
-                                  completion_tokens=len(out), finish=finish, stream=stream, position=len(model.seq),
-                                  p_draft=model.p_draft, p_verify=model.p_verify))
+                model.record(dict(timings, t=time.time(), endpoint=endpoint, prompt_tokens=len(ids),
+                                  reused_tokens=reused, matched_tokens=matched, prev_seq_tokens=prev_n,
+                                  completion_tokens=len(out), finish=finish, stream=stream,
+                                  position=len(model.seq), p_draft=model.p_draft, p_verify=model.p_verify,
+                                  pass_hist=pass_hist, rates=rates), raw_spec=raw_spec)
                 text = chat.tok.decode(out, skip_special_tokens=False)
                 if resp:
                     if thinking:

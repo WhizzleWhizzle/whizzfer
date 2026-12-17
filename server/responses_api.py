@@ -173,7 +173,26 @@ def _content(content, role):
 
 def _reasoning_text(item):
     parts = item.get("content") or item.get("summary") or []
+    if isinstance(parts, str):
+        return parts
     return "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+
+
+def _call_args(raw):
+    """function_call.arguments (JSON string or dict) -> dict for chat_template.jinja"""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        try:
+            v = json.loads(s)
+            if isinstance(v, dict):
+                return v
+        except ValueError:
+            pass
+    return {}
 
 
 def input_messages(inp):
@@ -222,7 +241,7 @@ def input_messages(inp):
             m.setdefault("tool_calls", []).append({"id": it.get("call_id") or it.get("id") or new_id("call"),
                                                    "type": "function",
                                                    "function": {"name": it.get("name"),
-                                                                "arguments": it.get("arguments") or "{}"}})
+                                                                "arguments": _call_args(it.get("arguments"))}})
         elif t == "function_call_output":
             if msgs and msgs[-1]["role"] == "assistant":
                 msgs[-1]["_closed"] = True

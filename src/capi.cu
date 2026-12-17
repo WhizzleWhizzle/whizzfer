@@ -14,8 +14,9 @@ static std::string g_err;  // the last create error (mdl_last_error)
 extern "C" {
 
 // API version: 5 = mdl_create_kv, mdl_last_error, mdl_version; 6 = mdl_sample_set; 7 = the draft_ids key;
-// 8 = images: the mmproj key, mdl_vision_cell, mdl_encode_image, mdl_prefill_mm, mdl_vision_* (encoder alone)
-__declspec(dllexport) int mdl_version() { return 8; }
+// 8 = images: the mmproj key, mdl_vision_cell, mdl_encode_image, mdl_prefill_mm, mdl_vision_* (encoder alone);
+// 9 = prefix-cache checkpoints: mdl_ckpt_save, mdl_ckpt_restore, mdl_ckpt_drop, mdl_ckpt_clear
+__declspec(dllexport) int mdl_version() { return 9; }
 __declspec(dllexport) const char* mdl_last_error() { return g_err.c_str(); }
 
 // Creates the engine from "key=value" lines (unknown keys are an error). Keys: model, ngram, ctx, split, graphs,
@@ -184,6 +185,17 @@ __declspec(dllexport) int mdl_sample_set(void* h, float temperature, float top_p
 __declspec(dllexport) double mdl_spec_accept_rate(void* h) { return ((Engine*)h)->spec_accept_rate(); }
 __declspec(dllexport) void mdl_reset(void* h) { ((Engine*)h)->reset(); }
 __declspec(dllexport) int mdl_position(void* h) { return ((Engine*)h)->position(); }
+// ---- prefix-cache checkpoints (version 9)
+__declspec(dllexport) int mdl_ckpt_save(void* h) {
+    try { return ((Engine*)h)->ckpt_save(); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_ckpt_save: %s\n", e.what()); return -1; }
+}
+__declspec(dllexport) int mdl_ckpt_restore(void* h, int id) {
+    try { return ((Engine*)h)->ckpt_restore(id); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_ckpt_restore: %s\n", e.what()); return -1; }
+}
+__declspec(dllexport) void mdl_ckpt_drop(void* h, int id) { ((Engine*)h)->ckpt_drop(id); }
+__declspec(dllexport) void mdl_ckpt_clear(void* h) { ((Engine*)h)->ckpt_clear(); }
 // feeds n tokens, returns the next token (greedy or sampled; -1 on error)
 __declspec(dllexport) int mdl_feed(void* h, const int* tokens, int n) {
     try {

@@ -223,6 +223,17 @@ struct Engine::Impl {
     void set_mrope(bool on);
     int n_attn = 0, n_gdn = 0;
     std::vector<int> hist;  // tokens so far (for the n-gram hash)
+    // prefix-cache checkpoints along the currently resident KV lineage (sorted by ascending pos)
+    struct Ckpt {
+        int id = 0;
+        int pos = 0;
+        int rope_off = 0;
+        bool mrope_on = false;
+        std::vector<int> hist;
+        std::vector<uint8_t> buf;  // packed [gdn_S | gdn_ring | ple_ring | mtp_hprev]
+    };
+    std::vector<Ckpt> ckpts;
+    int ckpt_next_id = 1;
     bool dump = false;
     std::vector<float> dumpbuf;
     int dbg_layer = -1;  // when dumping, also tap the intermediates of this layer
@@ -3926,12 +3937,98 @@ void Engine::reset() {
     if (p.mtp_on) CK(cudaMemset(p.mtp_hprev, 0, HCD * 4));  // h of "position -1" is zero
     p.pos = 0;
     p.hist.clear();
+    p.ckpts.clear();
     p.rope_off = 0;
+    if (p.mrope_dev) {
+        const int cap = p.cfg.max_ctx + Impl::MROPE_PAD;
+        for (int s = 0; s < cap; ++s) p.mrope_host[s] = make_int4(s, s, s, 0);
+        CK(cudaMemcpy(p.mrope_dev, p.mrope_host.data(), (size_t)cap * sizeof(int4), cudaMemcpyHostToDevice));
+    }
     if (p.mrope_on) p.set_mrope(false);
     p.spec_need0 = true;
     p.spec_drafts.clear();
     p.spec_next = -1;
 }
+
+int Engine::ckpt_save() {
+    auto& p = *p_;
+    if (p.pos <= 0) throw std::runtime_error("ckpt_save: position must be > 0");
+    for (const auto& c : p.ckpts) if (c.pos == p.pos) return c.id;
+    CK(cudaSetDevice(p.cfg.dev0));
+    p.gdn_flush();
+    CK(cudaStreamSynchronize(p.s0));
+    const size_t sz_s = (size_t)p.n_gdn * 32 * 128 * 128 * 4;
+    const size_t sz_r = (size_t)p.n_gdn * 4 * 8192 * 4;
+    const size_t sz_p = (size_t)16 * HCD * 4;
+    const size_t sz_m = p.mtp_on ? (size_t)HCD * 4 : 0;
+    Impl::Ckpt c;
+    c.id = p.ckpt_next_id++;
+    c.pos = p.pos;
+    c.rope_off = p.rope_off;
+    c.mrope_on = p.mrope_on;
+    c.hist = p.hist;
+    c.buf.resize(sz_s + sz_r + sz_p + sz_m);
+    uint8_t* dst = c.buf.data();
+    if (sz_s) CK(cudaMemcpy(dst, p.gdn_S, sz_s, cudaMemcpyDeviceToHost));
+    dst += sz_s;
+    if (sz_r) CK(cudaMemcpy(dst, p.gdn_ring, sz_r, cudaMemcpyDeviceToHost));
+    dst += sz_r;
+    CK(cudaMemcpy(dst, p.ple_ring, sz_p, cudaMemcpyDeviceToHost));
+    dst += sz_p;
+    if (sz_m) CK(cudaMemcpy(dst, p.mtp_hprev, sz_m, cudaMemcpyDeviceToHost));
+    const int id = c.id;
+    p.ckpts.push_back(std::move(c));
+    return id;
+}
+
+int Engine::ckpt_restore(int id) {
+    auto& p = *p_;
+    auto it = std::find_if(p.ckpts.begin(), p.ckpts.end(), [&](const Impl::Ckpt& c) { return c.id == id; });
+    if (it == p.ckpts.end()) throw std::runtime_error("ckpt_restore: unknown or invalidated checkpoint id");
+    if (it->pos > p.pos) throw std::runtime_error("ckpt_restore: checkpoint position past current position");
+    CK(cudaSetDevice(p.cfg.dev0));
+    CK(cudaDeviceSynchronize());
+    if (p.gdn_pend) CK(cudaMemset(p.gdn_pend, 0, 4));
+    p.gdn_pend_host = 0;
+    const size_t sz_s = (size_t)p.n_gdn * 32 * 128 * 128 * 4;
+    const size_t sz_r = (size_t)p.n_gdn * 4 * 8192 * 4;
+    const size_t sz_p = (size_t)16 * HCD * 4;
+    const size_t sz_m = p.mtp_on ? (size_t)HCD * 4 : 0;
+    const uint8_t* src = it->buf.data();
+    if (sz_s) CK(cudaMemcpy(p.gdn_S, src, sz_s, cudaMemcpyHostToDevice));
+    src += sz_s;
+    if (sz_r) CK(cudaMemcpy(p.gdn_ring, src, sz_r, cudaMemcpyHostToDevice));
+    src += sz_r;
+    CK(cudaMemcpy(p.ple_ring, src, sz_p, cudaMemcpyHostToDevice));
+    src += sz_p;
+    if (sz_m) CK(cudaMemcpy(p.mtp_hprev, src, sz_m, cudaMemcpyHostToDevice));
+    const int rpos = it->pos;
+    p.pos = rpos;
+    p.hist = it->hist;
+    p.rope_off = it->rope_off;
+    if (p.mrope_dev) {
+        const int cap = p.cfg.max_ctx + Impl::MROPE_PAD;
+        for (int s = rpos; s < cap; ++s) p.mrope_host[s] = make_int4(s + p.rope_off, s + p.rope_off, s + p.rope_off, 0);
+        CK(cudaMemcpy(p.mrope_dev + rpos, p.mrope_host.data() + rpos, (size_t)(cap - rpos) * sizeof(int4),
+                      cudaMemcpyHostToDevice));
+    }
+    if (p.mrope_on != it->mrope_on) p.set_mrope(it->mrope_on);
+    p.spec_need0 = true;
+    p.spec_drafts.clear();
+    p.spec_next = -1;
+    // any checkpoint deeper than rpos will be invalidated as soon as slots >= rpos are overwritten
+    p.ckpts.erase(std::remove_if(p.ckpts.begin(), p.ckpts.end(), [&](const Impl::Ckpt& c) { return c.pos > rpos; }),
+                  p.ckpts.end());
+    return rpos;
+}
+
+void Engine::ckpt_drop(int id) {
+    auto& p = *p_;
+    p.ckpts.erase(std::remove_if(p.ckpts.begin(), p.ckpts.end(), [&](const Impl::Ckpt& c) { return c.id == id; }),
+                  p.ckpts.end());
+}
+
+void Engine::ckpt_clear() { p_->ckpts.clear(); }
 
 void Engine::step_launch(int token) {
     auto& p = *p_;
