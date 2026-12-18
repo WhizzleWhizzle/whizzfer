@@ -10,21 +10,11 @@ Fast single-user inference engines for large mixture-of-experts models on one PC
 
 ## Mistral 5 Nano
 
-The checkpoint is 63 GB, 48 GB of it routed experts (512 per layer, MXFP4), so most of the model cannot fit in 24 GB of
-VRAM. `m5` reads the original safetensors directly (no conversion), computes the model's full quantization recipe
-(MXFP8 activations, fp8 attention cache), and uses all three processors together:
+![Mistral 5 Nano (95B-A7B) on one desktop PC: 129 tok/s decode (4.8x llama.cpp), 2,456 tok/s prompt (2.6x llama.cpp), zero precision loss](docs/m5-hero-bench.png)
 
-- **Decode (`NT = 1..4` CUDA graphs on both GPUs + 14-thread AVX-VNNI CPU):** dense weights (with BF16 matrices stored
-  losslessly in 12.25 bits, `6.13 -> 4.72 GB`), KV/GDP state, and the MTP layer live on the 5070 Ti. The up projections
-  of the hottest 8,306 experts (~90% of picks) are split across the 5070 Ti (4,031) and 3070 (4,275); every expert's
-  down projection (~13-17% nonzero after clamped squared ReLU) and the remaining cold up parts stay in pinned RAM,
-  where 14 CPU threads run AVX-VNNI up, multi-token column-shared sparse down, and fused weighted reduction directly
-  into `slot->out` while the 5070 Ti runs the layer's mixer and shared expert. Confidence-gated multi-draft MTP
-  verifies 1-3 drafts per step with 3-slot GDP rollback, bit-identical to plain greedy decoding.
-- **Prompt processing (3-way hybrid GPU 0 + GPU 1 + CPU):** coalesced BF16 Tensor Core dense GEMMs, Flash-MQA
-  attention, 3-stage parallel GDP scan, 32- and 64-pick BF16 Tensor Core MXFP4 expert GEMMs over an active-only `RC=6`
-  VRAM ring, lossless 4.8x sparse activation staging from the 3070 over PCIe x4, and concurrent CPU AVX-VNNI offload of
-  low-pick cold experts.
+The official checkpoint is 63 GB (48 GB of it routed experts: 512 MXFP4 experts per layer), so it cannot fit in 24 GB
+of VRAM. `m5` reads Mistral's original safetensors directly with zero lossy re-quantization, runs the model's exact
+quantization recipe (MXFP8 activations, fp8 attention cache), and drives all three processors together:
 
 | Same PC, same prompts | decode (tok/s) | prompt 559 / 2,000 tok (tok/s) | precision: KL to the reference |
 |---|---:|---:|---:|
@@ -40,6 +30,26 @@ positions 100-201) against the NumPy reference written from Mistral's model code
 closely as the reference's own two paths match each other (KL 0.0083 vs 0.0087); with `--no-quant`, all 102/102 top-1
 tokens agree with KL 0.00000 and median `max|dlogit| = 0.000`. Multi-draft MTP matches `--no-draft` bit-for-bit across
 all 1,010 generated logit vectors of the four chat prompts.
+
+### How `m5` works
+
+![Fitting a 63 GB MoE into 24 GB VRAM across RTX 5070 Ti, RTX 3070, and 14-thread AVX-VNNI CPU](docs/m5-architecture.png)
+
+- **Decode (`NT = 1..4` CUDA graphs on both GPUs + 14-thread AVX-VNNI CPU):** dense weights (with 133 BF16 matrices
+  stored losslessly in 12.25 bits, `6.13 -> 4.72 GB`), KV/GDP state, and the MTP layer live on the 5070 Ti. The `up`
+  projections of the hottest 8,306 experts (~90% of picks) are split across the 5070 Ti (4,031) and 3070 (4,275); every
+  expert's column-major `down` projection (~13-17% nonzero after clamped squared ReLU) and the remaining cold `up` parts
+  stay in pinned RAM, where 14 CPU threads run AVX-VNNI up, multi-token column-shared sparse down, and fused weighted
+  reduction directly into `slot->out` while the 5070 Ti runs the layer's mixer and shared expert. Confidence-gated
+  multi-draft MTP verifies 1-3 drafts per step with 3-slot GDP rollback, bit-identical to plain greedy decoding.
+- **Prompt processing (3-way hybrid GPU 0 + GPU 1 + CPU):** coalesced BF16 Tensor Core dense GEMMs, Flash-MQA
+  attention, 3-stage parallel GDP scan, 32- and 64-pick BF16 Tensor Core MXFP4 expert GEMMs over an active-only `RC=6`
+  VRAM ring, lossless 4.8x sparse activation staging from the 3070 over PCIe x4, and concurrent CPU AVX-VNNI offload of
+  low-pick cold experts.
+
+![Optimization progression: 41 to 129 tok/s decode and 739 to 2,456 tok/s prompt processing](docs/m5-journey.png)
+
+![Deep dive: 3-way hybrid prefill and confidence-gated 3-draft MTP](docs/m5-deepdive.png)
 
 **Status:** a command-line engine (`build_m5.bat`, then `build_m5\m5.exe --model DIR --tokens-file FILE --gen N`), not
 yet in the server or the web UI. Supports batched prompts and decode up to 2,048 tokens (the model's sparse indexer
