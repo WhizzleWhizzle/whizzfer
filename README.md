@@ -31,8 +31,18 @@ desktop app bundles the local OpenAI-compatible inference server and manages bot
 
 ![Modelator Desktop Model Manager with local folder detection and direct resumable Hugging Face downloads](docs/desktop-models.png)
 
-To build the self-contained portable folder (requires `nsh` from `https://nsh.dev`, plus built `build\modelator.dll` and
-`build_m5\m5.dll`):
+### Download & Install
+
+Grab the latest prebuilt Windows x64 release from **[GitHub Releases](https://github.com/miyurusagarage/modelator/releases)** — no Python, Rust, or CUDA Toolkit installation required (only an up-to-date NVIDIA GPU driver):
+
+- **`Modelator-vX.Y.Z-Windows-x64-Setup.exe`** — Windows installer (per-user by default, Start Menu & Desktop shortcuts, clean uninstaller).
+- **`Modelator-vX.Y.Z-Windows-x64-Portable.zip`** — Extract anywhere and run `ModelatorDesktop\Modelator.exe`.
+
+Releases are built automatically by [`.github/workflows/release.yml`](.github/workflows/release.yml) on any `v*` tag push (e.g. `git tag v1.0.0 && git push origin v1.0.0`) or manually via **Actions -> Release Modelator Desktop -> Run workflow**.
+
+### Build from source
+
+To build the self-contained portable folder locally (requires `nsh` from `https://nsh.dev`, plus built `build\modelator.dll` and `build_m5\m5.dll`):
 
 ```powershell
 .\build.bat            # build Qwen4 engine (build\modelator.dll + modelator.exe)

@@ -19,7 +19,7 @@ sys.path.insert(0, HERE)
 import settings as cfg  # noqa: E402
 
 ROOT = cfg.ROOT
-WORK = os.path.join(ROOT, ".work")
+WORK = os.path.join(os.path.dirname(os.path.abspath(cfg.CONFIG_PATH)), ".work")
 
 
 # ------------------------------------------------------------------ result parsing

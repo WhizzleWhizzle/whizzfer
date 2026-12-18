@@ -1,4 +1,6 @@
-# server and web UI
+# server, desktop runtime, and web UI (Qwen4 + Mistral 5 Nano)
 tokenizers>=0.20
 jinja2>=3.1
 pillow>=10
+numpy>=1.26
+mistral-common>=2.0.0rc1

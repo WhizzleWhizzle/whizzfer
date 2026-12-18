@@ -36,7 +36,7 @@ import hf_download as hfdl  # noqa: E402
 from httpguard import local_request_ok  # noqa: E402
 
 ROOT = cfg.ROOT
-WORK = os.path.join(ROOT, ".work")
+WORK = os.path.join(os.path.dirname(os.path.abspath(cfg.CONFIG_PATH)), ".work")
 # GPU processes that are always there and do not matter
 QUIET = re.compile(r"steam\.exe|EpicGamesLauncher|EOSOverlayRenderer|dwm\.exe|explorer\.exe", re.I)
 WIN = os.name == "nt"

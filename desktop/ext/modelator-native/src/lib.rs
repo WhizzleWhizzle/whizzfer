@@ -141,6 +141,28 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
     None
 }
 
+fn resolve_config_path(root: &Path) -> PathBuf {
+    let local = root.join("modelator.json");
+    if local.exists() {
+        if std::fs::OpenOptions::new().write(true).open(&local).is_ok() {
+            return local;
+        }
+    } else {
+        let probe = root.join(".modelator_write_probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return local;
+        }
+    }
+    // Installed in a read-only location (e.g. Program Files): store config in %LOCALAPPDATA%\Modelator
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(la).join("Modelator");
+        let _ = std::fs::create_dir_all(&dir);
+        return dir.join("modelator.json");
+    }
+    local
+}
+
 fn find_python_in(root: &Path) -> Option<(PathBuf, bool)> {
     // Portable bundled Python runtime first
     let portable = root.join("runtime").join("python").join("python.exe");
@@ -272,7 +294,7 @@ impl ServerHost {
         };
 
         let script = root.join("server").join("ui_server.py");
-        let config_path = root.join("modelator.json");
+        let config_path = resolve_config_path(&root);
         let mut cmd = Command::new(&python);
         if bundled {
             cmd.arg("-I");

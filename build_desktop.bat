@@ -6,6 +6,32 @@ if "%REPO:~-1%"=="\" set "REPO=%REPO:~0,-1%"
 set "DIST=%REPO%\dist\ModelatorDesktop"
 set "STAGE=%REPO%\dist\_nsh_stage"
 set "CARGO_TARGET_DIR=%REPO%\desktop\target"
+set "KEEP_PY=0"
+set "RELEASE_MODE=0"
+set "APP_VERSION="
+
+:parse_args
+if "%~1"=="" goto :args_done
+if /I "%~1"=="--keep-python" (
+    set "KEEP_PY=1"
+    shift
+    goto :parse_args
+)
+if /I "%~1"=="--release" (
+    set "RELEASE_MODE=1"
+    shift
+    goto :parse_args
+)
+if /I "%~1"=="--version" (
+    set "APP_VERSION=%~2"
+    shift
+    shift
+    goto :parse_args
+)
+shift
+goto :parse_args
+
+:args_done
 
 where nsh >nul 2>&1
 if errorlevel 1 (
@@ -18,8 +44,13 @@ if errorlevel 1 (
 )
 
 echo === [1/4] Packaging Native Shell Windows Desktop App ===
+if exist "%STAGE%" rmdir /S /Q "%STAGE%"
 pushd "%REPO%\desktop"
-call nsh package --target windows --out "%STAGE%"
+if "%APP_VERSION%"=="" (
+    call nsh package --target windows --out "%STAGE%"
+) else (
+    call nsh package --target windows --app-version "%APP_VERSION%" --out "%STAGE%"
+)
 if errorlevel 1 (
     popd
     echo [error] nsh package failed
@@ -28,6 +59,11 @@ if errorlevel 1 (
 popd
 
 echo === [2/4] Assembling Self-Contained Portable Folder: %DIST% ===
+if "%RELEASE_MODE%"=="1" (
+    if "%KEEP_PY%"=="0" (
+        if exist "%DIST%" rmdir /S /Q "%DIST%"
+    )
+)
 if not exist "%DIST%" mkdir "%DIST%"
 robocopy "%STAGE%\Modelator" "%DIST%" /E /NFL /NDL /NJH /NJS /NC /NS >nul
 if errorlevel 8 (
@@ -54,14 +90,21 @@ if not exist "%DIST%\data" mkdir "%DIST%\data"
 if exist "%REPO%\data\m5_hot_counts.bin" copy /Y "%REPO%\data\m5_hot_counts.bin" "%DIST%\data\" >nul
 if exist "%REPO%\data\m5_draft_vocab.bin" copy /Y "%REPO%\data\m5_draft_vocab.bin" "%DIST%\data\" >nul
 
-if exist "%REPO%\modelator.json" (
-    if not exist "%DIST%\modelator.json" copy /Y "%REPO%\modelator.json" "%DIST%\modelator.json" >nul
+if exist "%REPO%\LICENSE" copy /Y "%REPO%\LICENSE" "%DIST%\" >nul
+if exist "%REPO%\THIRD_PARTY_NOTICES.md" copy /Y "%REPO%\THIRD_PARTY_NOTICES.md" "%DIST%\" >nul
+
+if "%RELEASE_MODE%"=="0" (
+    if exist "%REPO%\modelator.json" (
+        if not exist "%DIST%\modelator.json" copy /Y "%REPO%\modelator.json" "%DIST%\modelator.json" >nul
+    )
+) else (
+    if exist "%DIST%\modelator.json" del /F /Q "%DIST%\modelator.json"
 )
 
 echo === [4/4] Building Isolated Portable Python Runtime ===
 set "PY=%REPO%\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
-if /I "%~1"=="--keep-python" (
+if "%KEEP_PY%"=="1" (
     if exist "%DIST%\runtime\python\python.exe" (
         echo Keeping existing portable Python runtime ^(--keep-python^).
         goto :done_py
