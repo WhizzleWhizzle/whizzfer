@@ -35,7 +35,7 @@ concurrency:
 jobs:
   build-windows-release:
     name: Build Windows x64 Installer & Portable Bundle
-    runs-on: windows-latest
+    runs-on: windows-2022
     timeout-minutes: 90
 
     env:
