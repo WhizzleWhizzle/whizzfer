@@ -35,18 +35,19 @@ concurrency:
 jobs:
   build-windows-release:
     name: Build Windows x64 Installer & Portable Bundle
-    runs-on: windows-2022
-    timeout-minutes: 90
+    runs-on: [self-hosted, Windows, X64, modelator-release]
+    timeout-minutes: 60
 
     env:
-      CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          clean: true
 
-      - name: Resolve version and build metadata
+      - name: Resolve version, toolchain paths, and build metadata
         id: meta
         shell: pwsh
         run: |
@@ -69,7 +70,6 @@ jobs:
             $pre = if ("${{ inputs.prerelease }}" -eq "true" -or $ver -match '-') { "true" } else { "false" }
           }
 
-          # Strip pre-release suffix for Inno Setup numeric version if needed
           $issVer = ($ver -split '-')[0]
           if ($issVer -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $issVer = $baseVer }
 
@@ -80,49 +80,54 @@ jobs:
           echo "publish=$publish" >> $env:GITHUB_OUTPUT
           echo "prerelease=$pre" >> $env:GITHUB_OUTPUT
 
-          Write-Host "Building Modelator Desktop v$ver (tag=$tag, iss=$issVer, CUDA_ARCH='$cudaArch', publish=$publish)"
-          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-          architecture: 'x64'
-          cache: 'pip'
-          cache-dependency-path: 'requirements.txt'
-
-      - name: Create server venv and install Python runtime dependencies
-        shell: pwsh
-        run: |
-          python -m venv .venv
-          .\.venv\Scripts\python.exe -m pip install --upgrade pip
-          .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-
-      - name: Install CUDA 13.0.2 Toolkit (nvcc + nvvm + cudart + crt)
-        id: cuda
-        uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: '13.0.2'
-          method: 'network'
-          sub-packages: '["nvcc", "nvvm", "cudart", "crt"]'
-
-      - name: Export CUDA_PATH and verify nvcc
-        shell: pwsh
-        run: |
-          $cudaPath = "${{ steps.cuda.outputs.CUDA_PATH }}"
-          if (-not $cudaPath) { $cudaPath = $env:CUDA_PATH }
-          if (-not $cudaPath) {
-            $found = Get-ChildItem "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA" -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
-            if ($found) { $cudaPath = $found.FullName }
+          # Ensure CUDA_PATH is set
+          $cudaPath = $env:CUDA_PATH
+          if (-not $cudaPath -or -not (Test-Path "$cudaPath\bin\nvcc.exe")) {
+            foreach ($cand in @(
+              "D:\Tools\cuda-13.4-win",
+              "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4",
+              "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0"
+            )) {
+              if (Test-Path "$cand\bin\nvcc.exe") { $cudaPath = $cand; break }
+            }
           }
           if (-not $cudaPath -or -not (Test-Path "$cudaPath\bin\nvcc.exe")) {
-            throw "nvcc.exe not found under CUDA_PATH='$cudaPath'"
+            throw "CUDA Toolkit (nvcc.exe) not found. Set CUDA_PATH on the self-hosted runner."
           }
           echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
           echo "$cudaPath\bin" >> $env:GITHUB_PATH
+
+          # Ensure nsh and Inno Setup are on PATH
+          foreach ($dir in @(
+            (Join-Path $env:LOCALAPPDATA "nsh\bin"),
+            "D:\Tools\InnoSetup6",
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6"),
+            "C:\Program Files (x86)\Inno Setup 6"
+          )) {
+            if (Test-Path $dir) { echo $dir >> $env:GITHUB_PATH }
+          }
+
+          Write-Host "Building Modelator Desktop v$ver (tag=$tag, iss=$issVer, CUDA_ARCH='$cudaArch', publish=$publish)"
           & "$cudaPath\bin\nvcc.exe" --version
-          Get-ChildItem "$cudaPath\bin" -Filter "*.exe" | Select-Object Name
-          Get-ChildItem "$cudaPath\nvvm\bin" -ErrorAction SilentlyContinue | Select-Object Name
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
+
+      - name: Setup Python 3.12 runtime venv
+        shell: pwsh
+        run: |
+          $py = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $py -and (Test-Path "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe")) {
+            $py = "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
+          }
+          if (-not $py) { throw "Python 3.12 not found on runner" }
+          Write-Host "Using Python: $py"
+          & $py --version
+
+          if (-not (Test-Path ".venv\Scripts\python.exe")) {
+            & $py -m venv .venv
+          }
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip --quiet
+          .\.venv\Scripts\python.exe -m pip install -r requirements.txt --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Qwen4 engine (modelator.dll + modelator.exe)
         shell: cmd
@@ -144,31 +149,10 @@ jobs:
           rmdir /S /Q build_m5\obj 2>nul
           dir build_m5\m5.dll build_m5\m5.exe
 
-      - name: Install Native Shell (nsh)
-        shell: pwsh
-        run: |
-          irm https://nsh.dev/install.ps1 | iex
-          $nshBin = Join-Path $env:LOCALAPPDATA "nsh\bin"
-          echo "$nshBin" >> $env:GITHUB_PATH
-          & "$nshBin\nsh.exe" --version
-
-      - name: Cache Cargo registry and desktop build artifacts
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            desktop/target
-          key: modelator-nsh-win-${{ hashFiles('desktop/ext/modelator-native/Cargo.lock', 'desktop/nsh.lock') }}
-          restore-keys: |
-            modelator-nsh-win-
-
       - name: Type-check and run headless UI tests (nsh check & nsh test)
         shell: pwsh
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}\desktop\target
         run: |
+          nsh --version
           Set-Location desktop
           nsh check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -210,7 +194,6 @@ jobs:
           if (Test-Path (Join-Path $root "modelator.json")) {
             throw "Unexpected local modelator.json found inside release bundle!"
           }
-          # Isolated runtime verification (ignores host Python / PATH)
           $py = Join-Path $root "runtime\python\python.exe"
           $srv = Join-Path $root "server"
           & $py -I -u -c "import sys; sys.path.insert(0, r'$srv'); import settings, hf_download, httpguard, serve, serve_m5, ui_server; print('SERVER_IMPORTS_OK')"
@@ -230,14 +213,16 @@ jobs:
 
           # 1. Inno Setup Installer (.exe)
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
-          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          }
           if (-not $iscc) {
-            choco install innosetup -y --no-progress
-            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            foreach ($cand in @(
+              "D:\Tools\InnoSetup6\ISCC.exe",
+              (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"),
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path $cand) { $iscc = $cand; break }
+            }
           }
-          if (-not (Test-Path $iscc)) { throw "Inno Setup ISCC.exe not found" }
+          if (-not $iscc) { throw "Inno Setup ISCC.exe not found on runner" }
 
           & $iscc `
             "/DMyAppVersion=$issVer" `
@@ -309,5 +294,5 @@ jobs:
 
             ### Hardware & Driver Requirements
             - **OS:** Windows 10 / 11 (x64)
-            - **GPUs:** NVIDIA RTX 30xx / 40xx / 50xx (compiled for CUDA `sm`: `${{ steps.meta.outputs.cuda_arch }}`, requires recent NVIDIA driver supporting CUDA 13.0+; ~22 GB combined VRAM recommended)
+            - **GPUs:** NVIDIA RTX 30xx / 40xx / 50xx (compiled for CUDA `sm`: `${{ steps.meta.outputs.cuda_arch }}`, requires recent NVIDIA driver supporting CUDA 13+; ~22 GB combined VRAM recommended)
             - **RAM:** 32 GB+ for Qwen4-35B-A3B, 64 GB recommended for Mistral 5 Nano
