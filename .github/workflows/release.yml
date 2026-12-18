@@ -98,13 +98,13 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-      - name: Install CUDA 13.0.2 Toolkit (nvcc + cudart + crt)
+      - name: Install CUDA 13.0.2 Toolkit (nvcc + nvvm + cudart + crt)
         id: cuda
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
           cuda: '13.0.2'
           method: 'network'
-          sub-packages: '["nvcc", "cudart", "crt"]'
+          sub-packages: '["nvcc", "nvvm", "cudart", "crt"]'
 
       - name: Export CUDA_PATH and verify nvcc
         shell: pwsh
@@ -121,6 +121,8 @@ jobs:
           echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
           echo "$cudaPath\bin" >> $env:GITHUB_PATH
           & "$cudaPath\bin\nvcc.exe" --version
+          Get-ChildItem "$cudaPath\bin" -Filter "*.exe" | Select-Object Name
+          Get-ChildItem "$cudaPath\nvvm\bin" -ErrorAction SilentlyContinue | Select-Object Name
 
       - name: Build Qwen4 engine (modelator.dll + modelator.exe)
         shell: cmd
