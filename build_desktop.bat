@@ -102,7 +102,8 @@ if "%RELEASE_MODE%"=="0" (
 )
 
 echo === [4/4] Building Isolated Portable Python Runtime ===
-set "PY=%REPO%\.venv\Scripts\python.exe"
+set "PY=%MODELATOR_PY%"
+if "%PY%"=="" set "PY=%REPO%\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 if "%KEEP_PY%"=="1" (
     if exist "%DIST%\runtime\python\python.exe" (

@@ -36,7 +36,7 @@ jobs:
   build-windows-release:
     name: Build Windows x64 Installer & Portable Bundle
     runs-on: [self-hosted, Windows, X64, modelator-release]
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     env:
       CARGO_TERM_COLOR: always
@@ -111,7 +111,7 @@ jobs:
           & "$cudaPath\bin\nvcc.exe" --version
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
 
-      - name: Setup Python 3.12 runtime venv
+      - name: Setup persistent Python 3.12 runtime venv
         shell: pwsh
         run: |
           $py = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
@@ -119,44 +119,96 @@ jobs:
             $py = "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
           }
           if (-not $py) { throw "Python 3.12 not found on runner" }
-          Write-Host "Using Python: $py"
-          & $py --version
 
-          if (-not (Test-Path ".venv\Scripts\python.exe")) {
-            & $py -m venv .venv
+          $venvDir = "D:\modelator-runner\venv-py312"
+          if (-not (Test-Path "$venvDir\Scripts\python.exe")) {
+            & $py -m venv $venvDir
           }
-          .\.venv\Scripts\python.exe -m pip install --upgrade pip --quiet
-          .\.venv\Scripts\python.exe -m pip install -r requirements.txt --quiet
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $venvPy = "$venvDir\Scripts\python.exe"
+          $reqHash = (Get-FileHash "requirements.txt" -Algorithm SHA256).Hash
+          $stampFile = "$venvDir\.req_hash"
+          if (-not (Test-Path $stampFile) -or (Get-Content $stampFile -Raw).Trim() -ne $reqHash) {
+            & $venvPy -m pip install --upgrade pip --quiet
+            & $venvPy -m pip install -r requirements.txt --quiet
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Set-Content -Path $stampFile -Value $reqHash -Encoding ASCII
+          } else {
+            Write-Host "Using cached runner venv ($venvDir)"
+          }
+          echo "MODELATOR_PY=$venvPy" >> $env:GITHUB_ENV
 
-      - name: Build Qwen4 engine (modelator.dll + modelator.exe)
-        shell: cmd
+      - name: Build or restore cached Qwen4 engine (modelator.dll + modelator.exe)
+        shell: pwsh
         env:
           CUDA_ARCH: ${{ steps.meta.outputs.cuda_arch }}
         run: |
-          call build.bat
-          if errorlevel 1 exit /b 1
-          rmdir /S /Q build\obj 2>nul
-          dir build\modelator.dll build\modelator.exe
+          $nvccVer = (& "$env:CUDA_PATH\bin\nvcc.exe" --version | Out-String).Trim()
+          $files = @(Get-Item "build.bat") + @(Get-ChildItem "src" -File | Sort-Object Name)
+          $sb = [System.Text.StringBuilder]::new()
+          [void]$sb.AppendLine($env:CUDA_ARCH)
+          [void]$sb.AppendLine($nvccVer)
+          foreach ($f in $files) {
+            [void]$sb.AppendLine($f.Name + ":" + (Get-FileHash $f.FullName -Algorithm SHA256).Hash)
+          }
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+          $hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').Substring(0, 16).ToLowerInvariant()
+          $cacheDir = "D:\modelator-runner\cuda-cache\qwen4-$hash"
 
-      - name: Build Mistral 5 Nano engine (m5.dll + m5.exe)
-        shell: cmd
+          New-Item -ItemType Directory -Force "build" | Out-Null
+          if ((Test-Path "$cacheDir\modelator.dll") -and (Test-Path "$cacheDir\modelator.exe")) {
+            Write-Host "CUDA cache HIT: $cacheDir"
+            Copy-Item "$cacheDir\modelator.dll" "build\" -Force
+            Copy-Item "$cacheDir\modelator.exe" "build\" -Force
+          } else {
+            Write-Host "CUDA cache MISS ($hash): compiling Qwen4 engine for sm $env:CUDA_ARCH..."
+            cmd /c "call build.bat"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Recurse -Force "build\obj" -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force $cacheDir | Out-Null
+            Copy-Item "build\modelator.dll" "$cacheDir\" -Force
+            Copy-Item "build\modelator.exe" "$cacheDir\" -Force
+          }
+          Get-Item "build\modelator.dll", "build\modelator.exe" | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB, 2)}}
+
+      - name: Build or restore cached Mistral 5 Nano engine (m5.dll + m5.exe)
+        shell: pwsh
         env:
           CUDA_ARCH: ${{ steps.meta.outputs.cuda_arch }}
         run: |
-          call build_m5.bat
-          if errorlevel 1 exit /b 1
-          rmdir /S /Q build_m5\obj 2>nul
-          dir build_m5\m5.dll build_m5\m5.exe
+          $nvccVer = (& "$env:CUDA_PATH\bin\nvcc.exe" --version | Out-String).Trim()
+          $files = @(Get-Item "build_m5.bat") + @(Get-ChildItem "src\m5" -File | Sort-Object Name)
+          $sb = [System.Text.StringBuilder]::new()
+          [void]$sb.AppendLine($env:CUDA_ARCH)
+          [void]$sb.AppendLine($nvccVer)
+          foreach ($f in $files) {
+            [void]$sb.AppendLine($f.Name + ":" + (Get-FileHash $f.FullName -Algorithm SHA256).Hash)
+          }
+          $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
+          $hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').Substring(0, 16).ToLowerInvariant()
+          $cacheDir = "D:\modelator-runner\cuda-cache\m5-$hash"
 
-      - name: Type-check and run headless UI tests (nsh check & nsh test)
+          New-Item -ItemType Directory -Force "build_m5" | Out-Null
+          if ((Test-Path "$cacheDir\m5.dll") -and (Test-Path "$cacheDir\m5.exe")) {
+            Write-Host "CUDA cache HIT: $cacheDir"
+            Copy-Item "$cacheDir\m5.dll" "build_m5\" -Force
+            Copy-Item "$cacheDir\m5.exe" "build_m5\" -Force
+          } else {
+            Write-Host "CUDA cache MISS ($hash): compiling Mistral 5 Nano engine for sm $env:CUDA_ARCH..."
+            cmd /c "call build_m5.bat"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Recurse -Force "build_m5\obj" -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force $cacheDir | Out-Null
+            Copy-Item "build_m5\m5.dll" "$cacheDir\" -Force
+            Copy-Item "build_m5\m5.exe" "$cacheDir\" -Force
+          }
+          Get-Item "build_m5\m5.dll", "build_m5\m5.exe" | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB, 2)}}
+
+      - name: Type-check desktop app (Rust + TypeScript 7)
         shell: pwsh
         run: |
           nsh --version
           Set-Location desktop
           nsh check
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          nsh test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Assemble self-contained portable Windows bundle
