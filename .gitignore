@@ -1,6 +1,10 @@
 # builds
 build/
 build_*/
+dist/
+desktop/target/
+desktop/ext/*/target/
+desktop/.nsh/
 build_dev_log.txt
 build_*_log.txt
 bench/hillclimb/*.exe

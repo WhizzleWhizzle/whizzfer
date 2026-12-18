@@ -1,0 +1,12 @@
+{
+  "name": "Modelator",
+  "id": "com.miyurusagarage.modelator",
+  "version": "1.0.0",
+  "build": 1,
+  "icon": "assets/icon.svg",
+  "dependencies": {
+    "modelator-native": {
+      "path": "ext/modelator-native"
+    }
+  }
+}

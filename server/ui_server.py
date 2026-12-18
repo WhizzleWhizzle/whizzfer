@@ -32,6 +32,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import settings as cfg  # noqa: E402
 import test_runner as tests  # noqa: E402
+import hf_download as hfdl  # noqa: E402
 from httpguard import local_request_ok  # noqa: E402
 
 ROOT = cfg.ROOT
@@ -39,6 +40,7 @@ WORK = os.path.join(ROOT, ".work")
 # GPU processes that are always there and do not matter
 QUIET = re.compile(r"steam\.exe|EpicGamesLauncher|EOSOverlayRenderer|dwm\.exe|explorer\.exe", re.I)
 WIN = os.name == "nt"
+NO_WIN = subprocess.CREATE_NO_WINDOW if WIN else 0
 
 
 # ------------------------------------------------------------------ the engine process
@@ -54,6 +56,7 @@ class Engine:
         self.lock = threading.Lock()
         self.exit_code = None
         self.loaded_s = None
+        self.loaded_model = None  # "qwen4" or "m5"
         self.stopped_by_user = False
 
     def _reader(self, proc):
@@ -94,8 +97,9 @@ class Engine:
             st = "stopped"
         return {"engine": st, "external": healthy and not alive, "pid": self.proc.pid if alive else None,
                 "since_s": time.time() - self.started if (alive and self.started) else None, "port": self.port,
-                "loaded_s": self.loaded_s, "exit_code": self.exit_code if not alive else None,
-                "log": list(self.log)[-40:]}
+                "loaded_s": self.loaded_s, "loaded_model": self.loaded_model if st in ("loading", "ready") else None,
+                "exit_code": self.exit_code if not alive else None,
+                "log": list(self.log)[-60:]}
 
     def load(self, values):
         with self.lock:
@@ -112,13 +116,17 @@ class Engine:
             self.exit_code = None
             self.loaded_s = None
             self.stopped_by_user = False
-            cmd = [sys.executable, "-I", os.path.join(HERE, "serve.py"), "--settings-file", sf]
-            self.log.append("starting the engine: " + ", ".join(f"{k}={values[k]}" for k in values
-                                                               if values[k] != cfg.BY_KEY[k].default
-                                                               and cfg.BY_KEY[k].group != "files"))
+            backend = values.get("active_model") or "qwen4"
+            self.loaded_model = backend
+            script = "serve_m5.py" if backend == "m5" else "serve.py"
+            cmd = [sys.executable, "-I", os.path.join(HERE, script), "--settings-file", sf]
+            self.log.append(f"starting {backend} engine ({script}): " + ", ".join(
+                f"{k}={values[k]}" for k in values
+                if k in cfg.BY_KEY and values[k] != cfg.BY_KEY[k].default and cfg.BY_KEY[k].group != "files"
+            ))
             env = dict(os.environ, **cfg.engine_env(values), PYTHONUNBUFFERED="1")
             self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL, env=env)
+                                         stdin=subprocess.DEVNULL, env=env, creationflags=NO_WIN)
             self.started, self.values = time.time(), dict(values)
             threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
 
@@ -137,12 +145,14 @@ class Engine:
             self.log.append("stopped (GPU memory and RAM released)")
             return True
 
-    def request(self, method, path, body=None, timeout=5):
+    def request(self, method, path, body=None, timeout=3):
         """(status, parsed JSON or None) from the engine"""
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
-            c.request(method, path, body=None if body is None else json.dumps(body).encode(),
-                      headers={"Content-Type": "application/json"} if body is not None else {})
+            hdrs = {"Connection": "close"}
+            if body is not None:
+                hdrs["Content-Type"] = "application/json"
+            c.request(method, path, body=None if body is None else json.dumps(body).encode(), headers=hdrs)
             r = c.getresponse()
             data = r.read()
             try:
@@ -157,7 +167,7 @@ class Engine:
 
 def kill_tree(pid):
     if WIN:
-        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WIN)
     else:
         try:
             os.killpg(os.getpgid(pid), 9)
@@ -170,7 +180,8 @@ def port_pid(port):
     if not WIN:
         return None
     try:
-        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=5,
+                             creationflags=NO_WIN).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     for ln in out.splitlines():
@@ -254,35 +265,46 @@ def system_ram():
 
 
 _gpu_cache = {"t": 0.0, "v": [], "pids": None}
+_gpu_lock = threading.Lock()
 
 
-def gpus(engine_pids, max_age=1.0):
+def gpus(engine_pids, max_age=1.5):
     """per GPU: name, memory, load, and the other programs using it"""
-    if time.time() - _gpu_cache["t"] < max_age and _gpu_cache["pids"] == engine_pids:
+    now = time.time()
+    if now - _gpu_cache["t"] < max_age and _gpu_cache["pids"] == engine_pids:
         return _gpu_cache["v"]
-    res = []
-    try:
-        q = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
-        a = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
-        apps = [x.split(", ") for x in a.strip().splitlines() if x.strip()]
-        for ln in q.strip().splitlines():
-            i, uuid, name, used, tot, util = [x.strip() for x in ln.split(",")]
-            others = []
-            for ap in apps:
-                if len(ap) < 3 or ap[0].strip() != uuid:
-                    continue
-                pname = os.path.basename(ap[2].strip())
-                if QUIET.search(pname) or ap[1].strip() in {str(x) for x in engine_pids}:
-                    continue
-                others.append(f"{pname} (pid {ap[1].strip()})")
-            res.append({"index": int(i), "name": name.replace("NVIDIA GeForce ", ""), "mem_used_mb": float(used),
-                        "mem_total_mb": float(tot), "util": float(util), "others": sorted(set(others))})
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        pass
-    _gpu_cache.update(t=time.time(), v=res, pids=engine_pids)
-    return res
+    with _gpu_lock:
+        now = time.time()
+        if now - _gpu_cache["t"] < max_age and _gpu_cache["pids"] == engine_pids:
+            return _gpu_cache["v"]
+        res = []
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=4,
+                               creationflags=NO_WIN).stdout
+            a = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,process_name,used_memory",
+                                "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=4,
+                               creationflags=NO_WIN).stdout
+            apps = [x.split(", ") for x in a.strip().splitlines() if x.strip()]
+            for ln in q.strip().splitlines():
+                parts = [x.strip() for x in ln.split(",")]
+                i, uuid, name, used, tot, util = parts[:6]
+                temp = float(parts[6]) if len(parts) > 6 and parts[6].replace(".", "", 1).isdigit() else None
+                others = []
+                for ap in apps:
+                    if len(ap) < 3 or ap[0].strip() != uuid:
+                        continue
+                    pname = os.path.basename(ap[2].strip())
+                    if QUIET.search(pname) or ap[1].strip() in {str(x) for x in engine_pids}:
+                        continue
+                    others.append(f"{pname} (pid {ap[1].strip()})")
+                res.append({"index": int(i), "name": name.replace("NVIDIA GeForce ", ""), "mem_used_mb": float(used),
+                            "mem_total_mb": float(tot), "util": float(util), "temp_c": temp, "others": sorted(set(others))})
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            if _gpu_cache["v"]:
+                return _gpu_cache["v"]
+        _gpu_cache.update(t=time.time(), v=res, pids=engine_pids)
+        return res
 
 
 class Sampler:
@@ -373,11 +395,22 @@ def setup_report(values):
                            "all_settings": "mdl_create_kv" in ex, "vision": "mdl_prefill_mm" in ex}
     r["files"]["engine_dll"] = dll
     r["files"]["engine_exe"] = file_info(values["engine_exe"])
+    m5_dir = cfg.abspath(values.get("m5_model", ""))
+    m5_idx = os.path.join(m5_dir, "consolidated.safetensors.index.json") if m5_dir else ""
+    m5_tok = os.path.join(m5_dir, "tekken.json") if m5_dir else ""
+    r["files"]["m5_model"] = {
+        "path": m5_dir,
+        "ok": bool(m5_dir and os.path.exists(m5_idx) and os.path.exists(m5_tok)),
+        "problem": None if (m5_dir and os.path.exists(m5_idx) and os.path.exists(m5_tok))
+        else ("not set" if not m5_dir else "missing consolidated.safetensors.index.json or tekken.json"),
+    }
+    r["files"]["m5_dll"] = file_info(values.get("m5_dll", ""))
     # GPUs
     gl = []
     try:
         q = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,driver_version,compute_cap",
-                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5)
+                            "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5,
+                           creationflags=NO_WIN)
         for ln in q.stdout.strip().splitlines():
             f = [x.strip() for x in ln.split(",")]
             if len(f) >= 6:
@@ -481,8 +514,43 @@ def find_files(root, max_depth=3, limit=300):
     return {"root": root, "gguf": ggufs[:limit], "tokenizers": toks[:50]}
 
 
+def models_catalog(values, dl_mgr):
+    """Status of both supported model packs (qwen4 and m5) + active downloads."""
+    dls = dl_mgr.snapshot()
+    q_model = file_info(values.get("model", ""), gguf=True)
+    q_ngram = file_info(values.get("ngram", ""), gguf=True)
+    q_mmproj = file_info(values.get("mmproj", ""), gguf=True) if values.get("mmproj") else {"path": "", "ok": False}
+    q_tok_dir = cfg.abspath(values.get("tokenizer", ""))
+    q_tok_ok = bool(q_tok_dir and os.path.exists(os.path.join(q_tok_dir, "tokenizer.json")))
+    q_dll = file_info(values.get("engine_dll", ""))
+    q_ready = q_model["ok"] and q_ngram["ok"] and q_tok_ok and q_dll["ok"]
+
+    m5_dir = cfg.abspath(values.get("m5_model", ""))
+    m5_idx = bool(m5_dir and os.path.exists(os.path.join(m5_dir, "consolidated.safetensors.index.json")))
+    m5_tok = bool(m5_dir and os.path.exists(os.path.join(m5_dir, "tekken.json")))
+    m5_dll = file_info(values.get("m5_dll", ""))
+    m5_ready = m5_idx and m5_tok and m5_dll["ok"]
+
+    return {
+        "active_model": values.get("active_model") or "qwen4",
+        "models": [
+            dict(hfdl.CATALOG_META["qwen4"], ready=q_ready, dll_ok=q_dll["ok"],
+                 paths={"model": q_model["path"], "ngram": q_ngram["path"],
+                        "mmproj": q_mmproj["path"], "tokenizer": q_tok_dir},
+                 checks={"model": q_model["ok"], "ngram": q_ngram["ok"],
+                         "tokenizer": q_tok_ok, "vision": q_mmproj["ok"], "dll": q_dll["ok"]},
+                 download=dls.get("qwen4")),
+            dict(hfdl.CATALOG_META["m5"], ready=m5_ready, dll_ok=m5_dll["ok"],
+                 paths={"m5_model": m5_dir, "m5_dll": m5_dll["path"]},
+                 checks={"safetensors": m5_idx, "tekken": m5_tok, "dll": m5_dll["ok"]},
+                 download=dls.get("m5")),
+        ],
+        "downloads": dls,
+    }
+
+
 # ------------------------------------------------------------------ HTTP
-def make_handler(eng, sampler, runner, ui_port, hosts=()):
+def make_handler(eng, sampler, runner, dl_mgr, ui_port, hosts=()):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -490,10 +558,12 @@ def make_handler(eng, sampler, runner, ui_port, hosts=()):
             pass
 
         def _send(self, code, body, ctype):
+            self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
@@ -571,9 +641,17 @@ def make_handler(eng, sampler, runner, ui_port, hosts=()):
             if p == "/api/find":
                 try:
                     d = parse_qs(u.query).get("dir", [""])[0]
-                    return self._json(200, find_files(d))
+                    return self._json(200, hfdl.scan_folder(d))
                 except (ValueError, OSError) as e:
                     return self._err(400, str(e))
+            if p == "/api/models/catalog":
+                try:
+                    v = cfg.resolve()
+                except ValueError:
+                    v = cfg.defaults()
+                return self._json(200, models_catalog(v, dl_mgr))
+            if p == "/api/models/downloads":
+                return self._json(200, {"downloads": dl_mgr.snapshot()})
             if p == "/api/tests":
                 return self._json(200, {"tests": tests.public_list(), "state": runner.snapshot(),
                                         "history": runner.history(100)})
@@ -604,14 +682,68 @@ def make_handler(eng, sampler, runner, ui_port, hosts=()):
                 if runner.snapshot()["running"]:
                     return self._err(409, "tests are running (they use the GPUs); stop them first")
                 try:
-                    v = cfg.resolve(body.get("settings") or {})
+                    over = dict(body.get("settings") or {})
+                    if body.get("model"):
+                        over["active_model"] = body["model"]
+                    v = cfg.resolve(over)
                     _, errs = cfg.validate(v)
                     if errs:
                         raise ValueError("; ".join(errs))
+                    if body.get("model"):
+                        try:
+                            cur = cfg.load_config()
+                        except (ValueError, OSError):
+                            cur = {}
+                        cfg.save_config(dict(cur, active_model=v["active_model"]))
                     eng.load(v)
                 except (RuntimeError, ValueError) as e:
                     return self._err(409, str(e))
-                return self._json(200, {"ok": True})
+                return self._json(200, {"ok": True, "active_model": v["active_model"]})
+            if p == "/api/models/scan":
+                try:
+                    res = hfdl.scan_folder(body.get("dir") or "")
+                    if body.get("apply"):
+                        try:
+                            cur = cfg.load_config()
+                        except (ValueError, OSError):
+                            cur = {}
+                        upd = {}
+                        q = res["qwen4"]
+                        for k in ("model", "ngram", "mmproj", "tokenizer"):
+                            if q.get(k):
+                                upd[k] = q[k]
+                        if res.get("m5_model"):
+                            upd["m5_model"] = res["m5_model"]
+                        if upd:
+                            cfg.save_config(dict(cur, **upd))
+                        res["applied"] = upd
+                    return self._json(200, res)
+                except (ValueError, OSError) as e:
+                    return self._err(400, str(e))
+            if p == "/api/models/download":
+                try:
+                    v = cfg.resolve()
+                except ValueError:
+                    v = cfg.defaults()
+                mid = body.get("model_id") or ""
+                dest = body.get("dest_dir") or ""
+                inc_vis = body.get("include_vision", True)
+                tok_only = bool(body.get("tokenizer_only", False))
+                tok = (body.get("hf_token") or v.get("hf_token") or "").strip()
+                if body.get("hf_token") is not None and body.get("save_token"):
+                    try:
+                        cur = cfg.load_config()
+                        cfg.save_config(dict(cur, hf_token=tok))
+                    except (ValueError, OSError):
+                        pass
+                try:
+                    job = dl_mgr.start(mid, dest, include_vision=inc_vis, hf_token=tok, tokenizer_only=tok_only)
+                    return self._json(200, {"ok": True, "job": job})
+                except (RuntimeError, ValueError, OSError) as e:
+                    return self._err(400, str(e))
+            if p == "/api/models/download/cancel":
+                ok = dl_mgr.cancel(body.get("model_id") or "")
+                return self._json(200, {"ok": ok})
             if p == "/api/unload":
                 return self._json(200, {"ok": eng.unload()})
             if p == "/api/live":
@@ -702,6 +834,30 @@ def main():
     runner = tests.Runner()
     sampler = Sampler(eng)
 
+    def _on_dl_complete(model_id, dest_dir, include_vision):
+        try:
+            cur = cfg.load_config()
+        except (ValueError, OSError):
+            cur = {}
+        upd = {}
+        if model_id == "qwen4":
+            upd["model"] = os.path.join(dest_dir, "UD-IQ4_XS", "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+            upd["ngram"] = os.path.join(dest_dir, "engram", "Qwen4-35B-A3B-engram-Q8_0.gguf_file")
+            upd["tokenizer"] = os.path.join(dest_dir, "tokenizer")
+            if include_vision:
+                mm = os.path.join(dest_dir, "vision", "mmproj-BF16.gguf")
+                if os.path.exists(mm):
+                    upd["mmproj"] = mm
+        elif model_id == "m5":
+            upd["m5_model"] = dest_dir
+        if upd:
+            try:
+                cfg.save_config(dict(cur, **upd))
+            except (ValueError, OSError):
+                pass
+
+    dl_mgr = hfdl.DownloadManager(on_complete=_on_dl_complete)
+
     @atexit.register
     def _stop():
         if eng.alive():
@@ -714,7 +870,13 @@ def main():
         over.update(drafts=m["drafts"], p_draft=m["p_draft"], p_verify=m["p_verify"])
     if a.ctx:
         over["ctx"] = a.ctx
-    ready = not cfg_err and all(os.path.exists(cfg.abspath(v[k]) or "?") for k in ("model", "ngram", "engine_dll"))
+    active = v.get("active_model") or "qwen4"
+    if active == "m5":
+        m5d = cfg.abspath(v.get("m5_model", ""))
+        ready = not cfg_err and bool(m5d and os.path.exists(os.path.join(m5d, "consolidated.safetensors.index.json"))
+                                     and os.path.exists(cfg.abspath(v.get("m5_dll", "")) or "?"))
+    else:
+        ready = not cfg_err and all(os.path.exists(cfg.abspath(v[k]) or "?") for k in ("model", "ngram", "engine_dll"))
     if cfg_err:
         print("config error:", cfg_err, flush=True)
     if not a.no_load and ready and not eng.health():
@@ -724,8 +886,18 @@ def main():
             print("could not start the engine:", e, flush=True)
     elif not ready:
         print("model files or the engine build are not set up yet: open the Setup page", flush=True)
+    class QuietHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):
+            exc = sys.exc_info()[1]
+            if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, TimeoutError)):
+                return
+            super().handle_error(request, client_address)
+
     hosts = cfg.allowed_hosts(v)  # resolve() already validated the value
-    srv = ThreadingHTTPServer(("127.0.0.1", ui_port), make_handler(eng, sampler, runner, ui_port, hosts))
+    srv = QuietHTTPServer(("127.0.0.1", ui_port), make_handler(eng, sampler, runner, dl_mgr, ui_port, hosts))
     url = f"http://127.0.0.1:{ui_port}/"
     print(f"modelator UI on {url} (engine API on http://127.0.0.1:{eng.port}/v1); Ctrl+C stops both", flush=True)
     if hosts:

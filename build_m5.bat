@@ -21,10 +21,12 @@ if "%CUDA_ARCH%"=="" set CUDA_ARCH=86 120
 set ARCH=
 for %%a in (%CUDA_ARCH%) do set ARCH=!ARCH! -gencode arch=compute_%%a,code=sm_%%a
 set COMMON=-O3 -lineinfo -std=c++17 -Xcompiler "/O2 /EHsc /MD /arch:AVX2" %ARCH% -Isrc\m5 -diag-suppress 550,177
-for %%f in (src\m5\m5_engine.cu src\m5\m5_cpu.cpp src\m5\m5_load.cpp src\m5\m5_main.cpp) do (
+for %%f in (src\m5\m5_engine.cu src\m5\m5_cpu.cpp src\m5\m5_load.cpp src\m5\m5_main.cpp src\m5\m5_capi.cpp) do (
   echo compiling %%f
   nvcc %COMMON% --threads 0 -c %%f -o %OUTDIR%\obj\%%~nf.obj || exit /b 1
 )
 nvcc %COMMON% %OUTDIR%\obj\m5_engine.obj %OUTDIR%\obj\m5_cpu.obj %OUTDIR%\obj\m5_load.obj %OUTDIR%\obj\m5_main.obj -o %OUTDIR%\m5.exe -lcudart_static || exit /b 1
 echo built %OUTDIR%\m5.exe
+nvcc %COMMON% --shared %OUTDIR%\obj\m5_engine.obj %OUTDIR%\obj\m5_cpu.obj %OUTDIR%\obj\m5_load.obj %OUTDIR%\obj\m5_capi.obj -o %OUTDIR%\m5.dll -lcudart_static || exit /b 1
+echo built %OUTDIR%\m5.dll
 endlocal

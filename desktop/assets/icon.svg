@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#111926"/>
+      <stop offset="100%" stop-color="#070A0F"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#45E3C0"/>
+      <stop offset="100%" stop-color="#22B8CF"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#58A6FF"/>
+      <stop offset="100%" stop-color="#45E3C0"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)" stroke="#45E3C0" stroke-opacity="0.35" stroke-width="10"/>
+  <!-- Subtle engineering grid -->
+  <g stroke="#94A3B8" stroke-opacity="0.09" stroke-width="2">
+    <line x1="128" y1="56" x2="128" y2="456"/>
+    <line x1="256" y1="56" x2="256" y2="456"/>
+    <line x1="384" y1="56" x2="384" y2="456"/>
+    <line x1="56" y1="128" x2="456" y2="128"/>
+    <line x1="56" y1="256" x2="456" y2="256"/>
+    <line x1="56" y1="384" x2="456" y2="384"/>
+  </g>
+  <!-- Dual-GPU tensor M emblem -->
+  <path d="M 118 372 L 118 144 L 166 144 L 256 266 L 346 144 L 394 144 L 394 372 L 344 372 L 344 226 L 270 326 L 242 326 L 168 226 L 168 372 Z" fill="url(#mint)"/>
+  <!-- Speculative MTP pulse nodes -->
+  <circle cx="143" cy="116" r="14" fill="#45E3C0"/>
+  <circle cx="256" cy="116" r="14" fill="url(#blue)"/>
+  <circle cx="369" cy="116" r="14" fill="#58A6FF"/>
+  <line x1="162" y1="116" x2="237" y2="116" stroke="#45E3C0" stroke-opacity="0.55" stroke-width="4"/>
+  <line x1="275" y1="116" x2="350" y2="116" stroke="#58A6FF" stroke-opacity="0.55" stroke-width="4"/>
+</svg>

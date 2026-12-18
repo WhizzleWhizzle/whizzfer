@@ -4,9 +4,42 @@ Fast single-user inference engines for large mixture-of-experts models on one PC
 64 GB RAM, Windows):
 
 - **[Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** (95B parameters, 7B active per
-  token): a new engine, `m5`, [below](#mistral-5-nano).
-- **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**, with an OpenAI-compatible API and a web UI to set it
-  up, tune it, test it and watch its speed: [from here on](#qwen4-35b-a3b).
+  token): a new engine, `m5`, integrated into the OpenAI-compatible server and desktop app, [below](#mistral-5-nano).
+- **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**, with an OpenAI-compatible API, native Windows desktop
+  app, and web UI to set it up, tune it, test it and watch its speed: [from here on](#qwen4-35b-a3b).
+- **[Native Desktop App](#desktop-app)** (built with [Native Shell (`nsh`)](https://nsh.dev)): self-contained portable
+  Windows app that bundles the server, both engine DLLs (`m5.dll` and `modelator.dll`), and an isolated Python runtime
+  with direct resumable Hugging Face model downloads and local folder selection.
+
+## Desktop App
+
+![Modelator Desktop running Mistral 5 Nano live at 131 tok/s with collapsible reasoning, live sparkline telemetry, and dual-GPU VRAM monitoring](docs/desktop-app.png)
+
+Built with [Native Shell (`nsh`)](https://nsh.dev) (native Direct3D11/GPUI rendering + Rust host supervisor), the
+desktop app bundles the local OpenAI-compatible inference server and manages both **Mistral 5 Nano (95B-A7B)** and
+**Qwen4-35B-A3B** from one self-contained portable Windows folder (`dist\ModelatorDesktop\`):
+
+- **Zero-console bundled server:** spawns an isolated portable Python runtime (`runtime\python\`) attached to a Win32
+  Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), so closing the window cleanly terminates the server and frees all
+  GPU VRAM and host RAM immediately.
+- **Model Hub & Resumable Downloads:** download official Mistral 5 Nano safetensors or Qwen4-35B-A3B GGUF weights
+  straight from Hugging Face with live throughput/ETA, pause/resume (`.part` HTTP Range), and target-drive space checks,
+  or point to existing local model folders via native Windows Explorer dialogs.
+- **Live Chat, Drafting & Telemetry:** streaming chat with collapsible reasoning (`[THINK]` / `<think>`), inline blue
+  MTP speculative-draft token highlighting, live drafting preset switching, native Direct2D GPU utilization & VRAM
+  charts, engine settings, and diagnostics console.
+
+![Modelator Desktop Model Manager with local folder detection and direct resumable Hugging Face downloads](docs/desktop-models.png)
+
+To build the self-contained portable folder (requires `nsh` from `https://nsh.dev`, plus built `build\modelator.dll` and
+`build_m5\m5.dll`):
+
+```powershell
+.\build.bat            # build Qwen4 engine (build\modelator.dll + modelator.exe)
+.\build_m5.bat         # build Mistral 5 Nano engine (build_m5\m5.dll + m5.exe)
+.\build_desktop.bat    # package dist\ModelatorDesktop\Modelator.exe with bundled server + runtime
+.\dist\ModelatorDesktop\Modelator.exe
+```
 
 ## Mistral 5 Nano
 
@@ -51,9 +84,10 @@ all 1,010 generated logit vectors of the four chat prompts.
 
 ![Deep dive: 3-way hybrid prefill and confidence-gated 3-draft MTP](docs/m5-deepdive.png)
 
-**Status:** a command-line engine (`build_m5.bat`, then `build_m5\m5.exe --model DIR --tokens-file FILE --gen N`), not
-yet in the server or the web UI. Supports batched prompts and decode up to 2,048 tokens (the model's sparse indexer
-beyond 2,048 is not written yet), greedy decoding, text only. Design and measurements:
+**Status:** available as both a CLI (`build_m5.bat`, `build_m5\m5.exe --model DIR --tokens-file FILE --gen N`) and a
+C DLL (`build_m5\m5.dll`) integrated into `server/serve_m5.py`, the OpenAI-compatible API, and the native Desktop App.
+Supports batched prompts and decode up to 2,048 tokens (the model's sparse indexer beyond 2,048 is not written yet),
+greedy decoding, text only. Design and measurements:
 [docs/MISTRAL5_ENGINE.md](docs/MISTRAL5_ENGINE.md).
 
 ## Qwen4-35B-A3B

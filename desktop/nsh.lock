@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "modelator-native",
+      "version": "0.1.0",
+      "path": "ext/modelator-native",
+      "module": "modelator-native"
+    }
+  ]
+}

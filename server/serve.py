@@ -657,9 +657,11 @@ def make_handler(model, chat, port, defaults):
 
         def _json(self, code, obj):
             b = json.dumps(obj).encode()
+            self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(b)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b)
 
