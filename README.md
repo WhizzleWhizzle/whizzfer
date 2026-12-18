@@ -1,7 +1,52 @@
 # modelator
 
-A fast single-user inference engine for **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** on two NVIDIA
-GPUs, with an OpenAI-compatible API and a web UI to set it up, tune it, test it and watch its speed.
+Fast single-user inference engines for large mixture-of-experts models on one PC (RTX 5070 Ti 16 GB + RTX 3070 8 GB,
+64 GB RAM, Windows):
+
+- **[Mistral 5 Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)** (95B parameters, 7B active per
+  token): a new engine, `m5`, [below](#mistral-5-nano).
+- **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)**, with an OpenAI-compatible API and a web UI to set it
+  up, tune it, test it and watch its speed: [from here on](#qwen4-35b-a3b).
+
+## Mistral 5 Nano
+
+The checkpoint is 63 GB, 48 GB of it routed experts (512 per layer, MXFP4), so most of the model cannot fit in 24 GB of
+VRAM. `m5` reads the original safetensors directly (no conversion), computes the model's full quantization recipe
+(MXFP8 activations, fp8 attention cache), and uses all three processors together:
+
+- **Decode (`NT = 1..4` CUDA graphs on both GPUs + 14-thread AVX-VNNI CPU):** dense weights (with BF16 matrices stored
+  losslessly in 12.25 bits, `6.13 -> 4.72 GB`), KV/GDP state, and the MTP layer live on the 5070 Ti. The up projections
+  of the hottest 8,306 experts (~90% of picks) are split across the 5070 Ti (4,031) and 3070 (4,275); every expert's
+  down projection (~13-17% nonzero after clamped squared ReLU) and the remaining cold up parts stay in pinned RAM,
+  where 14 CPU threads run AVX-VNNI up, multi-token column-shared sparse down, and fused weighted reduction directly
+  into `slot->out` while the 5070 Ti runs the layer's mixer and shared expert. Confidence-gated multi-draft MTP
+  verifies 1-3 drafts per step with 3-slot GDP rollback, bit-identical to plain greedy decoding.
+- **Prompt processing (3-way hybrid GPU 0 + GPU 1 + CPU):** coalesced BF16 Tensor Core dense GEMMs, Flash-MQA
+  attention, 3-stage parallel GDP scan, 32- and 64-pick BF16 Tensor Core MXFP4 expert GEMMs over an active-only `RC=6`
+  VRAM ring, lossless 4.8x sparse activation staging from the 3070 over PCIe x4, and concurrent CPU AVX-VNNI offload of
+  low-pick cold experts.
+
+| Same PC, same prompts | decode (tok/s) | prompt 559 / 2,000 tok (tok/s) | precision: KL to the reference |
+|---|---:|---:|---:|
+| **modelator `m5`** (gated 3-draft MTP) | **129** (116-137) | **1,101 / 2,456** | **0.0083** (quant on), **0.00000** (off) |
+| **modelator `m5`** (`--no-draft`, 1 tok/step) | **93** (91-96) | **1,101 / 2,456** | **0.0083** (quant on), **0.00000** (off) |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) (Mistral 5 PR, GGUF, `-ub 2048`) | 27 (25-28) | 426-458 / 946 | 0.015 |
+
+Decode: four chat prompts (explanation 131.7-134.4, code 130.3-131.3, story 110.4-116.0, arithmetic 136.5-137.0 tok/s;
+128.6 tok/s warm avg), 256 greedy tokens each, measured 2026-12-18 (4.8x llama.cpp). Prompt: 559-token and 2,000-token
+prompts warm (2.4-2.6x llama.cpp). Precision: next-token distributions over teacher-forced tokens (`--batch-first 100`,
+positions 100-201) against the NumPy reference written from Mistral's model code
+([ref_impl/mistral5_ref.py](ref_impl/mistral5_ref.py)). With the recipe's quantization on, `m5` matches the reference as
+closely as the reference's own two paths match each other (KL 0.0083 vs 0.0087); with `--no-quant`, all 102/102 top-1
+tokens agree with KL 0.00000 and median `max|dlogit| = 0.000`. Multi-draft MTP matches `--no-draft` bit-for-bit across
+all 1,010 generated logit vectors of the four chat prompts.
+
+**Status:** a command-line engine (`build_m5.bat`, then `build_m5\m5.exe --model DIR --tokens-file FILE --gen N`), not
+yet in the server or the web UI. Supports batched prompts and decode up to 2,048 tokens (the model's sparse indexer
+beyond 2,048 is not written yet), greedy decoding, text only. Design and measurements:
+[docs/MISTRAL5_ENGINE.md](docs/MISTRAL5_ENGINE.md).
+
+## Qwen4-35B-A3B
 
 ![The web UI: a reply in the Tokens view (blue = drafted by the MTP head, kept by the verify pass) beside live measurements](docs/ui-chat.png)
 

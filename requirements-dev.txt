@@ -3,3 +3,8 @@
 numpy>=1.26
 gguf>=0.10
 requests>=2.31
+# Mistral 5 Nano reference (ref_impl/mistral5_ref.py): its tokenizer (tekken v15 needs 2.0), fp8 / bf16 casts, CPU kernels
+mistral_common>=2.0.0rc1
+ml_dtypes>=0.5
+numba>=0.60
+threadpoolctl>=3.1

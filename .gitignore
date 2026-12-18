@@ -32,4 +32,5 @@ bench/hot/*.txt
 bench/hot/*.log
 *.npz
 *.bin
+!data/m5_*.bin
 *.log
