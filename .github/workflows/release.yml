@@ -98,13 +98,13 @@ jobs:
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
-      - name: Install CUDA 12.8.1 Toolkit (nvcc + cudart)
+      - name: Install CUDA 13.0.2 Toolkit (nvcc + cudart + crt)
         id: cuda
         uses: Jimver/cuda-toolkit@v0.2.36
         with:
-          cuda: '12.8.1'
+          cuda: '13.0.2'
           method: 'network'
-          sub-packages: '["nvcc", "cudart"]'
+          sub-packages: '["nvcc", "cudart", "crt"]'
 
       - name: Export CUDA_PATH and verify nvcc
         shell: pwsh
@@ -307,5 +307,5 @@ jobs:
 
             ### Hardware & Driver Requirements
             - **OS:** Windows 10 / 11 (x64)
-            - **GPUs:** NVIDIA RTX 30xx / 40xx / 50xx (compiled for CUDA `sm`: `${{ steps.meta.outputs.cuda_arch }}`, requires recent NVIDIA driver supporting CUDA 12.8+; ~22 GB combined VRAM recommended)
+            - **GPUs:** NVIDIA RTX 30xx / 40xx / 50xx (compiled for CUDA `sm`: `${{ steps.meta.outputs.cuda_arch }}`, requires recent NVIDIA driver supporting CUDA 13.0+; ~22 GB combined VRAM recommended)
             - **RAM:** 32 GB+ for Qwen4-35B-A3B, 64 GB recommended for Mistral 5 Nano
