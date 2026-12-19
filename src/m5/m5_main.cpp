@@ -90,8 +90,8 @@ int main(int argc, char** argv) {
         std::string d = argv[0];
         const size_t k = d.find_last_of("\\/");
         d = k == std::string::npos ? "." : d.substr(0, k);
-        o.hot_file = d + "\\..\\data\\m5_hot_counts.bin";
-        if (o.draft_file.empty()) o.draft_file = d + "\\..\\data\\m5_draft_vocab.bin";
+        o.hot_file = d + "/../data/m5_hot_counts.bin";
+        if (o.draft_file.empty()) o.draft_file = d + "/../data/m5_draft_vocab.bin";
     }
     if (o.model_dir.empty() || toks.empty()) { fprintf(stderr, "usage: m5 --model DIR --tokens a,b,c [--gen N] ...\n"); return 2; }
     m5::Engine e;

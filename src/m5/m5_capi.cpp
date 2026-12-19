@@ -1,13 +1,26 @@
 // C API DLL wrapper for the Mistral 5 Nano engine (m5.dll) used by server/serve_m5.py.
 #include "m5_engine.h"
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 static std::string g_err;
+
+struct M5Session {
+    int pos = 0;
+    int cur_tok = -1;
+    int d1 = -1;
+    float p1 = 0.f;
+    int win = 0;
+    std::vector<int> fed_toks;
+    std::vector<uint8_t> data;
+};
 
 struct M5Handle {
     m5::Engine eng;
@@ -18,24 +31,36 @@ struct M5Handle {
     float draft1_thresh = 0.30f;
     int pf_min = 32;
     int eos_id = 2;
-    // Per-sequence decode state (set by m5_prefill, advanced by m5_decode_step)
+    // Per-sequence decode state (set by m5_prefill/m5_extend, advanced by m5_decode_step)
     int pos = 0;
     int cur_tok = -1;
     int d1 = -1;
     float p1 = 0.f;
     int win = 0;
     int rb_slot = 0;
+    std::vector<int> fed_toks;
+    // Parked sessions in host RAM (keyed by positive integer slot id)
+    std::unordered_map<int, M5Session> sessions;
+    int next_sess_id = 1;
 };
+
+#ifdef _WIN32
+#define M5_API __declspec(dllexport)
+#else
+#define M5_API __attribute__((visibility("default")))
+#endif
 
 extern "C" {
 
-__declspec(dllexport) int m5_version() { return 1; }
-__declspec(dllexport) const char* m5_last_error() { return g_err.c_str(); }
+// API version: 1 = initial m5_create/prefill/decode_step;
+// 2 = m5_extend, m5_history, m5_sess_save/load/drop/clear/bytes, hit_eos rollback fix.
+M5_API int m5_version() { return 2; }
+M5_API const char* m5_last_error() { return g_err.c_str(); }
 
 // Creates and loads the Mistral 5 Nano engine from "key=value" lines.
 // Keys: model, ctx, threads, quant, mtp, c12, hot, hot_split, hot_file, draft_file, draft_vocab,
 //       pf_cpu_mb, max_drafts, draft_thresh, draft_joint, draft1_thresh, eos_id, verbose.
-__declspec(dllexport) void* m5_create(const char* kv_text) {
+M5_API void* m5_create(const char* kv_text) {
     try {
         auto* h = new M5Handle();
         std::istringstream in(kv_text ? kv_text : "");
@@ -87,14 +112,14 @@ __declspec(dllexport) void* m5_create(const char* kv_text) {
     }
 }
 
-__declspec(dllexport) void m5_destroy(void* ptr) {
+M5_API void m5_destroy(void* ptr) {
     if (!ptr) return;
     auto* h = (M5Handle*)ptr;
     h->eng.unload();
     delete h;
 }
 
-__declspec(dllexport) void m5_reset(void* ptr) {
+M5_API void m5_reset(void* ptr) {
     if (!ptr) return;
     auto* h = (M5Handle*)ptr;
     h->eng.reset();
@@ -104,21 +129,33 @@ __declspec(dllexport) void m5_reset(void* ptr) {
     h->p1 = 0.f;
     h->win = 0;
     h->rb_slot = 0;
+    h->fed_toks.clear();
 }
 
-__declspec(dllexport) int m5_max_ctx(void* ptr) {
+M5_API int m5_max_ctx(void* ptr) {
     return ptr ? ((M5Handle*)ptr)->opt.max_ctx : 0;
 }
 
-__declspec(dllexport) int m5_has_mtp(void* ptr) {
+M5_API int m5_has_mtp(void* ptr) {
     return ptr && ((M5Handle*)ptr)->eng.has_mtp() ? 1 : 0;
 }
 
-__declspec(dllexport) int m5_pos(void* ptr) {
+M5_API int m5_pos(void* ptr) {
     return ptr ? ((M5Handle*)ptr)->pos : 0;
 }
 
-__declspec(dllexport) void m5_set_draft(void* ptr, int max_drafts, float draft_thresh, float draft_joint, float draft1_thresh) {
+M5_API int m5_history(void* ptr, int* out, int cap) {
+    if (!ptr) return 0;
+    auto* h = (M5Handle*)ptr;
+    const int n = (int)h->fed_toks.size();
+    if (out && cap > 0 && n > 0) {
+        const int c = std::min(n, cap);
+        memcpy(out, h->fed_toks.data(), (size_t)c * sizeof(int));
+    }
+    return n;
+}
+
+M5_API void m5_set_draft(void* ptr, int max_drafts, float draft_thresh, float draft_joint, float draft1_thresh) {
     if (!ptr) return;
     auto* h = (M5Handle*)ptr;
     h->max_drafts = std::max(0, std::min(3, max_drafts));
@@ -127,17 +164,8 @@ __declspec(dllexport) void m5_set_draft(void* ptr, int max_drafts, float draft_t
     h->draft1_thresh = draft1_thresh;
 }
 
-// Prefills toks[0..n-1] starting from position 0 (resets state first).
-// Returns the first generated token id (>= 0), or -1 on error (see m5_last_error()).
-__declspec(dllexport) int m5_prefill(void* ptr, const int* toks, int n) {
-    if (!ptr || !toks || n <= 0) { g_err = "m5_prefill: empty prompt"; return -1; }
-    auto* h = (M5Handle*)ptr;
-    if (n >= h->opt.max_ctx) {
-        g_err = "prompt length exceeds max_ctx (" + std::to_string(h->opt.max_ctx) + ")";
-        return -1;
-    }
-    h->eng.reset();
-    int pos = 0;
+static int feed_tail(M5Handle* h, const int* toks, int n, int start_pos) {
+    int pos = start_pos;
     int nb = 0;
     if (h->eng.prefill_max() > 0 && n > 1 && (n - 1) >= h->pf_min) {
         nb = n - 1;
@@ -164,11 +192,115 @@ __declspec(dllexport) int m5_prefill(void* ptr, const int* toks, int n) {
     return h->cur_tok;
 }
 
+// Prefills toks[0..n-1] starting from position 0 (resets state first).
+// Returns the first generated token id (>= 0), or -1 on error (see m5_last_error()).
+M5_API int m5_prefill(void* ptr, const int* toks, int n) {
+    if (!ptr || !toks || n <= 0) { g_err = "m5_prefill: empty prompt"; return -1; }
+    auto* h = (M5Handle*)ptr;
+    if (n >= h->opt.max_ctx) {
+        g_err = "prompt length exceeds max_ctx (" + std::to_string(h->opt.max_ctx) + ")";
+        return -1;
+    }
+    h->eng.reset();
+    h->fed_toks.assign(toks, toks + n);
+    return feed_tail(h, toks, n, 0);
+}
+
+// Extends the live sequence from current h->pos with toks[0..n-1] (without resetting).
+// Materializes any pending GDP shadow rollback first. Returns first generated token id (>= 0), or -1 on error.
+M5_API int m5_extend(void* ptr, const int* toks, int n) {
+    if (!ptr || !toks || n <= 0) { g_err = "m5_extend: empty suffix"; return -1; }
+    auto* h = (M5Handle*)ptr;
+    if (h->pos + n >= h->opt.max_ctx) {
+        g_err = "extended prompt length (" + std::to_string(h->pos + n) + ") exceeds max_ctx (" +
+                std::to_string(h->opt.max_ctx) + ")";
+        return -1;
+    }
+    if (h->rb_slot != 0) {
+        h->eng.materialize_rb(h->rb_slot);
+        h->rb_slot = 0;
+    }
+    const int start_pos = h->pos;
+    h->fed_toks.insert(h->fed_toks.end(), toks, toks + n);
+    return feed_tail(h, toks, n, start_pos);
+}
+
+// ---- multi-session KV/state store (API version 2)
+M5_API int m5_sess_save(void* ptr, int id) {
+    if (!ptr) { g_err = "m5_sess_save: null handle"; return -1; }
+    try {
+        auto* h = (M5Handle*)ptr;
+        if (h->rb_slot != 0) {
+            h->eng.materialize_rb(h->rb_slot);
+            h->rb_slot = 0;
+        }
+        if (id <= 0) id = h->next_sess_id++;
+        M5Session& s = h->sessions[id];
+        s.pos = h->pos;
+        s.cur_tok = h->cur_tok;
+        s.d1 = h->d1;
+        s.p1 = h->p1;
+        s.win = h->win;
+        s.fed_toks = h->fed_toks;
+        s.data.resize(h->eng.state_bytes(h->pos));
+        h->eng.state_save(s.data.data(), h->pos);
+        return id;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+M5_API int m5_sess_load(void* ptr, int id) {
+    if (!ptr) { g_err = "m5_sess_load: null handle"; return -1; }
+    try {
+        auto* h = (M5Handle*)ptr;
+        auto it = h->sessions.find(id);
+        if (it == h->sessions.end()) {
+            g_err = "m5_sess_load: unknown session id " + std::to_string(id);
+            return -1;
+        }
+        const M5Session& s = it->second;
+        if (s.pos < 0 || s.pos > h->opt.max_ctx || s.data.size() != h->eng.state_bytes(s.pos)) {
+            g_err = "m5_sess_load: corrupted session snapshot";
+            return -1;
+        }
+        h->eng.state_load(s.data.data(), s.pos);
+        h->pos = s.pos;
+        h->cur_tok = s.cur_tok;
+        h->d1 = s.d1;
+        h->p1 = s.p1;
+        h->win = s.win;
+        h->rb_slot = 0;
+        h->fed_toks = s.fed_toks;
+        return h->pos;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+M5_API void m5_sess_drop(void* ptr, int id) {
+    if (ptr) ((M5Handle*)ptr)->sessions.erase(id);
+}
+
+M5_API void m5_sess_clear(void* ptr) {
+    if (ptr) ((M5Handle*)ptr)->sessions.clear();
+}
+
+M5_API long long m5_sess_bytes(void* ptr, int id) {
+    if (!ptr) return 0;
+    auto* h = (M5Handle*)ptr;
+    if (id <= 0) return (long long)h->eng.state_bytes(h->pos);
+    auto it = h->sessions.find(id);
+    return it == h->sessions.end() ? 0 : (long long)it->second.data.size();
+}
+
 // Executes one confidence-gated multi-draft verify step (identical to m5_main.cpp decode loop).
 // Emits 1..4 tokens into out_toks[0..*out_n-1] with out_drafted[k] = 1 for accepted drafts and 0 for the base/bonus token.
 // Stops early if eos_id or max_ctx is hit; sets *out_eos = 1 when generation should stop.
 // Returns number of tokens emitted (*out_n), or 0 when ctx is exhausted.
-__declspec(dllexport) int m5_decode_step(void* ptr, int max_emit, int* out_toks, int* out_drafted,
+M5_API int m5_decode_step(void* ptr, int max_emit, int* out_toks, int* out_drafted,
                                          int* out_prop, int* out_acc, int* out_eos) {
     if (out_prop) *out_prop = 0;
     if (out_acc) *out_acc = 0;
@@ -188,7 +320,9 @@ __declspec(dllexport) int m5_decode_step(void* ptr, int max_emit, int* out_toks,
     int emitted = 0;
 
     if (!use_mtp) {
-        h->eng.step(&h->cur_tok, 1, h->pos, &so, nullptr, h->rb_slot ? m5::STEP_RB(h->rb_slot) : 0);
+        const int fed = h->cur_tok;
+        h->eng.step(&fed, 1, h->pos, &so, nullptr, h->rb_slot ? m5::STEP_RB(h->rb_slot) : 0);
+        h->fed_toks.push_back(fed);
         h->pos++;
         h->rb_slot = 0;
         h->cur_tok = so.argmax[0];
@@ -240,9 +374,14 @@ __declspec(dllexport) int m5_decode_step(void* ptr, int max_emit, int* out_toks,
         if (emitted >= max_emit) break;
     }
     if (out_acc) *out_acc = acc;
+    for (int k = 0; k <= acc; k++) h->fed_toks.push_back(tk[k]);
     if (hit_eos) {
         h->pos += acc + 1;
+        h->rb_slot = (acc < n - 1) ? (acc + 1) : 0;
         h->cur_tok = h->eos_id;
+        h->d1 = -1;
+        h->p1 = 0.f;
+        h->win = acc;
         if (out_eos) *out_eos = 1;
         return emitted;
     }

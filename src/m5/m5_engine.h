@@ -27,7 +27,7 @@ struct Options {
     int hot = 1;
     int hot_split = 0;          // 0: alternating proportional GPU0/GPU1 split (faster decode); 1: hottest cap0 on GPU 0 first
     std::string hot_file;
-    int dev0_reserve_mb = 700;  // VRAM left free on GPU 0 after the hot experts (graphs, scratch)
+    int dev0_reserve_mb = 850;  // VRAM left free on GPU 0 after the hot experts (graphs, prefill scratch, WDDM margin)
     // batched prompt processing (hot mode): all tokens of a prompt per block, each MoE layer's experts streamed once
     int prefill = 1;
     int pf_max = 2048;        // tokens per pass (longer prompts: several passes)
@@ -74,6 +74,10 @@ public:
     void print_stats(int nsteps);  // and resets them
     void set_zc(int zc_experts, int zc_blocks);  // re-captures the step graph
     void reset();                                 // start a new sequence at position 0
+    void materialize_rb(int rb_slot);             // apply deferred GDP shadow rollback (1..3) into S and conv
+    size_t state_bytes(int pos) const;            // byte size of resident KV + recurrent state for [0, pos)
+    void state_save(uint8_t* dst, int pos) const; // snapshot GPU state for [0, pos) into host buffer dst
+    void state_load(const uint8_t* src, int pos); // restore GPU state for [0, pos) from host buffer src
     void unload();
     struct Impl;
     Impl* p = nullptr;

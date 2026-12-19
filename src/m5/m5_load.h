@@ -16,7 +16,14 @@ struct STensor {
 
 struct SafeTensors {
     std::vector<std::string> paths;
+#ifndef _WIN32
+    std::vector<int> fds;
+#endif
     std::unordered_map<std::string, STensor> t;
+    SafeTensors() = default;
+    ~SafeTensors();
+    SafeTensors(const SafeTensors&) = delete;
+    SafeTensors& operator=(const SafeTensors&) = delete;
     bool open(const std::string& dir, std::string* err);
     bool has(const std::string& n) const { return t.count(n) != 0; }
     const STensor& get(const std::string& n) const;

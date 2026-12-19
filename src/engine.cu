@@ -234,6 +234,36 @@ struct Engine::Impl {
     };
     std::vector<Ckpt> ckpts;
     int ckpt_next_id = 1;
+    // parked sessions: full per-conversation state (recurrent rings + attention KV/indexer + MTP rows [0, pos)) in host RAM
+    struct Session {
+        int id = 0;
+        int pos = 0;
+        int rope_off = 0;
+        bool mrope_on = false;
+        std::vector<int> hist;
+        std::vector<int4> mrope;
+        std::vector<uint8_t> buf;
+    };
+    std::vector<Session> sessions;
+    int sess_next_id = 1;
+    size_t state_bytes_for(int npos) const {
+        const size_t sz_s = (size_t)n_gdn * 32 * 128 * 128 * 4;
+        const size_t sz_r = (size_t)n_gdn * 4 * 8192 * 4;
+        const size_t sz_p = (size_t)16 * HCD * 4;
+        const size_t sz_m = mtp_on ? (size_t)HCD * 4 : 0;
+        if (npos <= 0) return 0;
+        const size_t e_kv = cfg.kv8 ? 1 : 2;
+        const size_t e_pool = cfg.pool16 ? 2 : 4;
+        const size_t n_pool = (size_t)(npos + 3) / 4;
+        const size_t w_kv = (size_t)npos * 512 * e_kv;
+        const size_t w_sc = cfg.kv8 ? (size_t)npos * 16 * 2 : 0;
+        const size_t w_ir = (size_t)npos * 128 * 2;
+        const size_t w_ip = n_pool * 128 * e_pool;
+        size_t total = sz_s + sz_r + sz_p + sz_m;
+        total += (size_t)n_attn * (2 * w_kv + 2 * w_sc + w_ir + w_ip);
+        if (mtp_on) total += 2 * w_kv + 2 * w_sc + w_ir + w_ip;
+        return total;
+    }
     bool dump = false;
     std::vector<float> dumpbuf;
     int dbg_layer = -1;  // when dumping, also tap the intermediates of this layer
@@ -1609,13 +1639,13 @@ void Engine::Impl::enqueue(bool dump_layers) {
 // verbose: what a captured graph holds (kernels, of which look-ahead prefetch kernels; copies / memsets; other nodes)
 static void graph_census(const char* what, cudaGraph_t g) {
     size_t nn = 0;
-    CK(cudaGraphGetNodes(g, nullptr, &nn));
+    if (cudaGraphGetNodes(g, nullptr, &nn) != cudaSuccess) { cudaGetLastError(); return; }
     std::vector<cudaGraphNode_t> ns(nn);
-    CK(cudaGraphGetNodes(g, ns.data(), &nn));
+    if (cudaGraphGetNodes(g, ns.data(), &nn) != cudaSuccess) { cudaGetLastError(); return; }
     int nk = 0, nb = 0, nc = 0, no = 0;
     for (cudaGraphNode_t n : ns) {
         cudaGraphNodeType t;
-        CK(cudaGraphNodeGetType(n, &t));
+        if (cudaGraphNodeGetType(n, &t) != cudaSuccess) { ++no; continue; }
         if (t == cudaGraphNodeTypeKernel) {
             ++nk;
             cudaKernelNodeParams kp;
@@ -3652,7 +3682,11 @@ void Engine::Impl::enqueue_v(int NT) {
     if (cond) {
         cudaStreamCaptureStatus st;
         cudaGraph_t cg;
+#if CUDART_VERSION >= 13000
         CK(cudaStreamGetCaptureInfo(s0, &st, nullptr, &cg, nullptr, nullptr, nullptr));
+#else
+        CK(cudaStreamGetCaptureInfo(s0, &st, nullptr, &cg, nullptr, nullptr));
+#endif
         for (int j = 1; j < K; ++j) CK(cudaGraphConditionalHandleCreate(&hc[j], cg, 0, cudaGraphCondAssignDefault));
     }
     draft_row_conf(0, hc[1], cond);
@@ -3662,17 +3696,28 @@ void Engine::Impl::enqueue_v(int NT) {
         cudaGraph_t cg;
         const cudaGraphNode_t* deps = nullptr;
         size_t nd = 0;
+#if CUDART_VERSION >= 13000
         CK(cudaStreamGetCaptureInfo(s0, &st, nullptr, &cg, &deps, nullptr, &nd));
-        cudaGraphNodeParams np;
-        memset(&np, 0, sizeof np);
+#else
+        CK(cudaStreamGetCaptureInfo(s0, &st, nullptr, &cg, &deps, &nd));
+#endif
+        cudaGraphNodeParams np = {};
         np.type = cudaGraphNodeTypeConditional;
         np.conditional.handle = hc[j];
         np.conditional.type = cudaGraphCondTypeIf;
         np.conditional.size = 1;
         cudaGraphNode_t node;
+#if CUDART_VERSION >= 13000
         CK(cudaGraphAddNode(&node, cg, deps, nullptr, nd, &np));
+#else
+        CK(cudaGraphAddNode(&node, cg, deps, nd, &np));
+#endif
         cudaGraph_t body = np.conditional.phGraph_out[0];
+#if CUDART_VERSION >= 13000
         CK(cudaStreamUpdateCaptureDependencies(s0, &node, nullptr, 1, cudaStreamSetCaptureDependencies));
+#else
+        CK(cudaStreamUpdateCaptureDependencies(s0, &node, 1, cudaStreamSetCaptureDependencies));
+#endif
         CK(cudaStreamBeginCaptureToGraph(sb, body, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed));
         std::swap(s0, sb);  // the row's launches go to s0: capture them into the body
         draft_row_conf(j, hc[j + 1], j + 1 < K);
@@ -4029,6 +4074,191 @@ void Engine::ckpt_drop(int id) {
 }
 
 void Engine::ckpt_clear() { p_->ckpts.clear(); }
+
+int Engine::sess_save(int id) {
+    auto& p = *p_;
+    if (p.pos <= 0) throw std::runtime_error("sess_save: position must be > 0");
+    CK(cudaSetDevice(p.cfg.dev0));
+    p.gdn_flush();
+    CK(cudaStreamSynchronize(p.s0));
+
+    const int npos = p.pos;
+    const size_t sz_s = (size_t)p.n_gdn * 32 * 128 * 128 * 4;
+    const size_t sz_r = (size_t)p.n_gdn * 4 * 8192 * 4;
+    const size_t sz_p = (size_t)16 * HCD * 4;
+    const size_t sz_m = p.mtp_on ? (size_t)HCD * 4 : 0;
+    const size_t e_kv = p.cfg.kv8 ? 1 : 2;
+    const size_t e_pool = p.cfg.pool16 ? 2 : 4;
+    const size_t n_pool = (size_t)(npos + 3) / 4;
+    const size_t w_kv = (size_t)npos * 512 * e_kv, p_kv = (size_t)p.cfg.max_ctx * 512 * e_kv;
+    const size_t w_sc = p.cfg.kv8 ? (size_t)npos * 16 * 2 : 0, p_sc = (size_t)p.cfg.max_ctx * 16 * 2;
+    const size_t w_ir = (size_t)npos * 128 * 2, p_ir = (size_t)p.cfg.max_ctx * 128 * 2;
+    const size_t w_ip = n_pool * 128 * e_pool, p_ip = (size_t)(p.cfg.max_ctx / 4 + 1) * 128 * e_pool;
+    const size_t total = p.state_bytes_for(npos);
+
+    Impl::Session* slot = nullptr;
+    if (id > 0) {
+        auto it = std::find_if(p.sessions.begin(), p.sessions.end(), [&](const Impl::Session& s) { return s.id == id; });
+        if (it != p.sessions.end()) slot = &*it;
+    }
+    if (!slot) {
+        p.sessions.emplace_back();
+        slot = &p.sessions.back();
+        slot->id = (id > 0) ? id : p.sess_next_id++;
+        if (slot->id >= p.sess_next_id) p.sess_next_id = slot->id + 1;
+    }
+    slot->pos = npos;
+    slot->rope_off = p.rope_off;
+    slot->mrope_on = p.mrope_on;
+    slot->hist = p.hist;
+    if (p.mrope_on && (int)p.mrope_host.size() >= npos)
+        slot->mrope.assign(p.mrope_host.begin(), p.mrope_host.begin() + npos);
+    else
+        slot->mrope.clear();
+    slot->buf.resize(total);
+
+    uint8_t* dst = slot->buf.data();
+    auto cp = [&](const void* src, size_t n) {
+        if (n) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, p.s0)); dst += n; }
+    };
+    auto cp2d = [&](const void* src, size_t pitch, size_t width, size_t rows) {
+        if (width && rows) {
+            CK(cudaMemcpy2DAsync(dst, width, src, pitch, width, rows, cudaMemcpyDeviceToHost, p.s0));
+            dst += width * rows;
+        }
+    };
+    cp(p.gdn_S, sz_s);
+    cp(p.gdn_ring, sz_r);
+    cp(p.ple_ring, sz_p);
+    cp(p.mtp_hprev, sz_m);
+    cp2d(p.kc, p_kv, w_kv, (size_t)p.n_attn);
+    cp2d(p.vc, p_kv, w_kv, (size_t)p.n_attn);
+    if (p.cfg.kv8) {
+        cp2d(p.kcs, p_sc, w_sc, (size_t)p.n_attn);
+        cp2d(p.vcs, p_sc, w_sc, (size_t)p.n_attn);
+    }
+    cp2d(p.idx_raw, p_ir, w_ir, (size_t)p.n_attn);
+    cp2d(p.idx_pool, p_ip, w_ip, (size_t)p.n_attn);
+    if (p.mtp_on) {
+        cp(p.kc_m, w_kv);
+        cp(p.vc_m, w_kv);
+        if (p.cfg.kv8) {
+            cp(p.kcs_m, w_sc);
+            cp(p.vcs_m, w_sc);
+        }
+        cp(p.raw_m, w_ir);
+        cp(p.pool_m, w_ip);
+    }
+    CK(cudaStreamSynchronize(p.s0));
+    return slot->id;
+}
+
+int Engine::sess_load(int id) {
+    auto& p = *p_;
+    auto it = std::find_if(p.sessions.begin(), p.sessions.end(), [&](const Impl::Session& s) { return s.id == id; });
+    if (it == p.sessions.end()) throw std::runtime_error("sess_load: unknown session id");
+    const Impl::Session& slot = *it;
+    if (slot.pos <= 0 || slot.pos > p.cfg.max_ctx) throw std::runtime_error("sess_load: session position out of range");
+
+    CK(cudaSetDevice(p.cfg.dev0));
+    CK(cudaDeviceSynchronize());
+    if (p.gdn_pend) CK(cudaMemset(p.gdn_pend, 0, 4));
+    p.gdn_pend_host = 0;
+
+    const int rpos = slot.pos;
+    const size_t sz_s = (size_t)p.n_gdn * 32 * 128 * 128 * 4;
+    const size_t sz_r = (size_t)p.n_gdn * 4 * 8192 * 4;
+    const size_t sz_p = (size_t)16 * HCD * 4;
+    const size_t sz_m = p.mtp_on ? (size_t)HCD * 4 : 0;
+    const size_t e_kv = p.cfg.kv8 ? 1 : 2;
+    const size_t e_pool = p.cfg.pool16 ? 2 : 4;
+    const size_t n_pool = (size_t)(rpos + 3) / 4;
+    const size_t w_kv = (size_t)rpos * 512 * e_kv, p_kv = (size_t)p.cfg.max_ctx * 512 * e_kv;
+    const size_t w_sc = p.cfg.kv8 ? (size_t)rpos * 16 * 2 : 0, p_sc = (size_t)p.cfg.max_ctx * 16 * 2;
+    const size_t w_ir = (size_t)rpos * 128 * 2, p_ir = (size_t)p.cfg.max_ctx * 128 * 2;
+    const size_t w_ip = n_pool * 128 * e_pool, p_ip = (size_t)(p.cfg.max_ctx / 4 + 1) * 128 * e_pool;
+
+    const uint8_t* src = slot.buf.data();
+    auto cp = [&](void* dst, size_t n) {
+        if (n) { CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, p.s0)); src += n; }
+    };
+    auto cp2d = [&](void* dst, size_t pitch, size_t width, size_t rows) {
+        if (width && rows) {
+            CK(cudaMemcpy2DAsync(dst, pitch, src, width, width, rows, cudaMemcpyHostToDevice, p.s0));
+            src += width * rows;
+        }
+    };
+    cp(p.gdn_S, sz_s);
+    cp(p.gdn_ring, sz_r);
+    cp(p.ple_ring, sz_p);
+    cp(p.mtp_hprev, sz_m);
+    cp2d(p.kc, p_kv, w_kv, (size_t)p.n_attn);
+    cp2d(p.vc, p_kv, w_kv, (size_t)p.n_attn);
+    if (p.cfg.kv8) {
+        cp2d(p.kcs, p_sc, w_sc, (size_t)p.n_attn);
+        cp2d(p.vcs, p_sc, w_sc, (size_t)p.n_attn);
+    }
+    cp2d(p.idx_raw, p_ir, w_ir, (size_t)p.n_attn);
+    cp2d(p.idx_pool, p_ip, w_ip, (size_t)p.n_attn);
+    if (p.mtp_on) {
+        cp(p.kc_m, w_kv);
+        cp(p.vc_m, w_kv);
+        if (p.cfg.kv8) {
+            cp(p.kcs_m, w_sc);
+            cp(p.vcs_m, w_sc);
+        }
+        cp(p.raw_m, w_ir);
+        cp(p.pool_m, w_ip);
+    }
+    CK(cudaStreamSynchronize(p.s0));
+
+    p.pos = rpos;
+    p.hist = slot.hist;
+    p.rope_off = slot.rope_off;
+    if (slot.mrope_on) {
+        const int cap = p.cfg.max_ctx + Impl::MROPE_PAD;
+        if (!p.mrope_dev) {
+            CK(cudaMalloc(&p.mrope_dev, (size_t)cap * sizeof(int4)));
+            p.mrope_host.resize(cap);
+        }
+        for (int s = 0; s < rpos && s < (int)slot.mrope.size(); ++s) p.mrope_host[s] = slot.mrope[s];
+        for (int s = rpos; s < cap; ++s) p.mrope_host[s] = make_int4(s + p.rope_off, s + p.rope_off, s + p.rope_off, 0);
+        CK(cudaMemcpy(p.mrope_dev, p.mrope_host.data(), (size_t)cap * sizeof(int4), cudaMemcpyHostToDevice));
+        if (!p.mrope_on) p.set_mrope(true);
+    } else {
+        if (p.mrope_on) p.set_mrope(false);
+        if (p.mrope_dev) {
+            const int cap = p.cfg.max_ctx + Impl::MROPE_PAD;
+            for (int s = 0; s < cap; ++s) p.mrope_host[s] = make_int4(s, s, s, 0);
+            CK(cudaMemcpy(p.mrope_dev, p.mrope_host.data(), (size_t)cap * sizeof(int4), cudaMemcpyHostToDevice));
+        }
+    }
+    p.spec_need0 = true;
+    p.spec_drafts.clear();
+    p.spec_next = -1;
+    p.ckpts.clear();
+    return rpos;
+}
+
+void Engine::sess_drop(int id) {
+    auto& p = *p_;
+    p.sessions.erase(std::remove_if(p.sessions.begin(), p.sessions.end(), [&](const Impl::Session& s) { return s.id == id; }),
+                     p.sessions.end());
+}
+
+void Engine::sess_clear() { p_->sessions.clear(); }
+
+int64_t Engine::sess_bytes(int id) const {
+    const auto& p = *p_;
+    if (id == 0) return (int64_t)p.state_bytes_for(p.pos);
+    if (id < 0) {
+        int64_t tot = 0;
+        for (const auto& s : p.sessions) tot += (int64_t)s.buf.size();
+        return tot;
+    }
+    for (const auto& s : p.sessions) if (s.id == id) return (int64_t)s.buf.size();
+    return 0;
+}
 
 void Engine::step_launch(int token) {
     auto& p = *p_;

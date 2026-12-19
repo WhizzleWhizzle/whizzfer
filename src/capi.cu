@@ -11,20 +11,27 @@
 
 static std::string g_err;  // the last create error (mdl_last_error)
 
+#ifdef _WIN32
+#define MDL_API __declspec(dllexport)
+#else
+#define MDL_API __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
 // API version: 5 = mdl_create_kv, mdl_last_error, mdl_version; 6 = mdl_sample_set; 7 = the draft_ids key;
 // 8 = images: the mmproj key, mdl_vision_cell, mdl_encode_image, mdl_prefill_mm, mdl_vision_* (encoder alone);
-// 9 = prefix-cache checkpoints: mdl_ckpt_save, mdl_ckpt_restore, mdl_ckpt_drop, mdl_ckpt_clear
-__declspec(dllexport) int mdl_version() { return 9; }
-__declspec(dllexport) const char* mdl_last_error() { return g_err.c_str(); }
+// 9 = prefix-cache checkpoints: mdl_ckpt_save, mdl_ckpt_restore, mdl_ckpt_drop, mdl_ckpt_clear;
+// 10 = multi-session KV/state store: mdl_sess_save, mdl_sess_load, mdl_sess_drop, mdl_sess_clear, mdl_sess_bytes
+MDL_API int mdl_version() { return 10; }
+MDL_API const char* mdl_last_error() { return g_err.c_str(); }
 
 // Creates the engine from "key=value" lines (unknown keys are an error). Keys: model, ngram, ctx, split, graphs,
 // gpu0, gpu1, prefill_chunk, mtp (load the MTP head), spec_k (most drafts a step, 1..7), draft_vocab, p_draft,
 // p_verify, spec_cond, dedup, hot_list, hot_mb, kv8, pool16, verbose, draft_ids (a file of token ids: the drafts score
 // those, at most draft_vocab of them; version >= 7), mmproj (the vision encoder GGUF; version >= 8). Booleans: 0/1.
 // Null on failure (mdl_last_error).
-__declspec(dllexport) void* mdl_create_kv(const char* text) {
+MDL_API void* mdl_create_kv(const char* text) {
     try {
         EngineConfig c;
         std::istringstream in(text ? text : "");
@@ -74,7 +81,7 @@ __declspec(dllexport) void* mdl_create_kv(const char* text) {
     }
 }
 
-__declspec(dllexport) void* mdl_create(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs) {
+MDL_API void* mdl_create(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs) {
     try {
         EngineConfig c;
         c.trunk_path = trunk;
@@ -89,7 +96,7 @@ __declspec(dllexport) void* mdl_create(const char* trunk, const char* engram, in
     }
 }
 // with the MTP head for speculative decoding: spec_k drafts per step (0: no MTP), draft_vocab (0: all ids)
-__declspec(dllexport) void* mdl_create2(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs,
+MDL_API void* mdl_create2(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs,
                                         int spec_k, int draft_vocab) {
     try {
         EngineConfig c;
@@ -109,7 +116,7 @@ __declspec(dllexport) void* mdl_create2(const char* trunk, const char* engram, i
 }
 // mdl_create2 plus: confidence thresholds of the draft length (p_draft, p_verify; 0: fixed spec_k drafts), dedup MoE
 // kernels (moe_dedup: 0 off, 1 full, 2 verify gate/up only), hot experts (hot_path may be null or empty; hot_mb: budget in MiB, 0: none)
-__declspec(dllexport) void* mdl_create3(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs,
+MDL_API void* mdl_create3(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs,
                                         int spec_k, int draft_vocab, float p_draft, float p_verify, int moe_dedup,
                                         const char* hot_path, int hot_mb) {
     try {
@@ -134,7 +141,7 @@ __declspec(dllexport) void* mdl_create3(const char* trunk, const char* engram, i
 }
 // mdl_create3 plus long-context options: flags bit 0 = int8 attention cache (kv8), bit 1 = fp16 pooled indexer keys
 // (pool16); prefill_chunk = tokens per prefill chunk, which also sizes the prefill buffers (0: 1024)
-__declspec(dllexport) void* mdl_create4(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs,
+MDL_API void* mdl_create4(const char* trunk, const char* engram, int max_ctx, int split_layer, int use_graphs,
                                         int spec_k, int draft_vocab, float p_draft, float p_verify, int moe_dedup,
                                         const char* hot_path, int hot_mb, int flags, int prefill_chunk) {
     try {
@@ -160,44 +167,56 @@ __declspec(dllexport) void* mdl_create4(const char* trunk, const char* engram, i
         return nullptr;
     }
 }
-__declspec(dllexport) void mdl_destroy(void* h) { delete (Engine*)h; }
-__declspec(dllexport) void mdl_spec_thresholds(void* h, float p_draft, float p_verify) {
+MDL_API void mdl_destroy(void* h) { delete (Engine*)h; }
+MDL_API void mdl_spec_thresholds(void* h, float p_draft, float p_verify) {
     ((Engine*)h)->set_spec_thresholds(p_draft, p_verify);
 }
 // drafting settings while running (between requests): k = most drafts a step (1..3); 0 on success, -1 on error
-__declspec(dllexport) int mdl_spec_set(void* h, int k, float p_draft, float p_verify) {
+MDL_API int mdl_spec_set(void* h, int k, float p_draft, float p_verify) {
     try { ((Engine*)h)->set_spec(k, p_draft, p_verify); return 0; }
     catch (const std::exception& e) { fprintf(stderr, "mdl_spec_set: %s\n", e.what()); return -1; }
 }
 // out[0] passes, out[1] tokens verified, out[2] draft rows computed, out[3] drafts accepted (since the last spec_begin)
-__declspec(dllexport) void mdl_spec_stats(void* h, double* out) { ((Engine*)h)->spec_stats(out); }
-__declspec(dllexport) void mdl_spec_begin(void* h, int next) { ((Engine*)h)->spec_begin(next); }
+MDL_API void mdl_spec_stats(void* h, double* out) { ((Engine*)h)->spec_stats(out); }
+MDL_API void mdl_spec_begin(void* h, int next) { ((Engine*)h)->spec_begin(next); }
 // feeds the pending token and its drafts; writes the new tokens (1..spec_k+1) to out, returns their count (-1: error)
-__declspec(dllexport) int mdl_spec_step(void* h, int* out) {
+MDL_API int mdl_spec_step(void* h, int* out) {
     try { return ((Engine*)h)->spec_step(out); } catch (const std::exception& e) { fprintf(stderr, "mdl_spec_step: %s\n", e.what()); return -1; }
 }
 // sampling for the next prefill / steps (temperature 0: greedy; top_p 1 and top_k 0: off); 0 on success, -1 on error.
 // Exact and the same tokens with or without drafting; the same seed, prompt and settings give the same output.
-__declspec(dllexport) int mdl_sample_set(void* h, float temperature, float top_p, int top_k, unsigned long long seed) {
+MDL_API int mdl_sample_set(void* h, float temperature, float top_p, int top_k, unsigned long long seed) {
     try { ((Engine*)h)->set_sampling(temperature, top_p, top_k, seed); return 0; }
     catch (const std::exception& e) { fprintf(stderr, "mdl_sample_set: %s\n", e.what()); g_err = e.what(); return -1; }
 }
-__declspec(dllexport) double mdl_spec_accept_rate(void* h) { return ((Engine*)h)->spec_accept_rate(); }
-__declspec(dllexport) void mdl_reset(void* h) { ((Engine*)h)->reset(); }
-__declspec(dllexport) int mdl_position(void* h) { return ((Engine*)h)->position(); }
+MDL_API double mdl_spec_accept_rate(void* h) { return ((Engine*)h)->spec_accept_rate(); }
+MDL_API void mdl_reset(void* h) { ((Engine*)h)->reset(); }
+MDL_API int mdl_position(void* h) { return ((Engine*)h)->position(); }
 // ---- prefix-cache checkpoints (version 9)
-__declspec(dllexport) int mdl_ckpt_save(void* h) {
+MDL_API int mdl_ckpt_save(void* h) {
     try { return ((Engine*)h)->ckpt_save(); }
     catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_ckpt_save: %s\n", e.what()); return -1; }
 }
-__declspec(dllexport) int mdl_ckpt_restore(void* h, int id) {
+MDL_API int mdl_ckpt_restore(void* h, int id) {
     try { return ((Engine*)h)->ckpt_restore(id); }
     catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_ckpt_restore: %s\n", e.what()); return -1; }
 }
-__declspec(dllexport) void mdl_ckpt_drop(void* h, int id) { ((Engine*)h)->ckpt_drop(id); }
-__declspec(dllexport) void mdl_ckpt_clear(void* h) { ((Engine*)h)->ckpt_clear(); }
+MDL_API void mdl_ckpt_drop(void* h, int id) { ((Engine*)h)->ckpt_drop(id); }
+MDL_API void mdl_ckpt_clear(void* h) { ((Engine*)h)->ckpt_clear(); }
+// ---- multi-session KV/state store (version 10)
+MDL_API int mdl_sess_save(void* h, int id) {
+    try { return ((Engine*)h)->sess_save(id); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_sess_save: %s\n", e.what()); return -1; }
+}
+MDL_API int mdl_sess_load(void* h, int id) {
+    try { return ((Engine*)h)->sess_load(id); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_sess_load: %s\n", e.what()); return -1; }
+}
+MDL_API void mdl_sess_drop(void* h, int id) { ((Engine*)h)->sess_drop(id); }
+MDL_API void mdl_sess_clear(void* h) { ((Engine*)h)->sess_clear(); }
+MDL_API long long mdl_sess_bytes(void* h, int id) { return (long long)((Engine*)h)->sess_bytes(id); }
 // feeds n tokens, returns the next token (greedy or sampled; -1 on error)
-__declspec(dllexport) int mdl_feed(void* h, const int* tokens, int n) {
+MDL_API int mdl_feed(void* h, const int* tokens, int n) {
     try {
         int nxt = -1;
         for (int i = 0; i < n; ++i) nxt = ((Engine*)h)->step(tokens[i]);
@@ -207,47 +226,47 @@ __declspec(dllexport) int mdl_feed(void* h, const int* tokens, int n) {
         return -1;
     }
 }
-__declspec(dllexport) int mdl_prefill(void* h, const int* tokens, int n) {
+MDL_API int mdl_prefill(void* h, const int* tokens, int n) {
     try { return ((Engine*)h)->prefill(std::vector<int>(tokens, tokens + n)); }
     catch (const std::exception& e) { fprintf(stderr, "mdl_prefill: %s\n", e.what()); return -1; }
 }
-__declspec(dllexport) int mdl_launch(void* h, int token) {
+MDL_API int mdl_launch(void* h, int token) {
     try { ((Engine*)h)->step_launch(token); return 0; } catch (const std::exception& e) { fprintf(stderr, "mdl_launch: %s\n", e.what()); return -1; }
 }
-__declspec(dllexport) int mdl_wait(void* h) {
+MDL_API int mdl_wait(void* h) {
     try { return ((Engine*)h)->step_wait(nullptr); } catch (const std::exception& e) { fprintf(stderr, "mdl_wait: %s\n", e.what()); return -1; }
 }
 // ---- images (version 8)
 // pixels per side of one image token (32), or 0 when no vision encoder is loaded
-__declspec(dllexport) int mdl_vision_cell(void* h) { return ((Engine*)h)->vision_cell(); }
+MDL_API int mdl_vision_cell(void* h) { return ((Engine*)h)->vision_cell(); }
 // rgb: H x W x 3 bytes (sides multiples of mdl_vision_cell); out: (H / 32) * (W / 32) x 2048 floats. 0, or -1 (mdl_last_error)
-__declspec(dllexport) int mdl_encode_image(void* h, const unsigned char* rgb, int H, int W, float* out) {
+MDL_API int mdl_encode_image(void* h, const unsigned char* rgb, int H, int W, float* out) {
     try { ((Engine*)h)->encode_image(rgb, H, W, out); return 0; }
     catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_encode_image: %s\n", e.what()); return -1; }
 }
 // a prompt holding images (Engine::prefill_mm): img = n_img triples (first token index, rows, cols); emb = their
 // embeddings in order. Returns the next token, or -1 (mdl_last_error)
-__declspec(dllexport) int mdl_prefill_mm(void* h, const int* tokens, int n, const float* emb, const int* img, int n_img) {
+MDL_API int mdl_prefill_mm(void* h, const int* tokens, int n, const float* emb, const int* img, int n_img) {
     try { return ((Engine*)h)->prefill_mm(tokens, n, emb, img, n_img); }
     catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_prefill_mm: %s\n", e.what()); return -1; }
 }
 // the 248320 logits of the last position fed (after mdl_prefill / mdl_prefill_mm / mdl_feed)
-__declspec(dllexport) int mdl_read_logits(void* h, float* out) {
+MDL_API int mdl_read_logits(void* h, float* out) {
     try { ((Engine*)h)->read_logits(out); return 0; }
     catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_read_logits: %s\n", e.what()); return -1; }
 }
 // the encoder alone (tests): loads it on CUDA device dev; null on failure (mdl_last_error)
-__declspec(dllexport) void* mdl_vision_create(const char* path, int dev) {
+MDL_API void* mdl_vision_create(const char* path, int dev) {
     try { g_err.clear(); return new VisionEncoder(path, std::vector<int>{dev}, 256, true); }
     catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_vision_create: %s\n", e.what()); return nullptr; }
 }
-__declspec(dllexport) int mdl_vision_encode(void* v, const unsigned char* rgb, int H, int W, float* out) {
+MDL_API int mdl_vision_encode(void* v, const unsigned char* rgb, int H, int W, float* out) {
     try { ((VisionEncoder*)v)->encode(rgb, H, W, out); return 0; }
     catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_vision_encode: %s\n", e.what()); return -1; }
 }
-__declspec(dllexport) void mdl_vision_destroy(void* v) { delete (VisionEncoder*)v; }
+MDL_API void mdl_vision_destroy(void* v) { delete (VisionEncoder*)v; }
 
-__declspec(dllexport) int mdl_step_logits(void* h, int token, float* logits) {
+MDL_API int mdl_step_logits(void* h, int token, float* logits) {
     try {
         return ((Engine*)h)->step(token, logits);
     } catch (const std::exception& e) {

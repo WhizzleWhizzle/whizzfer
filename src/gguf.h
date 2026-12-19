@@ -1,4 +1,4 @@
-// Minimal GGUF reader: metadata, tensor table and a read-only memory map of the file (Windows).
+// Minimal GGUF reader: metadata, tensor table and a read-only memory map of the file.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -89,8 +89,12 @@ public:
 
 private:
     std::string path_;
+#ifdef _WIN32
     void* file_ = nullptr;
     void* mapping_ = nullptr;
+#else
+    int fd_ = -1;
+#endif
     const uint8_t* map_ = nullptr;
     size_t size_ = 0;
     std::map<std::string, GgufValue> kv_;

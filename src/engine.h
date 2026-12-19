@@ -59,6 +59,13 @@ public:
     int ckpt_restore(int id);      // roll back to a saved checkpoint (invalidates deeper ones); returns restored pos
     void ckpt_drop(int id);        // free one saved checkpoint (no-op if unknown)
     void ckpt_clear();             // free all saved checkpoints
+    // ---- multi-session KV/state store: snapshot/restore full sequence state (recurrent rings + KV + indexer + MTP
+    // rows [0, pos)) to/from host RAM so multiple conversations keep their cache and swap in without re-prefilling.
+    int sess_save(int id = 0);     // snapshot at position() (> 0) into slot id (or new slot if id <= 0); returns id
+    int sess_load(int id);         // restore slot id into the engine (clears resident ckpts); returns restored pos
+    void sess_drop(int id);        // free one parked session (no-op if unknown)
+    void sess_clear();             // free all parked sessions
+    int64_t sess_bytes(int id = 0) const;  // id > 0: slot bytes; id == 0: current resident state bytes; id < 0: total parked bytes
     // Feed one token at position pos (must be the next position). Returns the next token (greedy, or sampled: set_sampling).
     // If logits != nullptr, copies the 248320 logits there.
     int step(int token, float* logits = nullptr);

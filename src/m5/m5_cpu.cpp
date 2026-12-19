@@ -4,8 +4,24 @@
 // w2's columns for the nonzero intermediates only. Work is split in fixed items whose partial sums are reduced by the
 // master in a fixed order, so the result does not depend on thread timing.
 #include "m5_cpu.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <immintrin.h>
 #include <windows.h>
+#else
+#include <x86intrin.h>
+#include <pthread.h>
+#include <sched.h>
+#include <time.h>
+#include <unistd.h>
+static inline unsigned __popcnt(unsigned x) { return (unsigned)__builtin_popcount(x); }
+#endif
+#include <algorithm>
 #include <atomic>
 #include <thread>
 #include <vector>
@@ -898,7 +914,29 @@ static void run_prefill_worker(PfCpuState& pf) {
 static std::vector<std::thread> g_threads;
 static std::vector<CpuLayer> g_layers;
 static std::atomic<long long> g_jobs{0}, g_busy_ns{0}, g_idle_ns{0}, g_pa_ns{0}, g_pb_ns{0}, g_fin_ns{0};
-static long long qpc_ns() { LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f); return (long long)(c.QuadPart * (1e9 / f.QuadPart)); }
+static long long qpc_ns() {
+#ifdef _WIN32
+    LARGE_INTEGER c, f; QueryPerformanceCounter(&c); QueryPerformanceFrequency(&f);
+    return (long long)(c.QuadPart * (1e9 / f.QuadPart));
+#else
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#endif
+}
+static inline void os_sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    usleep((useconds_t)ms * 1000u);
+#endif
+}
+static inline void os_yield() {
+#ifdef _WIN32
+    Sleep(0);
+#else
+    sched_yield();
+#endif
+}
 void cpu_stats(int* jobs, double* busy_us, double* idle_us, int reset) {
     const long long j = g_jobs.load();
     *jobs = (int)j;
@@ -914,9 +952,11 @@ void cpu_stats(int* jobs, double* busy_us, double* idle_us, int reset) {
     if (dn_rows) fprintf(stderr, "  hot experts' down projections: %.1f%% of activations nonzero\n", 100.0 * dn_nz / dn_rows);
     if (j) {
         // TSC rate
-        LARGE_INTEGER f, c0, c1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c0);
-        const unsigned long long r0 = __rdtsc(); Sleep(20); QueryPerformanceCounter(&c1);
-        const double tpu = (__rdtsc() - r0) / ((c1.QuadPart - c0.QuadPart) * 1e6 / f.QuadPart);  // ticks per us
+        const long long t0 = qpc_ns();
+        const unsigned long long r0 = __rdtsc();
+        os_sleep_ms(20);
+        const long long t1 = qpc_ns();
+        const double tpu = (__rdtsc() - r0) / std::max(1.0, (t1 - t0) / 1e3);  // ticks per us
         fprintf(stderr, "  per thread (us per job): cpu  wake  A(items) [up act down hq-wait]  B-wait  B(items)\n");
         for (int c = 0; c < 20; c++) {
             const TStat& t = g_ts[c];
@@ -930,39 +970,64 @@ void cpu_stats(int* jobs, double* busy_us, double* idle_us, int reset) {
     if (reset) { g_jobs = 0; g_busy_ns = 0; g_idle_ns = 0; g_pa_ns = 0; g_pb_ns = 0; g_fin_ns = 0; memset(g_ts, 0, sizeof g_ts); }
 }
 
+#ifndef _WIN32
+static constexpr int THREAD_PRIORITY_HIGHEST = 0;
+static constexpr int THREAD_PRIORITY_TIME_CRITICAL = 0;
+#endif
+
 static void pin(int cpu, int prio) {
+#ifdef _WIN32
     SetThreadAffinityMask(GetCurrentThread(), 1ull << cpu);
     SetThreadPriority(GetCurrentThread(), prio);
+#else
+    (void)prio;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 0 && cpu >= 0 && cpu < ncpu) {
+        cpu_set_t cs;
+        CPU_ZERO(&cs);
+        CPU_SET(cpu, &cs);
+        pthread_setaffinity_np(pthread_self(), sizeof cs, &cs);
+    }
+#endif
     _mm_setcsr(_mm_getcsr() | 0x8040);  // FTZ + DAZ (subnormal intermediates do not occur in sums that matter)
 }
+
+// Hot-spin budget (~15-20 ms on modern x86) so consecutive MoE layers and decode steps wake with
+// zero latency, while idle periods (startup, between HTTP requests) drop to ~0% CPU instead of
+// starving the host OS and control plane with 14 high-priority spin loops.
+static constexpr int IDLE_SPINS = (1 << 19);
 
 static void worker(int cpu) {
     pin(cpu, THREAD_PRIORITY_HIGHEST);
     unsigned last = 0;
+    int spins = IDLE_SPINS;  // start asleep until the first job arrives
     for (;;) {
         unsigned g;
-        int spins = 0;
         while ((g = g_gen.load(std::memory_order_acquire)) == last) {
             if (g_stop.load(std::memory_order_relaxed)) return;
-            if (g_pause.load(std::memory_order_relaxed)) { Sleep(1); spins = 0; continue; }
+            if (g_pause.load(std::memory_order_relaxed) || spins >= IDLE_SPINS) {
+                os_sleep_ms(1);
+                continue;
+            }
             _mm_pause();
-            if (++spins > (1 << 22)) { Sleep(0); spins = 0; }
+            ++spins;
         }
         last = g;
+        spins = 0;
         if (g_mode.load(std::memory_order_acquire) == 1) run_prefill_worker(*g_pf);
         else run_phases(*g_job, cpu);
     }
 }
 
 static void master(int cpu) {
-    pin(cpu, THREAD_PRIORITY_TIME_CRITICAL);
+    pin(cpu, THREAD_PRIORITY_HIGHEST);
     Job& j = *g_job;
     size_t li = 0;
     long long t_end = qpc_ns();
+    int spins = IDLE_SPINS;  // start asleep until the first request arrives
     while (!g_stop.load(std::memory_order_relaxed)) {
         const CpuLayer& L = g_layers[li];
         XSlot* s = L.slot;
-        int spins = 0;
         uint32_t seq;
         while ((seq = s->seq_in) == s->seq_out) {
             if (g_stop.load(std::memory_order_relaxed)) return;
@@ -976,10 +1041,14 @@ static void master(int cpu) {
                 spins = 0;
                 continue;
             }
-            if (g_pause.load(std::memory_order_relaxed)) { Sleep(1); spins = 0; continue; }
+            if (g_pause.load(std::memory_order_relaxed) || spins >= IDLE_SPINS) {
+                os_sleep_ms(1);
+                continue;
+            }
             _mm_pause();
-            if (++spins > (1 << 20)) { Sleep(0); spins = 0; }
+            ++spins;
         }
+        spins = 0;
         std::atomic_thread_fence(std::memory_order_acquire);
         const long long t_start = qpc_ns();
         if (t_start - t_end < 5000000) g_idle_ns += t_start - t_end;  // gaps over 5 ms = between generations
@@ -1013,8 +1082,16 @@ void cpu_start(const CpuLayer* layers, int nlayers, int threads, int quant) {
     g_stop = false;
     // i5-13500: logical 0-11 = 6 P-cores x 2 hyperthreads, 12-19 = E-cores. Master on P-core 0, workers on the other
     // P-cores' first threads, then the E-cores, then the hyperthreads (measured: 14 threads without HT is best).
-    const int order[] = {2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7, 9, 11, 1};
-    const int nw = threads - 1 < 19 ? threads - 1 : 19;
+    // On other CPU topologies, assign logical CPUs 1..min(threads-1, ncpu-1) (g_ts holds up to 20 slots).
+    const int ncpu = std::max(1, (int)std::thread::hardware_concurrency());
+    static const int hybrid20[] = {2, 4, 6, 8, 10, 12, 13, 14, 15, 16, 17, 18, 19, 3, 5, 7, 9, 11, 1};
+    std::vector<int> order;
+    if (ncpu == 20) {
+        order.assign(hybrid20, hybrid20 + 19);
+    } else {
+        for (int c = 1; c < std::min(ncpu, 20); ++c) order.push_back(c);
+    }
+    const int nw = std::max(0, std::min(threads - 1, (int)order.size()));
     g_pf->nthreads = nw + 1;
     for (int i = 0; i < nw; i++) g_threads.emplace_back(worker, order[i]);
     g_threads.emplace_back(master, 0);

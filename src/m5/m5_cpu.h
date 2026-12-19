@@ -1,5 +1,6 @@
 // Mistral 5 Nano engine: routed experts computed by CPU threads (AVX2), for the MoE layers whose experts stay in RAM.
 #pragma once
+#include <cstddef>
 #include <cstdint>
 
 namespace m5 {

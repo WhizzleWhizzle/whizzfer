@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Build modelator (CLI) and libmodelator.so (shared library used by server/serve.py) on Linux.
+# Usage: ./build.sh [release|debug] [exe|so|dll]
+# Options (environment variables):
+#   CUDA_PATH   CUDA toolkit root (auto-detected from nvcc in PATH, /usr/local/cuda, or $HOME/cuda)
+#   OUTDIR      output folder (default: build)
+#   CUDA_ARCH   GPU architectures, e.g. "86 89 120" (default: "86 120")
+set -euo pipefail
+cd "$(dirname "$0")"
+
+MODE="${1:-release}"
+TARGET="${2:-all}"
+
+if [[ -z "${CUDA_PATH:-}" ]]; then
+  if command -v nvcc >/dev/null 2>&1; then
+    CUDA_PATH="$(cd "$(dirname "$(command -v nvcc)")/.." && pwd)"
+  elif [[ -x /usr/local/cuda/bin/nvcc ]]; then
+    CUDA_PATH=/usr/local/cuda
+  elif [[ -x "$HOME/cuda/bin/nvcc" ]]; then
+    CUDA_PATH="$HOME/cuda"
+  fi
+fi
+
+if [[ -z "${CUDA_PATH:-}" || ! -x "$CUDA_PATH/bin/nvcc" ]]; then
+  echo "build.sh: CUDA toolkit (nvcc >= 12.8) not found; set CUDA_PATH or put nvcc in PATH" >&2
+  exit 1
+fi
+export PATH="$CUDA_PATH/bin:$PATH"
+
+OUTDIR="${OUTDIR:-build}"
+CUDA_ARCH="${CUDA_ARCH:-86 120}"
+OBJ="$OUTDIR/obj_linux"
+mkdir -p "$OUTDIR" "$OBJ"
+
+ARCH=""
+for a in $CUDA_ARCH; do
+  ARCH="$ARCH -gencode arch=compute_${a},code=sm_${a}"
+done
+
+OPT="-O3 -lineinfo"
+HOST_OPT="-O3"
+if [[ "$MODE" == "debug" ]]; then
+  OPT="-O0 -G"
+  HOST_OPT="-O0 -g"
+fi
+
+COMMON="$OPT -std=c++17 -Xcompiler ${HOST_OPT},-fPIC,-pthread $ARCH -Isrc -diag-suppress 550"
+
+echo "building into $OUTDIR for sm $CUDA_ARCH (nvcc: $(command -v nvcc))"
+
+SRCS=(src/engine.cu src/vision.cu src/gguf.cpp src/sysutil.cpp)
+if [[ "$TARGET" != "so" && "$TARGET" != "dll" ]]; then
+  SRCS+=(src/main.cu)
+fi
+if [[ "$TARGET" != "exe" ]]; then
+  SRCS+=(src/capi.cu)
+fi
+
+for f in "${SRCS[@]}"; do
+  base="$(basename "${f%.*}")"
+  echo "compiling $f"
+  # shellcheck disable=SC2086
+  nvcc $COMMON --threads 0 -c "$f" -o "$OBJ/${base}.o"
+done
+
+SHARED=("$OBJ/engine.o" "$OBJ/vision.o" "$OBJ/gguf.o" "$OBJ/sysutil.o")
+if [[ "$TARGET" != "so" && "$TARGET" != "dll" ]]; then
+  echo "linking $OUTDIR/modelator"
+  # shellcheck disable=SC2086
+  nvcc $COMMON "$OBJ/main.o" "${SHARED[@]}" -o "$OUTDIR/modelator" -lcudart_static -ldl -lpthread -lrt
+fi
+if [[ "$TARGET" != "exe" ]]; then
+  echo "linking $OUTDIR/libmodelator.so"
+  # shellcheck disable=SC2086
+  nvcc $COMMON -shared "$OBJ/capi.o" "${SHARED[@]}" -o "$OUTDIR/libmodelator.so" -lcudart_static -ldl -lpthread -lrt
+fi
+echo "built $OUTDIR"

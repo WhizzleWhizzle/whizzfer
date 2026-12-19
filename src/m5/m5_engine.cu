@@ -9,7 +9,6 @@
 #include "m5_prefill.cuh"
 #include "m5_load.h"
 #include <cuda_fp8.h>
-#include <windows.h>
 #include <algorithm>
 #include <atomic>
 #include <functional>
@@ -271,7 +270,7 @@ struct Engine::Impl {
         o = opt;
         const double t0 = now_s();
         if (!st.open(o.model_dir, err)) return false;
-        const std::string params = read_text_file(o.model_dir + "\\params.json");
+        const std::string params = read_text_file(o.model_dir + "/params.json");
         const size_t pk = params.find("\"hybrid_layer_pattern\"");
         if (pk == std::string::npos) { *err = "params.json: no hybrid_layer_pattern"; return false; }
         const size_t q0 = params.find('"', params.find(':', pk) + 1), q1 = params.find('"', q0 + 1);
@@ -1195,8 +1194,10 @@ struct Engine::Impl {
              pf_dalloc(f.routed, T * LAT, D) && pf_dalloc(f.rn, T * LAT, D) && pf_dalloc(f.z, T * TOPK * LAT, D) &&
              pf_dalloc(f.gy, T * GGATE, D) && pf_dalloc(f.proj[0], (size_t)f.SB * GPROJ, D) &&
              pf_dalloc(f.proj[1], (size_t)f.SB * GPROJ, D) && pf_dalloc(f.qkv, (size_t)f.SB * QKV, D) &&
-             pf_dalloc(f.ikraw, (size_t)f.SB * IDXD, D) && pf_dalloc(f.pm, (size_t)f.SA * maxch * NQH, D) &&
-             pf_dalloc(f.pl, (size_t)f.SA * maxch * NQH, D) && pf_dalloc(f.po, (size_t)f.SA * maxch * NQH * HD, D) &&
+             pf_dalloc(f.ikraw, (size_t)f.SB * IDXD, D) &&
+             (o.quant || (pf_dalloc(f.pm, (size_t)f.SA * maxch * NQH, D) &&
+                          pf_dalloc(f.pl, (size_t)f.SA * maxch * NQH, D) &&
+                          pf_dalloc(f.po, (size_t)f.SA * maxch * NQH * HD, D))) &&
              pf_dalloc(f.attq, (size_t)f.SB * NQH * HD, D) && pf_dalloc(f.shh, (size_t)f.SB * FHID, D) &&
              pf_dalloc(f.toks, T, D) && pf_dalloc(f.nxt, T, D) && pf_dalloc(f.list, T * TOPK, D) &&
              pf_dalloc(f.tiles, (size_t)f.maxtiles, D) && pf_dalloc(f.dps, 1 + 2 * T, D);
@@ -1977,12 +1978,108 @@ double Engine::prefill_seconds() const { return p->pf.t_last; }
 void Engine::prefill_bench() { p->pf_bench(); }
 void Engine::set_zc(int zc, int blocks) { p->rebuild(zc, blocks); }
 void Engine::reset() {  // a new sequence: recurrent GDP state and conv history to zero (attention reads only <= pos)
+    CK(cudaSetDevice(0));
     for (auto& b : p->B)
         if (b.S) {
-            CK(cudaMemset(b.S, 0, (size_t)GH * GV * GK * 4));
-            CK(cudaMemset(b.conv, 0, (size_t)3 * GCONV * 4));
+            CK(cudaMemsetAsync(b.S, 0, (size_t)GH * GV * GK * 4, p->s0));
+            CK(cudaMemsetAsync(b.conv, 0, (size_t)3 * GCONV * 4, p->s0));
         }
-    CK(cudaDeviceSynchronize());
+    CK(cudaStreamSynchronize(p->s0));
+}
+void Engine::materialize_rb(int rb_slot) {
+    if (rb_slot <= 0 || rb_slot >= MAXT) return;
+    CK(cudaSetDevice(0));
+    const size_t s_elems = (size_t)GH * GV * GK;
+    const size_t c_elems = (size_t)3 * GCONV;
+    const size_t s_off = (size_t)(rb_slot - 1) * s_elems;
+    const size_t c_off = (size_t)(rb_slot - 1) * c_elems;
+    for (auto& b : p->B)
+        if (b.S) {
+            CK(cudaMemcpyAsync(b.S, b.Ssh + s_off, s_elems * sizeof(float), cudaMemcpyDeviceToDevice, p->s0));
+            CK(cudaMemcpyAsync(b.conv, b.convsh + c_off, c_elems * sizeof(float), cudaMemcpyDeviceToDevice, p->s0));
+        }
+    CK(cudaStreamSynchronize(p->s0));
+}
+size_t Engine::state_bytes(int pos) const {
+    const size_t n = (size_t)std::max(0, std::min(pos, p->o.max_ctx));
+    size_t total = 0;
+    for (const auto& b : p->B) {
+        if (b.S) {
+            total += (size_t)GH * GV * GK * sizeof(float);
+            total += (size_t)3 * GCONV * sizeof(float);
+        } else {
+            total += n * (size_t)(HD + HD + IDXD) * sizeof(float);
+        }
+    }
+    if (p->mtp_on) {
+        total += n * (size_t)(HD + HD + IDXD) * sizeof(float);
+        total += (size_t)MAXT * DIM * sizeof(float);
+    }
+    return total;
+}
+void Engine::state_save(uint8_t* dst, int pos) const {
+    const size_t n = (size_t)std::max(0, std::min(pos, p->o.max_ctx));
+    CK(cudaSetDevice(0));
+    size_t off = 0;
+    auto grab = [&](const void* src, size_t bytes) {
+        if (bytes) {
+            CK(cudaMemcpyAsync(dst + off, src, bytes, cudaMemcpyDeviceToHost, p->s0));
+            off += bytes;
+        }
+    };
+    const size_t s_bytes = (size_t)GH * GV * GK * sizeof(float);
+    const size_t c_bytes = (size_t)3 * GCONV * sizeof(float);
+    const size_t kv_bytes = n * (size_t)HD * sizeof(float);
+    const size_t ik_bytes = n * (size_t)IDXD * sizeof(float);
+    for (const auto& b : p->B) {
+        if (b.S) {
+            grab(b.S, s_bytes);
+            grab(b.conv, c_bytes);
+        } else {
+            grab(b.Kc, kv_bytes);
+            grab(b.Vc, kv_bytes);
+            grab(b.IKc, ik_bytes);
+        }
+    }
+    if (p->mtp_on) {
+        grab(p->M.Kc, kv_bytes);
+        grab(p->M.Vc, kv_bytes);
+        grab(p->M.IKc, ik_bytes);
+        grab(p->M.h, (size_t)MAXT * DIM * sizeof(float));
+    }
+    CK(cudaStreamSynchronize(p->s0));
+}
+void Engine::state_load(const uint8_t* src, int pos) {
+    const size_t n = (size_t)std::max(0, std::min(pos, p->o.max_ctx));
+    CK(cudaSetDevice(0));
+    size_t off = 0;
+    auto put = [&](void* dst, size_t bytes) {
+        if (bytes) {
+            CK(cudaMemcpyAsync(dst, src + off, bytes, cudaMemcpyHostToDevice, p->s0));
+            off += bytes;
+        }
+    };
+    const size_t s_bytes = (size_t)GH * GV * GK * sizeof(float);
+    const size_t c_bytes = (size_t)3 * GCONV * sizeof(float);
+    const size_t kv_bytes = n * (size_t)HD * sizeof(float);
+    const size_t ik_bytes = n * (size_t)IDXD * sizeof(float);
+    for (auto& b : p->B) {
+        if (b.S) {
+            put(b.S, s_bytes);
+            put(b.conv, c_bytes);
+        } else {
+            put(b.Kc, kv_bytes);
+            put(b.Vc, kv_bytes);
+            put(b.IKc, ik_bytes);
+        }
+    }
+    if (p->mtp_on) {
+        put(p->M.Kc, kv_bytes);
+        put(p->M.Vc, kv_bytes);
+        put(p->M.IKc, ik_bytes);
+        put(p->M.h, (size_t)MAXT * DIM * sizeof(float));
+    }
+    CK(cudaStreamSynchronize(p->s0));
 }
 const float* Engine::logits_host(int t) {
     p->lg_host.resize(VOCAB);

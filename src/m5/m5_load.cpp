@@ -1,6 +1,18 @@
 // Mistral 5 Nano engine: safetensors index and header parsing, positional file reads.
 #include "m5_load.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -75,8 +87,15 @@ struct J {
 };
 }  // namespace
 
+SafeTensors::~SafeTensors() {
+#ifndef _WIN32
+    for (int fd : fds) if (fd >= 0) close(fd);
+    fds.clear();
+#endif
+}
+
 bool SafeTensors::open(const std::string& dir, std::string* err) {
-    const std::string idx = read_text_file(dir + "\\consolidated.safetensors.index.json");
+    const std::string idx = read_text_file(dir + "/consolidated.safetensors.index.json");
     if (idx.empty()) { *err = "cannot read consolidated.safetensors.index.json in " + dir; return false; }
     // weight_map values: shard names
     std::vector<std::string> shards;
@@ -106,7 +125,7 @@ bool SafeTensors::open(const std::string& dir, std::string* err) {
         if (!j.ok || shards.empty()) { *err = "bad index weight_map"; return false; }
     }
     for (auto& sh : shards) {
-        const std::string path = dir + "\\" + sh;
+        const std::string path = dir + "/" + sh;
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) { *err = "cannot open " + path; return false; }
         uint64_t n = 0;
@@ -116,6 +135,11 @@ bool SafeTensors::open(const std::string& dir, std::string* err) {
         fclose(f);
         const int fi = (int)paths.size();
         paths.push_back(path);
+#ifndef _WIN32
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) { *err = "cannot open " + path; return false; }
+        fds.push_back(fd);
+#endif
         J j{h.data(), h.data() + h.size()};
         if (!j.lit('{')) { *err = "bad header json in " + path; return false; }
         do {
@@ -151,6 +175,7 @@ const STensor& SafeTensors::get(const std::string& n) const {
 
 void SafeTensors::read(const STensor& s, void* dst, uint64_t off, uint64_t n) const {
     if (n == ~0ull) n = s.nbytes - off;
+#ifdef _WIN32
     // one handle per thread and file, kept open
     thread_local std::vector<HANDLE> handles;
     if (handles.size() < paths.size()) handles.resize(paths.size(), INVALID_HANDLE_VALUE);
@@ -173,6 +198,20 @@ void SafeTensors::read(const STensor& s, void* dst, uint64_t off, uint64_t n) co
         }
         got += rd;
     }
+#else
+    const int fd = fds[s.file];
+    uint64_t pos = s.off + off, got = 0;
+    while (got < n) {
+        const size_t want = (size_t)((n - got) < (64ull << 20) ? (n - got) : (64ull << 20));
+        ssize_t rd = pread(fd, (uint8_t*)dst + got, want, (off_t)(pos + got));
+        if (rd < 0 && errno == EINTR) continue;
+        if (rd <= 0) {
+            fprintf(stderr, "m5: read error in %s at %llu\n", paths[s.file].c_str(), (unsigned long long)(pos + got));
+            exit(1);
+        }
+        got += (uint64_t)rd;
+    }
+#endif
 }
 
 std::vector<uint8_t> SafeTensors::bytes(const std::string& n) const {

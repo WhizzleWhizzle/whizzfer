@@ -1,10 +1,17 @@
-// GGUF reader: memory-maps a GGUF file (Windows file mapping), parses its header, metadata and tensor table, and
-// gives each tensor's type, shape and a pointer to its bytes. Written to the GGUF specification (ggml's file format).
+// GGUF reader: memory-maps a GGUF file (Win32 file mapping or POSIX mmap), parses its header, metadata and tensor
+// table, and gives each tensor's type, shape and a pointer to its bytes. Written to the GGUF specification.
 #include "gguf.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <cstring>
 
@@ -53,6 +60,7 @@ void read_scalar(Cursor& c, uint32_t t, GgufValue& v) {
 }  // namespace
 
 GgufFile::GgufFile(const std::string& path) : path_(path) {
+#ifdef _WIN32
     HANDLE f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (f == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path);
@@ -63,6 +71,16 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
     map_ = (const uint8_t*)MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
     if (!map_) { CloseHandle(m); CloseHandle(f); throw std::runtime_error("cannot view " + path); }
     file_ = f; mapping_ = m;
+#else
+    fd_ = open(path.c_str(), O_RDONLY);
+    if (fd_ < 0) throw std::runtime_error("cannot open " + path);
+    struct stat st{};
+    if (fstat(fd_, &st) != 0 || st.st_size <= 0) { close(fd_); fd_ = -1; throw std::runtime_error("cannot stat " + path); }
+    size_ = (size_t)st.st_size;
+    void* m = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
+    if (m == MAP_FAILED) { close(fd_); fd_ = -1; throw std::runtime_error("cannot map " + path); }
+    map_ = (const uint8_t*)m;
+#endif
 
     Cursor c{map_, map_ + size_};
     if (memcmp(c.p, "GGUF", 4) != 0) throw std::runtime_error("not a gguf file: " + path);
@@ -108,7 +126,12 @@ GgufFile::GgufFile(const std::string& path) : path_(path) {
 }
 
 GgufFile::~GgufFile() {
+#ifdef _WIN32
     if (map_) UnmapViewOfFile(map_);
     if (mapping_) CloseHandle((HANDLE)mapping_);
     if (file_) CloseHandle((HANDLE)file_);
+#else
+    if (map_) munmap((void*)map_, size_);
+    if (fd_ >= 0) close(fd_);
+#endif
 }
