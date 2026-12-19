@@ -1682,6 +1682,8 @@ __global__ void k_spin(unsigned int ns) {
 // ============================================================================ QSA (sparse attention indexer)
 constexpr int QSA_TOPB = 512;                    // pooled blocks kept (budget 2048 tokens / 4)
 constexpr int QSA_SEL = QSA_TOPB * 4 + 3;        // selected positions: top blocks + tail
+constexpr int IDX_RAW_RING = 2048;               // power-of-two ring (> TMAX + NTV + 4) for un-pooled raw indexer keys
+constexpr int IDX_RAW_MASK = IDX_RAW_RING - 1;
 DEVI unsigned int f2key(float f) {               // order-preserving float -> uint
     const unsigned int u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -1746,11 +1748,11 @@ __global__ void __launch_bounds__(128) k_idx_prep(const float* qraw, const float
         return;
     }
     const float k = kraw[t];
-    raw_cache[(size_t)pos * 128 + t] = __float2half(k);
+    raw_cache[(size_t)(pos & IDX_RAW_MASK) * 128 + t] = __float2half(k);
     if (!pool || (pos + 1) % 4 != 0) return;
     const int blk = pos / 4;
     float m = k;
-    for (int i = 1; i < 4; ++i) m += __half2float(raw_cache[(size_t)(pos - i) * 128 + t]);
+    for (int i = 1; i < 4; ++i) m += __half2float(raw_cache[(size_t)((pos - i) & IDX_RAW_MASK) * 128 + t]);
     m = __half2float(__float2half(k)) + (m - k);  // the current key as stored (f16), like the cached members
     m *= 0.25f;
     const float r = rms128(m, red, t);

@@ -9,7 +9,8 @@ namespace m5 {
 struct Options {
     std::string model_dir;
     int quant = 1;            // the model's activation quantization recipe (MXFP8 / fp8 KV); 0 for exactness checks
-    int max_ctx = 2048;       // positions (the DSA indexer path for > 2048 is not implemented yet)
+    int max_ctx = 2048;       // positions (native DSA top-2048 indexer kicks in automatically above 2048)
+    int dense_attn = 0;       // 1 = disable DSA top-2048 selection and attend densely (diagnostics / A-B checks)
     int dev0_layers = -1;     // MoE layers with experts in the 5070 Ti's VRAM (-1: as many as fit)
     int dev1_layers = -1;     // ... in the 3070's VRAM (-1: as many as fit; 0: no second GPU)
     int cpu_threads = 14;
@@ -78,6 +79,9 @@ public:
     size_t state_bytes(int pos) const;            // byte size of resident KV + recurrent state for [0, pos)
     void state_save(uint8_t* dst, int pos) const; // snapshot GPU state for [0, pos) into host buffer dst
     void state_load(const uint8_t* src, int pos); // restore GPU state for [0, pos) from host buffer src
+    size_t gdp_state_bytes() const;               // byte size of recurrent GDP + MTP-h state only (~31.7 MB, for fast rollback ckpts)
+    void gdp_state_save(uint8_t* dst) const;      // snapshot recurrent state into host buffer dst
+    void gdp_state_load(const uint8_t* src);      // restore recurrent state from host buffer src
     void unload();
     struct Impl;
     Impl* p = nullptr;

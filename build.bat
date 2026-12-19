@@ -44,7 +44,9 @@ if not "%2"=="dll" set SRCS=!SRCS! src\main.cu
 if not "%2"=="exe" set SRCS=!SRCS! src\capi.cu
 for %%f in (%SRCS%) do (
   echo compiling %%f
-  nvcc %COMMON% --threads 0 -c %%f -o %OBJ%\%%~nf.obj || exit /b 1
+  set SC=
+  if /i "%%~xf"==".cu" if not "%1"=="debug" set SC=--split-compile 0
+  nvcc %COMMON% !SC! --threads 0 -c %%f -o %OBJ%\%%~nf.obj || exit /b 1
 )
 set SHARED=%OBJ%\engine.obj %OBJ%\vision.obj %OBJ%\gguf.obj %OBJ%\sysutil.obj
 if not "%2"=="dll" nvcc %COMMON% %OBJ%\main.obj %SHARED% -o %OUTDIR%\modelator.exe -lcudart_static || exit /b 1

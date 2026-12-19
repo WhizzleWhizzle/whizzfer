@@ -56,11 +56,29 @@ if [[ "$TARGET" != "exe" ]]; then
   SRCS+=(src/capi.cu)
 fi
 
+# Two parallel ptxas processes (sm_86 + sm_120) can peak at ~15 GiB RAM; cap concurrency on <=24 GiB hosts (WSL2/CI)
+if [[ -z "${NVCC_THREADS:-}" ]]; then
+  MEM_KB=$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+  if [[ "$MEM_KB" -gt 0 && "$MEM_KB" -lt 25165824 ]]; then
+    NVCC_THREADS=1
+    SPLIT_COMPILE="${SPLIT_COMPILE:-4}"
+  else
+    NVCC_THREADS=0
+    SPLIT_COMPILE="${SPLIT_COMPILE:-0}"
+  fi
+else
+  SPLIT_COMPILE="${SPLIT_COMPILE:-0}"
+fi
+
 for f in "${SRCS[@]}"; do
   base="$(basename "${f%.*}")"
   echo "compiling $f"
+  SC=""
+  if [[ "$f" == *.cu && "$MODE" != "debug" ]]; then
+    SC="--split-compile $SPLIT_COMPILE"
+  fi
   # shellcheck disable=SC2086
-  nvcc $COMMON --threads 0 -c "$f" -o "$OBJ/${base}.o"
+  nvcc $COMMON $SC --threads "$NVCC_THREADS" -c "$f" -o "$OBJ/${base}.o"
 done
 
 SHARED=("$OBJ/engine.o" "$OBJ/vision.o" "$OBJ/gguf.o" "$OBJ/sysutil.o")

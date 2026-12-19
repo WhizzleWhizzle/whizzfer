@@ -42,6 +42,9 @@ struct Block {
     uint8_t *qkv_w = nullptr, *qkv_s = nullptr, *wo_w = nullptr, *wo_s = nullptr;
     uint16_t* idx_wk = nullptr;
     float *idx_kn_w = nullptr, *idx_kn_b = nullptr;
+    float *idx_qn_w = nullptr, *idx_qn_b = nullptr;
+    uint8_t *idx_wqb_w = nullptr, *idx_wqb_s = nullptr;
+    uint16_t* idx_wp = nullptr;
     // dense FFN
     uint8_t *f1_w = nullptr, *f1_s = nullptr, *f2_w = nullptr, *f2_s = nullptr;
     // MoE
@@ -54,17 +57,22 @@ struct Block {
     XSlot* slot = nullptr;
     // state
     float *S = nullptr, *conv = nullptr, *Kc = nullptr, *Vc = nullptr, *IKc = nullptr;
+    uint8_t *Kc_q = nullptr, *Kc_s = nullptr, *Vc_q = nullptr, *Vc_s = nullptr, *IKc_q = nullptr, *IKc_s = nullptr;
     float *Ssh = nullptr, *convsh = nullptr;  // GDP state after the first token of a 2-token step (MTP rollback)
 };
 
 struct Mtp {  // the multi-token-prediction layer (one MQA + MoE block on its own residual) and the draft head
     float *ne = nullptr, *nh = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr, *sc_norm = nullptr, *out_norm = nullptr;
     float *rbias = nullptr, *rnorm = nullptr, *idx_kn_w = nullptr, *idx_kn_b = nullptr;
+    float *idx_qn_w = nullptr, *idx_qn_b = nullptr;
     uint8_t *lin_w = nullptr, *lin_s = nullptr, *qkv_w = nullptr, *qkv_s = nullptr, *wo_w = nullptr, *wo_s = nullptr;
+    uint8_t *idx_wqb_w = nullptr, *idx_wqb_s = nullptr;
     uint8_t *sh1_w = nullptr, *sh1_s = nullptr, *sh2_w = nullptr, *sh2_s = nullptr;
-    uint16_t *idx_wk = nullptr, *rl_w = nullptr, *up_w = nullptr;
+    uint16_t *idx_wk = nullptr, *idx_wp = nullptr, *rl_w = nullptr, *up_w = nullptr;
     uint8_t* ex = nullptr;  // its 512 experts in VRAM
     float *Kc = nullptr, *Vc = nullptr, *IKc = nullptr;
+    uint16_t *Kc_bf = nullptr, *Vc_bf = nullptr;
+    uint8_t *IKc_q = nullptr, *IKc_s = nullptr;
     uint16_t* shead = nullptr;  // draft head: rows of output.weight for the token ids in sids
     std::vector<int> sids;
     int nsl = 0;
@@ -83,6 +91,8 @@ struct Engine::Impl {
     // buffers (dev0)
     float *X, *xa, *xaq, *sc, *fin, *finq, *proj, *gy, *mixo, *qkv, *ikraw, *pm, *pl, *po, *attq, *rl, *rw, *latq, *hq,
         *part, *routed, *rup, *shh, *shout, *hfin, *logits;
+    float *dsa_qn = nullptr, *dsa_iq = nullptr, *dsa_iw = nullptr, *dsa_scores = nullptr;
+    int *dsa_sel = nullptr, *dsa_nsel = nullptr;
     int *rids, *amax;
     int maxch = 0;
     DParams* dp = nullptr;
@@ -327,6 +337,10 @@ struct Engine::Impl {
                 b.idx_wk = up_bf16_cat({m + "attention.indexer.wk.weight"});
                 b.idx_kn_w = up_f32(m + "attention.indexer.k_norm.weight");
                 b.idx_kn_b = up_f32(m + "attention.indexer.k_norm.bias");
+                b.idx_qn_w = up_f32(m + "attention.indexer.q_input_norm.weight");
+                b.idx_qn_b = up_f32(m + "attention.indexer.q_input_norm.bias");
+                up_fp8_cat({m + "attention.indexer.wq_b"}, &b.idx_wqb_w, &b.idx_wqb_s);
+                b.idx_wp = up_bf16_cat({m + "attention.indexer.weights_proj.weight"});
             }
             if (b.ffn != FFN_NONE) {
                 const std::string& f = b.fp;
@@ -369,7 +383,10 @@ struct Engine::Impl {
         }
 
         // ---------------- states and buffers on dev0
-        maxch = (o.max_ctx + ACH - 1) / ACH;
+        if (const char* env_d = getenv("MODELATOR_M5_DENSE")) {
+            if (env_d[0] && env_d[0] != '0') o.dense_attn = 1;
+        }
+        maxch = o.quant ? DSA_CH : (o.max_ctx + ACH - 1) / ACH;
         for (auto& b : B) {
             if (b.mixer == MIX_GDP) {
                 b.S = dalloc<float>((size_t)GH * GV * GK);
@@ -378,11 +395,27 @@ struct Engine::Impl {
                 b.convsh = dalloc<float>((size_t)(MAXT - 1) * 3 * GCONV);
                 CK(cudaMemset(b.S, 0, (size_t)GH * GV * GK * 4));
                 CK(cudaMemset(b.conv, 0, (size_t)3 * GCONV * 4));
+            } else if (o.quant) {
+                b.Kc_q = dalloc<uint8_t>((size_t)o.max_ctx * HD);
+                b.Kc_s = dalloc<uint8_t>((size_t)o.max_ctx * 2);
+                b.Vc_q = dalloc<uint8_t>((size_t)o.max_ctx * HD);
+                b.Vc_s = dalloc<uint8_t>((size_t)o.max_ctx * 2);
+                b.IKc_q = dalloc<uint8_t>((size_t)o.max_ctx * IDXD);
+                b.IKc_s = dalloc<uint8_t>((size_t)o.max_ctx);
             } else {
                 b.Kc = dalloc<float>((size_t)o.max_ctx * HD);
                 b.Vc = dalloc<float>((size_t)o.max_ctx * HD);
                 b.IKc = dalloc<float>((size_t)o.max_ctx * IDXD);
             }
+        }
+        if (o.quant) {
+            dsa_qn = dalloc<float>(MAXT * DIM);
+            CK(cudaMemset(dsa_qn, 0, (size_t)MAXT * DIM * 4));
+            dsa_iq = dalloc<float>(MAXT * DSA_NH * IDXD);
+            dsa_iw = dalloc<float>(MAXT * DSA_NH);
+            dsa_scores = dalloc<float>((size_t)MAXT * o.max_ctx);
+            dsa_sel = dalloc<int>(MAXT * DSA_TOPK);
+            dsa_nsel = dalloc<int>(MAXT);
         }
         X = dalloc<float>((size_t)MAXT * 3 * DIM);
         xa = dalloc<float>(MAXT * DIM); xaq = dalloc<float>(MAXT * DIM); sc = dalloc<float>(MAXT * DIM);
@@ -543,6 +576,10 @@ struct Engine::Impl {
         M.idx_wk = up_bf16_cat({m + "attention.indexer.wk.weight"});
         M.idx_kn_w = up_f32(m + "attention.indexer.k_norm.weight");
         M.idx_kn_b = up_f32(m + "attention.indexer.k_norm.bias");
+        M.idx_qn_w = up_f32(m + "attention.indexer.q_input_norm.weight");
+        M.idx_qn_b = up_f32(m + "attention.indexer.q_input_norm.bias");
+        up_fp8_cat({m + "attention.indexer.wq_b"}, &M.idx_wqb_w, &M.idx_wqb_s);
+        M.idx_wp = up_bf16_cat({m + "attention.indexer.weights_proj.weight"});
         M.ffn_norm = up_f32(m + "ffn_norm.weight");
         M.sc_norm = up_f32(m + "shortcut_moe_pre_norm.weight");
         M.rl_w = up_bf16_cat({m + "gate.weight", m + "routed_expert_down_proj.weight"});
@@ -557,9 +594,16 @@ struct Engine::Impl {
             CK(cudaMalloc(&M.ex, h.size()));
             CK(cudaMemcpy(M.ex, h.data(), h.size(), cudaMemcpyHostToDevice));
         }
-        M.Kc = dalloc<float>((size_t)o.max_ctx * HD);
-        M.Vc = dalloc<float>((size_t)o.max_ctx * HD);
-        M.IKc = dalloc<float>((size_t)o.max_ctx * IDXD);
+        if (o.quant) {
+            M.Kc_bf = dalloc<uint16_t>((size_t)o.max_ctx * HD);
+            M.Vc_bf = dalloc<uint16_t>((size_t)o.max_ctx * HD);
+            M.IKc_q = dalloc<uint8_t>((size_t)o.max_ctx * IDXD);
+            M.IKc_s = dalloc<uint8_t>((size_t)o.max_ctx);
+        } else {
+            M.Kc = dalloc<float>((size_t)o.max_ctx * HD);
+            M.Vc = dalloc<float>((size_t)o.max_ctx * HD);
+            M.IKc = dalloc<float>((size_t)o.max_ctx * IDXD);
+        }
         // draft head: the listed (most frequent) tokens first, then the lowest ids
         M.nsl = std::max(1, std::min(o.draft_vocab, VOCAB));
         std::vector<char> in(VOCAB, 0);
@@ -603,9 +647,22 @@ struct Engine::Impl {
         k_rmsq<<<MAXT, 1024, 0, s>>>(m.x, nullptr, nullptr, nullptr, m.sc_norm, sc, nullptr, o.quant, dp);
         gemv_fp8<NT, 0>(s, m.qkv_w, m.qkv_s, QKV, DIM, xaq, qkv, QKV);
         gemv_bf16<NT>(s, m.idx_wk, IDXD, DIM, xa, ikraw, IDXD);
-        k_mqa_prep<<<MAXT, 256, 0, s>>>(qkv, ikraw, m.idx_kn_w, m.idx_kn_b, m.Kc, m.Vc, m.IKc, 0, dp);  // bf16 KV cache
-        k_mqa_attn<<<dim3(maxch, MAXT), 256, 0, s>>>(qkv, m.Kc, m.Vc, pm, pl, po, maxch, dp);
-        k_mqa_combine<<<MAXT, 256, 0, s>>>(pm, pl, po, attq, maxch, o.quant, dp);
+        if (o.quant) {
+            k_mqa_prep_bf16<<<MAXT, 256, 0, s>>>(qkv, ikraw, m.idx_kn_w, m.idx_kn_b, m.Kc_bf, m.Vc_bf, m.IKc_q, m.IKc_s, dp);
+            if (!o.dense_attn) {
+                k_dsa_qprep<<<NT, 1024, 0, s>>>(xa, m.idx_qn_w, m.idx_qn_b, m.idx_wp, dsa_qn, dsa_iw, DSA_TOPK, dp);
+                gemv_fp8<NT, 0>(s, m.idx_wqb_w, m.idx_wqb_s, DSA_NH * IDXD, DIM, dsa_qn, dsa_iq, DSA_NH * IDXD, DSA_TOPK);
+                k_dsa_qfp8<<<dim3(DSA_NH, NT), 32, 0, s>>>(dsa_iq, DSA_TOPK, dp);
+                k_dsa_score<NT><<<(o.max_ctx + 31) / 32, 256, 0, s>>>(dsa_iq, dsa_iw, m.IKc_q, m.IKc_s, dsa_scores, o.max_ctx, DSA_TOPK, dp);
+                k_dsa_topk<<<NT, 1024, 0, s>>>(dsa_scores, dsa_sel, dsa_nsel, o.max_ctx, DSA_TOPK, dp);
+            }
+            k_mqa_attn_bf16<<<dim3(DSA_CH, NT), 256, 0, s>>>(qkv, m.Kc_bf, m.Vc_bf, dsa_sel, o.dense_attn ? nullptr : dsa_nsel, pm, pl, po, dp);
+            k_mqa_combine<<<NT, 256, 0, s>>>(pm, pl, po, attq, DSA_CH, o.quant, dp);
+        } else {
+            k_mqa_prep<<<MAXT, 256, 0, s>>>(qkv, ikraw, m.idx_kn_w, m.idx_kn_b, m.Kc, m.Vc, m.IKc, 0, dp);
+            k_mqa_attn<<<dim3(maxch, MAXT), 256, 0, s>>>(qkv, m.Kc, m.Vc, pm, pl, po, maxch, dp);
+            k_mqa_combine<<<MAXT, 256, 0, s>>>(pm, pl, po, attq, maxch, o.quant, dp);
+        }
         gemv_fp8<NT, 0>(s, m.wo_w, m.wo_s, DIM, NQH * HD, attq, mixo, DIM);
         P("mtp: attention");
         k_rmsq<<<MAXT, 1024, 0, s>>>(m.x, mixo, nullptr, m.res, m.ffn_norm, fin, finq, o.quant, dp);
@@ -847,9 +904,9 @@ struct Engine::Impl {
         else k_gemv_bf16<NT><<<(rows + 31) / 32, 256, sm, s>>>(W, rows, K, x, y, ldy, rms_w, dp);
     }
     template <int NT, int EPI>
-    void gemv_fp8(cudaStream_t s, const uint8_t* W, const uint8_t* S, int rows, int K, const float* x, float* y, int ldy) {
+    void gemv_fp8(cudaStream_t s, const uint8_t* W, const uint8_t* S, int rows, int K, const float* x, float* y, int ldy, int min_ctx = 0) {
         const size_t sm = (size_t)NT * (K > 4096 ? 4096 : K) * 4;
-        k_gemv_fp8<NT, EPI><<<(rows + 31) / 32, 256, sm, s>>>(W, S, rows, K, x, y, ldy, o.quant, dp);
+        k_gemv_fp8<NT, EPI><<<(rows + 31) / 32, 256, sm, s>>>(W, S, rows, K, x, y, ldy, o.quant, dp, min_ctx);
     }
     WR wr_none() {
         WR w;
@@ -943,12 +1000,29 @@ struct Engine::Impl {
                 P("mqa qkv");
                 gemv_bf16<NT>(s, b.idx_wk, IDXD, DIM, xa, ikraw, IDXD);
                 P("mqa indexer k");
-                k_mqa_prep<<<MAXT, 256, 0, s>>>(qkv, ikraw, b.idx_kn_w, b.idx_kn_b, b.Kc, b.Vc, b.IKc, o.quant, dp);
-                P("mqa prep");
-                k_mqa_attn<<<dim3(maxch, MAXT), 256, 0, s>>>(qkv, b.Kc, b.Vc, pm, pl, po, maxch, dp);
-                P("mqa attn");
-                k_mqa_combine<<<MAXT, 256, 0, s>>>(pm, pl, po, attq, maxch, o.quant, dp);
-                P("mqa combine");
+                if (o.quant) {
+                    k_mqa_prep_fp8<<<MAXT, 256, 0, s>>>(qkv, ikraw, b.idx_kn_w, b.idx_kn_b, b.Kc_q, b.Kc_s, b.Vc_q, b.Vc_s, b.IKc_q, b.IKc_s, dp);
+                    P("mqa prep");
+                    if (!o.dense_attn) {
+                        k_dsa_qprep<<<NT, 1024, 0, s>>>(xa, b.idx_qn_w, b.idx_qn_b, b.idx_wp, dsa_qn, dsa_iw, DSA_TOPK, dp);
+                        gemv_fp8<NT, 0>(s, b.idx_wqb_w, b.idx_wqb_s, DSA_NH * IDXD, DIM, dsa_qn, dsa_iq, DSA_NH * IDXD, DSA_TOPK);
+                        k_dsa_qfp8<<<dim3(DSA_NH, NT), 32, 0, s>>>(dsa_iq, DSA_TOPK, dp);
+                        k_dsa_score<NT><<<(o.max_ctx + 31) / 32, 256, 0, s>>>(dsa_iq, dsa_iw, b.IKc_q, b.IKc_s, dsa_scores, o.max_ctx, DSA_TOPK, dp);
+                        k_dsa_topk<<<NT, 1024, 0, s>>>(dsa_scores, dsa_sel, dsa_nsel, o.max_ctx, DSA_TOPK, dp);
+                        P("mqa dsa");
+                    }
+                    k_mqa_attn_fp8<<<dim3(DSA_CH, NT), 256, 0, s>>>(qkv, b.Kc_q, b.Kc_s, b.Vc_q, b.Vc_s, dsa_sel, o.dense_attn ? nullptr : dsa_nsel, pm, pl, po, dp);
+                    P("mqa attn");
+                    k_mqa_combine<<<NT, 256, 0, s>>>(pm, pl, po, attq, DSA_CH, o.quant, dp);
+                    P("mqa combine");
+                } else {
+                    k_mqa_prep<<<MAXT, 256, 0, s>>>(qkv, ikraw, b.idx_kn_w, b.idx_kn_b, b.Kc, b.Vc, b.IKc, o.quant, dp);
+                    P("mqa prep");
+                    k_mqa_attn<<<dim3(maxch, MAXT), 256, 0, s>>>(qkv, b.Kc, b.Vc, pm, pl, po, maxch, dp);
+                    P("mqa attn");
+                    k_mqa_combine<<<MAXT, 256, 0, s>>>(pm, pl, po, attq, maxch, o.quant, dp);
+                    P("mqa combine");
+                }
                 gemv_fp8<NT, 0>(s, b.wo_w, b.wo_s, DIM, NQH * HD, attq, mixo, DIM);
                 P("mqa wo");
             }
@@ -1713,15 +1787,43 @@ struct Engine::Impl {
                 for (int c = 0; c < nch; c++) {
                     const int cnt = std::min(f.SB, n - c * f.SB);
                     const size_t off = (size_t)c * f.SB;
+                    const int chunk_pos0 = pos0 + c * f.SB;
                     gemm_8(sD, b.qkv_w, b.qkv_s, QKV, DIM, f.xaq + off * DIM, DIM, f.qkv, QKV, cnt);
                     gemm_c(sD, b.idx_wk, IDXD, DIM, f.xa + off * DIM, DIM, f.ikraw, IDXD, cnt);
-                    k_mqa_prep<<<cnt, 256, 0, sD>>>(f.qkv, f.ikraw, b.idx_kn_w, b.idx_kn_b, b.Kc, b.Vc, b.IKc, o.quant, DC(c));
                     if (o.quant) {
-                        k_pf_mqa_attn<<<(cnt + 1) / 2, 256, 0, sD>>>(f.qkv, b.Kc, b.Vc, f.attq, pos0 + c * f.SB, cnt);
+                        k_mqa_prep_fp8<<<cnt, 256, 0, sD>>>(f.qkv, f.ikraw, b.idx_kn_w, b.idx_kn_b, b.Kc_q, b.Kc_s, b.Vc_q, b.Vc_s, b.IKc_q, b.IKc_s, DC(c));
+                        if (o.dense_attn || chunk_pos0 + cnt <= DSA_TOPK) {
+                            k_pf_mqa_attn_fp8<<<(cnt + 1) / 2, 256, 0, sD>>>(f.qkv, b.Kc_q, b.Kc_s, b.Vc_q, b.Vc_s, f.attq, chunk_pos0, cnt);
+                        } else {
+                            // Reuse idle GDP f.proj[0] (36 MB) and f.proj[1] (36 MB) for zero-VRAM DSA prefill scratch!
+                            float* pf_qn = f.proj[0];
+                            float* pf_iq = pf_qn + (size_t)f.SB * DIM;
+                            float* pf_iw = pf_iq + (size_t)f.SB * DSA_NH * IDXD;
+                            int* pf_sel = (int*)(pf_iw + (size_t)f.SB * DSA_NH);
+                            int* pf_nsel = pf_sel + (size_t)f.SB * DSA_TOPK;
+                            float* pf_scores = f.proj[1];
+                            const size_t sc_cap_floats = (size_t)f.SB * GPROJ;
+                            k_pf_dsa_qprep<<<cnt, 1024, 0, sD>>>(f.xa + off * DIM, b.idx_qn_w, b.idx_qn_b, b.idx_wp, pf_qn, pf_iw, chunk_pos0, DSA_TOPK);
+                            gemm_8(sD, b.idx_wqb_w, b.idx_wqb_s, DSA_NH * IDXD, DIM, pf_qn, DIM, pf_iq, DSA_NH * IDXD, cnt);
+                            k_pf_dsa_qfp8<<<dim3(DSA_NH, cnt), 32, 0, sD>>>(pf_iq, chunk_pos0, DSA_TOPK);
+                            const int max_tile = std::max(1, std::min(32, (int)(sc_cap_floats / (size_t)std::max(1, chunk_pos0 + cnt))));
+                            for (int t0 = 0; t0 < cnt; t0 += max_tile) {
+                                const int tc = std::min(max_tile, cnt - t0);
+                                const int max_n = chunk_pos0 + t0 + tc;
+                                k_pf_dsa_score<<<dim3((max_n + 31) / 32, (tc + 3) / 4), 256, 0, sD>>>(
+                                    pf_iq + (size_t)t0 * DSA_NH * IDXD, pf_iw + (size_t)t0 * DSA_NH,
+                                    b.IKc_q, b.IKc_s, pf_scores, max_n, chunk_pos0 + t0, tc, DSA_TOPK);
+                                k_pf_dsa_topk<<<tc, 1024, 0, sD>>>(
+                                    pf_scores, pf_sel + (size_t)t0 * DSA_TOPK, pf_nsel + t0, max_n, chunk_pos0 + t0, DSA_TOPK);
+                            }
+                            k_pf_mqa_attn_fp8_sel<<<cnt, 128, 0, sD>>>(
+                                f.qkv, b.Kc_q, b.Kc_s, b.Vc_q, b.Vc_s, pf_sel, pf_nsel, f.attq, chunk_pos0);
+                        }
                     } else {
+                        k_mqa_prep<<<cnt, 256, 0, sD>>>(f.qkv, f.ikraw, b.idx_kn_w, b.idx_kn_b, b.Kc, b.Vc, b.IKc, o.quant, DC(c));
                         for (int a0 = 0; a0 < cnt; a0 += f.SA) {
                             const int ca = std::min(f.SA, cnt - a0), ai = (c * f.SB + a0) / f.SA;
-                            const int nck = (pos0 + c * f.SB + a0 + ca + ACH - 1) / ACH;
+                            const int nck = (chunk_pos0 + a0 + ca + ACH - 1) / ACH;
                             k_mqa_attn<<<dim3(nck, ca), 256, 0, sD>>>(f.qkv + (size_t)a0 * QKV, b.Kc, b.Vc, f.pm, f.pl, f.po, maxch, DA(ai));
                             k_mqa_combine<<<ca, 256, 0, sD>>>(f.pm, f.pl, f.po, f.attq + (size_t)a0 * NQH * HD, maxch, o.quant, DA(ai));
                         }
@@ -1773,7 +1875,10 @@ struct Engine::Impl {
                 gemm_8(sD, M.qkv_w + (size_t)NQH * HD * DIM, M.qkv_s + (size_t)NQH * HD * DIM / 32, 2 * HD, DIM,
                        f.xaq + off * DIM, DIM, f.qkv + NQH * HD, QKV, cnt);
                 gemm_c(sD, M.idx_wk, IDXD, DIM, f.xa + off * DIM, DIM, f.ikraw, IDXD, cnt);
-                k_mqa_prep<<<cnt, 256, 0, sD>>>(f.qkv, f.ikraw, M.idx_kn_w, M.idx_kn_b, M.Kc, M.Vc, M.IKc, 0, DC(c));
+                if (o.quant)
+                    k_mqa_prep_bf16<<<cnt, 256, 0, sD>>>(f.qkv, f.ikraw, M.idx_kn_w, M.idx_kn_b, M.Kc_bf, M.Vc_bf, M.IKc_q, M.IKc_s, DC(c));
+                else
+                    k_mqa_prep<<<cnt, 256, 0, sD>>>(f.qkv, f.ikraw, M.idx_kn_w, M.idx_kn_b, M.Kc, M.Vc, M.IKc, 0, DC(c));
             }
         }
         pf_mark(f.pd, "readout + mtp cache", sD);
@@ -2007,12 +2112,17 @@ size_t Engine::state_bytes(int pos) const {
         if (b.S) {
             total += (size_t)GH * GV * GK * sizeof(float);
             total += (size_t)3 * GCONV * sizeof(float);
+        } else if (p->o.quant) {
+            total += n * (size_t)(HD + 2 + HD + 2 + IDXD + 1);
         } else {
             total += n * (size_t)(HD + HD + IDXD) * sizeof(float);
         }
     }
     if (p->mtp_on) {
-        total += n * (size_t)(HD + HD + IDXD) * sizeof(float);
+        if (p->o.quant)
+            total += n * (size_t)(HD * 2 + HD * 2 + IDXD + 1);
+        else
+            total += n * (size_t)(HD + HD + IDXD) * sizeof(float);
         total += (size_t)MAXT * DIM * sizeof(float);
     }
     return total;
@@ -2029,22 +2139,34 @@ void Engine::state_save(uint8_t* dst, int pos) const {
     };
     const size_t s_bytes = (size_t)GH * GV * GK * sizeof(float);
     const size_t c_bytes = (size_t)3 * GCONV * sizeof(float);
-    const size_t kv_bytes = n * (size_t)HD * sizeof(float);
-    const size_t ik_bytes = n * (size_t)IDXD * sizeof(float);
     for (const auto& b : p->B) {
         if (b.S) {
             grab(b.S, s_bytes);
             grab(b.conv, c_bytes);
+        } else if (p->o.quant) {
+            grab(b.Kc_q, n * HD);
+            grab(b.Kc_s, n * 2);
+            grab(b.Vc_q, n * HD);
+            grab(b.Vc_s, n * 2);
+            grab(b.IKc_q, n * IDXD);
+            grab(b.IKc_s, n);
         } else {
-            grab(b.Kc, kv_bytes);
-            grab(b.Vc, kv_bytes);
-            grab(b.IKc, ik_bytes);
+            grab(b.Kc, n * HD * sizeof(float));
+            grab(b.Vc, n * HD * sizeof(float));
+            grab(b.IKc, n * IDXD * sizeof(float));
         }
     }
     if (p->mtp_on) {
-        grab(p->M.Kc, kv_bytes);
-        grab(p->M.Vc, kv_bytes);
-        grab(p->M.IKc, ik_bytes);
+        if (p->o.quant) {
+            grab(p->M.Kc_bf, n * HD * sizeof(uint16_t));
+            grab(p->M.Vc_bf, n * HD * sizeof(uint16_t));
+            grab(p->M.IKc_q, n * IDXD);
+            grab(p->M.IKc_s, n);
+        } else {
+            grab(p->M.Kc, n * HD * sizeof(float));
+            grab(p->M.Vc, n * HD * sizeof(float));
+            grab(p->M.IKc, n * IDXD * sizeof(float));
+        }
         grab(p->M.h, (size_t)MAXT * DIM * sizeof(float));
     }
     CK(cudaStreamSynchronize(p->s0));
@@ -2061,24 +2183,71 @@ void Engine::state_load(const uint8_t* src, int pos) {
     };
     const size_t s_bytes = (size_t)GH * GV * GK * sizeof(float);
     const size_t c_bytes = (size_t)3 * GCONV * sizeof(float);
-    const size_t kv_bytes = n * (size_t)HD * sizeof(float);
-    const size_t ik_bytes = n * (size_t)IDXD * sizeof(float);
     for (auto& b : p->B) {
         if (b.S) {
             put(b.S, s_bytes);
             put(b.conv, c_bytes);
+        } else if (p->o.quant) {
+            put(b.Kc_q, n * HD);
+            put(b.Kc_s, n * 2);
+            put(b.Vc_q, n * HD);
+            put(b.Vc_s, n * 2);
+            put(b.IKc_q, n * IDXD);
+            put(b.IKc_s, n);
         } else {
-            put(b.Kc, kv_bytes);
-            put(b.Vc, kv_bytes);
-            put(b.IKc, ik_bytes);
+            put(b.Kc, n * HD * sizeof(float));
+            put(b.Vc, n * HD * sizeof(float));
+            put(b.IKc, n * IDXD * sizeof(float));
         }
     }
     if (p->mtp_on) {
-        put(p->M.Kc, kv_bytes);
-        put(p->M.Vc, kv_bytes);
-        put(p->M.IKc, ik_bytes);
+        if (p->o.quant) {
+            put(p->M.Kc_bf, n * HD * sizeof(uint16_t));
+            put(p->M.Vc_bf, n * HD * sizeof(uint16_t));
+            put(p->M.IKc_q, n * IDXD);
+            put(p->M.IKc_s, n);
+        } else {
+            put(p->M.Kc, n * HD * sizeof(float));
+            put(p->M.Vc, n * HD * sizeof(float));
+            put(p->M.IKc, n * IDXD * sizeof(float));
+        }
         put(p->M.h, (size_t)MAXT * DIM * sizeof(float));
     }
+    CK(cudaStreamSynchronize(p->s0));
+}
+size_t Engine::gdp_state_bytes() const {
+    size_t total = 0;
+    for (const auto& b : p->B) {
+        if (b.S) {
+            total += (size_t)GH * GV * GK * sizeof(float);
+            total += (size_t)3 * GCONV * sizeof(float);
+        }
+    }
+    if (p->mtp_on) total += (size_t)MAXT * DIM * sizeof(float);
+    return total;
+}
+void Engine::gdp_state_save(uint8_t* dst) const {
+    CK(cudaSetDevice(0));
+    size_t off = 0;
+    auto grab = [&](const void* src, size_t bytes) {
+        if (bytes) { CK(cudaMemcpyAsync(dst + off, src, bytes, cudaMemcpyDeviceToHost, p->s0)); off += bytes; }
+    };
+    const size_t s_bytes = (size_t)GH * GV * GK * sizeof(float);
+    const size_t c_bytes = (size_t)3 * GCONV * sizeof(float);
+    for (const auto& b : p->B) if (b.S) { grab(b.S, s_bytes); grab(b.conv, c_bytes); }
+    if (p->mtp_on) grab(p->M.h, (size_t)MAXT * DIM * sizeof(float));
+    CK(cudaStreamSynchronize(p->s0));
+}
+void Engine::gdp_state_load(const uint8_t* src) {
+    CK(cudaSetDevice(0));
+    size_t off = 0;
+    auto put = [&](void* dst, size_t bytes) {
+        if (bytes) { CK(cudaMemcpyAsync(dst, src + off, bytes, cudaMemcpyHostToDevice, p->s0)); off += bytes; }
+    };
+    const size_t s_bytes = (size_t)GH * GV * GK * sizeof(float);
+    const size_t c_bytes = (size_t)3 * GCONV * sizeof(float);
+    for (auto& b : p->B) if (b.S) { put(b.S, s_bytes); put(b.conv, c_bytes); }
+    if (p->mtp_on) put(p->M.h, (size_t)MAXT * DIM * sizeof(float));
     CK(cudaStreamSynchronize(p->s0));
 }
 const float* Engine::logits_host(int t) {

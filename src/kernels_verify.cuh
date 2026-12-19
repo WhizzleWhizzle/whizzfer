@@ -1294,7 +1294,7 @@ __global__ void __launch_bounds__(128) k_idx_pool_v(const float* kraw, const flo
     const float k = kraw[blockIdx.x * 128 + t];
     const int blk = pos / 4;
     float m = k;
-    for (int i = 1; i < 4; ++i) m += __half2float(raw_cache[(size_t)(pos - i) * 128 + t]);
+    for (int i = 1; i < 4; ++i) m += __half2float(raw_cache[(size_t)((pos - i) & IDX_RAW_MASK) * 128 + t]);
     m = __half2float(__float2half(k)) + (m - k);
     m *= 0.25f;
     const float r = rms128(m, red, t);
@@ -1590,12 +1590,12 @@ __global__ void __launch_bounds__(256) k_mtp_prep_v(const uint8_t* emb_tab, int 
 template <typename KT>
 __global__ void __launch_bounds__(256) k_mtp_put_v(const float* qkv, const float* kn_w, KT* kc, KT* vc, __half* ksc,
                                                    __half* vsc, const float* kraw_i, __half* raw_cache,
-                                                   const int* pos_arr, float eps, float rope_base, int n_rot) {
+                                                   const int* pos_arr, float eps, float rope_base, int n_rot, int max_ctx) {
     const int kvh = blockIdx.x, t = threadIdx.x, r = blockIdx.y;
     const int pos = pos_arr[r];
     const float* kraw = qkv + (size_t)r * 9216 + 8192;
     const float* vraw = qkv + (size_t)r * 9216 + 8704;
-    if (kvh == 0 && t < 128) raw_cache[(size_t)pos * 128 + t] = __float2half(kraw_i[r * 128 + t]);
+    if (kvh == 0 && t < 128 && pos < max_ctx) raw_cache[(size_t)(pos & IDX_RAW_MASK) * 128 + t] = __float2half(kraw_i[r * 128 + t]);
     __shared__ float xs[256], red[8];
     float x = kraw[kvh * 256 + t];
     float sq = warp_sum(x * x);
@@ -1620,15 +1620,15 @@ __global__ void __launch_bounds__(256) k_mtp_put_v(const float* qkv, const float
 // k_idx_pool_v for rows at the positions pos_arr[r] (after k_mtp_put_v wrote every raw key). grid R x 128
 template <typename PT>
 __global__ void __launch_bounds__(128) k_idx_pool_vp(const float* kraw, const float* kn_w, float base, int n_rot,
-                                                     const int* pos_arr, const __half* raw_cache, PT* pool_cache) {
+                                                     const int* pos_arr, const __half* raw_cache, PT* pool_cache, int max_ctx) {
     __shared__ float xs[128], red[4];
     const int t = threadIdx.x;
     const int pos = pos_arr[blockIdx.x];
-    if ((pos + 1) % 4 != 0) return;
+    if (pos >= max_ctx || (pos + 1) % 4 != 0) return;
     const float k = kraw[blockIdx.x * 128 + t];
     const int blk = pos / 4;
     float m = k;
-    for (int i = 1; i < 4; ++i) m += __half2float(raw_cache[(size_t)(pos - i) * 128 + t]);
+    for (int i = 1; i < 4; ++i) m += __half2float(raw_cache[(size_t)((pos - i) & IDX_RAW_MASK) * 128 + t]);
     m = __half2float(__float2half(k)) + (m - k);
     m *= 0.25f;
     const float r = rms128(m, red, t);

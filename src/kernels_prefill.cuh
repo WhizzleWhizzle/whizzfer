@@ -795,7 +795,7 @@ __global__ void __launch_bounds__(128) k_idx_prep_b(const float* qraw, const flo
         qout[(size_t)t * 512 + b * 128 + i] = rope128(x * r * qn_w[i], xs, i, pos, base, n_rot);
         return;
     }
-    raw_cache[(size_t)pos * 128 + i] = __float2half(kraw[(size_t)t * 128 + i]);
+    raw_cache[(size_t)(pos & IDX_RAW_MASK) * 128 + i] = __float2half(kraw[(size_t)t * 128 + i]);
 }
 // pool the blocks that complete inside the chunk: grid n_blocks x 128, block index b = b_first + blockIdx.x
 template <typename PT>
@@ -804,7 +804,7 @@ __global__ void __launch_bounds__(128) k_idx_pool_b(const __half* raw_cache, con
     __shared__ float xs[128], red[4];
     const int blk = b_first + blockIdx.x, i = threadIdx.x;
     float m = 0.f;
-    for (int k = 0; k < 4; ++k) m += __half2float(raw_cache[(size_t)(blk * 4 + k) * 128 + i]);
+    for (int k = 0; k < 4; ++k) m += __half2float(raw_cache[(size_t)((blk * 4 + k) & IDX_RAW_MASK) * 128 + i]);
     m *= 0.25f;
     const float r = rms128(m, red, i);
     pool_put(pool_cache, (size_t)blk * 128 + i, rope128(m * r * kn_w[i], xs, i, blk * 4, base, n_rot));

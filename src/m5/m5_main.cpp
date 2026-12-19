@@ -41,6 +41,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--gen") gen = atoi(next().c_str());
         else if (a == "--no-quant") o.quant = 0;
+        else if (a == "--dense") o.dense_attn = 1;
         else if (a == "--dev0") o.dev0_layers = atoi(next().c_str());
         else if (a == "--dev1") o.dev1_layers = atoi(next().c_str());
         else if (a == "--threads") o.cpu_threads = atoi(next().c_str());

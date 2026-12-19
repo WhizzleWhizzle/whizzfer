@@ -243,9 +243,11 @@ struct Engine::Impl {
         std::vector<int> hist;
         std::vector<int4> mrope;
         std::vector<uint8_t> buf;
+        std::vector<Ckpt> ckpts;
     };
     std::vector<Session> sessions;
     int sess_next_id = 1;
+    static constexpr int QSA_SCORE_TILE = 128;
     size_t state_bytes_for(int npos) const {
         const size_t sz_s = (size_t)n_gdn * 32 * 128 * 128 * 4;
         const size_t sz_r = (size_t)n_gdn * 4 * 8192 * 4;
@@ -257,11 +259,11 @@ struct Engine::Impl {
         const size_t n_pool = (size_t)(npos + 3) / 4;
         const size_t w_kv = (size_t)npos * 512 * e_kv;
         const size_t w_sc = cfg.kv8 ? (size_t)npos * 16 * 2 : 0;
-        const size_t w_ir = (size_t)npos * 128 * 2;
+        const size_t w_ir_tail = (size_t)4 * 128 * 2;  // 4-slot tail block for incomplete QSA pool block
         const size_t w_ip = n_pool * 128 * e_pool;
         size_t total = sz_s + sz_r + sz_p + sz_m;
-        total += (size_t)n_attn * (2 * w_kv + 2 * w_sc + w_ir + w_ip);
-        if (mtp_on) total += 2 * w_kv + 2 * w_sc + w_ir + w_ip;
+        total += (size_t)n_attn * (2 * w_kv + 2 * w_sc + w_ir_tail + w_ip);
+        if (mtp_on) total += 2 * w_kv + 2 * w_sc + w_ir_tail + w_ip;
         return total;
     }
     bool dump = false;
@@ -962,14 +964,14 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
             if (!mtp_t && t.name.find("_exps.") != std::string::npos) continue;
             dense += t.nbytes();
         }
-        size_t kv = (size_t)cfg.max_ctx * 20480;
-        if (cfg.mtp) kv += (size_t)(cfg.max_ctx + 8) * 2304 + (48ull << 20) + (size_t)(NTV - 4) * (5ull << 20);  // MTP KV + indexer caches, verify buffers (~4.3 MB a token)
+        size_t kv = (size_t)cfg.max_ctx * 20480 + (6ull << 20);
+        if (cfg.mtp) kv += (size_t)(cfg.max_ctx + 8) * 2048 + (48ull << 20) + (size_t)(NTV - 4) * (5ull << 20);  // MTP KV + indexer caches, verify buffers (~4.3 MB a token)
         if (cfg.kv8 || cfg.pool16) {
-            // per token: attention cache, indexer raw keys + pooled keys, prefill block scores (one per chunk token)
-            const size_t per_tok = (cfg.kv8 ? 10880 : 20480) + 2560 + (cfg.pool16 ? 640 : 1280) +
-                                   (size_t)std::max(1, std::min(TMAX, cfg.prefill_chunk));
-            kv = (size_t)cfg.max_ctx * per_tok;
-            if (cfg.mtp) kv += (size_t)(cfg.max_ctx + 8) * ((cfg.kv8 ? 1088 : 2048) + 256 + (cfg.pool16 ? 64 : 128)) +
+            // per token: attention cache, pooled indexer keys, tiled prefill block scores (ring idx_raw is fixed ~5.5 MiB)
+            const size_t per_tok = (cfg.kv8 ? 10880 : 20480) + (cfg.pool16 ? 640 : 1280) +
+                                   (size_t)std::min(Impl::QSA_SCORE_TILE, std::max(1, std::min(TMAX, cfg.prefill_chunk)));
+            kv = (size_t)cfg.max_ctx * per_tok + (6ull << 20);
+            if (cfg.mtp) kv += (size_t)(cfg.max_ctx + 8) * ((cfg.kv8 ? 1088 : 2048) + (cfg.pool16 ? 64 : 128)) +
                                (48ull << 20) + (size_t)(NTV - 4) * (5ull << 20);
         }
         const size_t state = 30ull * (2ull << 20) + (8ull << 20);
@@ -1108,7 +1110,7 @@ void Engine::Impl::alloc_buffers() {
     gdn_pcnt = (int*)dmalloc(32 * 4);
     gdn_ring = (float*)dmalloc((size_t)n_gdn * 4 * 8192 * 4);
     ple_ring = (float*)dmalloc((size_t)16 * HCD * 4);
-    idx_raw = (__half*)dmalloc((size_t)n_attn * cfg.max_ctx * 128 * 2);
+    idx_raw = (__half*)dmalloc((size_t)n_attn * IDX_RAW_RING * 128 * 2);
     idx_pool = dmalloc((size_t)n_attn * (cfg.max_ctx / 4 + 1) * 128 * (cfg.pool16 ? 2 : 4));
     qi_raw = (float*)dmalloc(512 * 4); ki_raw = (float*)dmalloc(128 * 4); qi = (float*)dmalloc(512 * 4);
     qsa_scores = (float*)dmalloc((size_t)(cfg.max_ctx / 4 + 1) * 4);
@@ -1566,7 +1568,7 @@ void Engine::Impl::enqueue(bool dump_layers) {
             if (!skp(SK_ATTN_CORE)) {
             l_qk_prep(18, qkv, y, qatt, kvl, pos_dev);
             {
-                __half* rawl = idx_raw + (size_t)y.attn_idx * cfg.max_ctx * 128;
+                __half* rawl = idx_raw + (size_t)y.attn_idx * IDX_RAW_RING * 128;
                 void* pooll = pool_at(y.attn_idx);
                 k_gemv_bf16_gated<<<512 / 8, 256, 0, s0>>>((const __nv_bfloat16*)y.iq.d, 512, NE, mixed, qi_raw, pos_dev, QSA_TOPB);
                 k_gemv_bf16_gated<<<128 / 8, 256, 0, s0>>>((const __nv_bfloat16*)y.ik.d, 128, NE, mixed, ki_raw, pos_dev, -1);
@@ -1997,7 +1999,7 @@ void Engine::Impl::alloc_prefill() {
     pb.work = (int*)dmalloc((T * 8 / 32 + 256) * 4); pb.nwork = (int*)dmalloc(16);
     pb.xnq = q8b(T, HCD); pb.loq = q8b(T, 256); pb.lo_raw = f(T * 260); pb.hgate = f(T * HCD);
     pb.qib_raw = f(T * 512); pb.kib_raw = f(T * 128); pb.qib = f(T * 512);
-    pb.scores = f(T * (size_t)(cfg.max_ctx / 4 + 1)); pb.sel = (int*)dmalloc(T * QSA_SEL * 4); pb.nsel = (int*)dmalloc(T * 4);
+    pb.scores = f(std::min<size_t>(T, QSA_SCORE_TILE) * (size_t)(cfg.max_ctx / 4 + 1)); pb.sel = (int*)dmalloc(T * QSA_SEL * 4); pb.nsel = (int*)dmalloc(T * 4);
     pb.mq = q8b(T, NE); pb.oq = q8b(T, 4096); pb.aq = q8b(T, 4096); pb.hq = q8b(T * 8, FFE); pb.hshq = q8b(T, FFE);
     CK(cudaSetDevice(cfg.dev1));
     pb.x1 = q8b(T, NE); pb.ids1 = (int*)dmalloc(T * 8 * 4); pb.counts1 = (int*)dmalloc(256 * 4);
@@ -2141,7 +2143,7 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
             const KvL kvl = kv_at(y.attn_idx);
             l_qk_prep_b(T, pb.qkv, y, pb.qatt, kvl, pos0);
             {
-                __half* rawl = idx_raw + (size_t)y.attn_idx * cfg.max_ctx * 128;
+                __half* rawl = idx_raw + (size_t)y.attn_idx * IDX_RAW_RING * 128;
                 void* pooll = pool_at(y.attn_idx);
                 const int ld = cfg.max_ctx / 4 + 1;
                 const bool any_sel = qsa_on && (pos0 + T) / 4 > QSA_TOPB;
@@ -2151,8 +2153,13 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
                 const int b_first = pos0 / 4, b_end = (pos0 + T) / 4;  // blocks whose last member (4b+3) is in the chunk
                 if (b_end > b_first) l_idx_pool_b(b_end - b_first, rawl, y, b_first, pooll);
                 if (any_sel) {
-                    l_qsa_score_b(dim3(((pos0 + T) / 4 + 127) / 128, T), pb.qib, pooll, pos0, ld, pb.scores);
-                    k_qsa_topk_b<<<T, 1024, 0, s0>>>(pb.scores, pos0, ld, pb.sel, pb.nsel);
+                    for (int t0 = 0; t0 < T; t0 += QSA_SCORE_TILE) {
+                        const int tc = std::min(QSA_SCORE_TILE, T - t0);
+                        l_qsa_score_b(dim3(((pos0 + t0 + tc) / 4 + 127) / 128, tc),
+                                      pb.qib + (size_t)t0 * 512, pooll, pos0 + t0, ld, pb.scores);
+                        k_qsa_topk_b<<<tc, 1024, 0, s0>>>(pb.scores, pos0 + t0, ld,
+                                                          pb.sel + (size_t)t0 * QSA_SEL, pb.nsel + t0);
+                    }
                 }
                 mark("p_qsa_select");
                 l_attn_prefill(T, getenv("MODELATOR_ATTN2") != nullptr, pb.qatt, kvl, pb.qkv, pos0, pb.sel,
@@ -3239,7 +3246,7 @@ void Engine::Impl::alloc_spec() {
     const size_t C = (size_t)cfg.max_ctx + 8;  // positions max_ctx.. are scratch slots for rejected rows
     kc_m = dmalloc(C * 512 * (cfg.kv8 ? 1 : 2)); vc_m = dmalloc(C * 512 * (cfg.kv8 ? 1 : 2));
     if (cfg.kv8) { kcs_m = (__half*)dmalloc(C * 16 * 2); vcs_m = (__half*)dmalloc(C * 16 * 2); }
-    raw_m = (__half*)dmalloc(C * 128 * 2);
+    raw_m = (__half*)dmalloc((size_t)IDX_RAW_RING * 128 * 2);
     pool_m = dmalloc((C / 4 + 1) * 128 * (cfg.pool16 ? 2 : 4));
     mtp_h = f(HCD); mtp_hprev = f(HCD); res_m = f(HCD);
     mq4.q = (int8_t*)dmalloc(4 * 4096); mq4.d = f(4 * 128); mq4.s = f(4 * 128);
@@ -3355,12 +3362,12 @@ void Engine::Impl::mtp_kv_v(int R, cudaStream_t st, const MkBuf& b, const int* p
     k_gemv_bf16_gated<<<dim3(128 / 8, R), 256, 0, st>>>((const __nv_bfloat16*)y.ik.d, 128, NE, b.mixed, b.ki, pos_arr, -1);
     if (cfg.kv8)
         k_mtp_put_v<int8_t><<<dim3(2, R), 256, 0, st>>>(b.qkv, y.kn.f(), (int8_t*)kc_m, (int8_t*)vc_m, kcs_m, vcs_m,
-                                                        b.ki, raw_m, pos_arr, eps, rope_base, n_rot);
+                                                        b.ki, raw_m, pos_arr, eps, rope_base, n_rot, cfg.max_ctx);
     else
         k_mtp_put_v<__half><<<dim3(2, R), 256, 0, st>>>(b.qkv, y.kn.f(), (__half*)kc_m, (__half*)vc_m, nullptr, nullptr,
-                                                        b.ki, raw_m, pos_arr, eps, rope_base, n_rot);
-    if (cfg.pool16) k_idx_pool_vp<__half><<<R, 128, 0, st>>>(b.ki, y.ikn.f(), rope_base, n_rot, pos_arr, raw_m, (__half*)pool_m);
-    else k_idx_pool_vp<float><<<R, 128, 0, st>>>(b.ki, y.ikn.f(), rope_base, n_rot, pos_arr, raw_m, (float*)pool_m);
+                                                        b.ki, raw_m, pos_arr, eps, rope_base, n_rot, cfg.max_ctx);
+    if (cfg.pool16) k_idx_pool_vp<__half><<<R, 128, 0, st>>>(b.ki, y.ikn.f(), rope_base, n_rot, pos_arr, raw_m, (__half*)pool_m, cfg.max_ctx);
+    else k_idx_pool_vp<float><<<R, 128, 0, st>>>(b.ki, y.ikn.f(), rope_base, n_rot, pos_arr, raw_m, (float*)pool_m, cfg.max_ctx);
 }
 
 // draft row j: token (bonus token for j = 0, else draft j-1) at dpos[j] with h = mtp_h; drafts the next token
@@ -4006,13 +4013,16 @@ int Engine::ckpt_save() {
     const size_t sz_r = (size_t)p.n_gdn * 4 * 8192 * 4;
     const size_t sz_p = (size_t)16 * HCD * 4;
     const size_t sz_m = p.mtp_on ? (size_t)HCD * 4 : 0;
+    const size_t w_ir_tail = (size_t)4 * 128 * 2;
+    const size_t sz_ir = ((size_t)p.n_attn + (p.mtp_on ? 1 : 0)) * w_ir_tail;
+    const int ir_slot0 = ((p.pos - 1) & ~3) & IDX_RAW_MASK;
     Impl::Ckpt c;
     c.id = p.ckpt_next_id++;
     c.pos = p.pos;
     c.rope_off = p.rope_off;
     c.mrope_on = p.mrope_on;
     c.hist = p.hist;
-    c.buf.resize(sz_s + sz_r + sz_p + sz_m);
+    c.buf.resize(sz_s + sz_r + sz_p + sz_m + sz_ir);
     uint8_t* dst = c.buf.data();
     if (sz_s) CK(cudaMemcpy(dst, p.gdn_S, sz_s, cudaMemcpyDeviceToHost));
     dst += sz_s;
@@ -4021,6 +4031,16 @@ int Engine::ckpt_save() {
     CK(cudaMemcpy(dst, p.ple_ring, sz_p, cudaMemcpyDeviceToHost));
     dst += sz_p;
     if (sz_m) CK(cudaMemcpy(dst, p.mtp_hprev, sz_m, cudaMemcpyDeviceToHost));
+    dst += sz_m;
+    const size_t p_ir = (size_t)IDX_RAW_RING * 128 * 2;
+    if (p.n_attn) {
+        CK(cudaMemcpy2D(dst, w_ir_tail, (const uint8_t*)p.idx_raw + (size_t)ir_slot0 * 128 * 2, p_ir,
+                        w_ir_tail, (size_t)p.n_attn, cudaMemcpyDeviceToHost));
+        dst += (size_t)p.n_attn * w_ir_tail;
+    }
+    if (p.mtp_on) {
+        CK(cudaMemcpy(dst, (const uint8_t*)p.raw_m + (size_t)ir_slot0 * 128 * 2, w_ir_tail, cudaMemcpyDeviceToHost));
+    }
     const int id = c.id;
     p.ckpts.push_back(std::move(c));
     return id;
@@ -4039,6 +4059,7 @@ int Engine::ckpt_restore(int id) {
     const size_t sz_r = (size_t)p.n_gdn * 4 * 8192 * 4;
     const size_t sz_p = (size_t)16 * HCD * 4;
     const size_t sz_m = p.mtp_on ? (size_t)HCD * 4 : 0;
+    const size_t w_ir_tail = (size_t)4 * 128 * 2;
     const uint8_t* src = it->buf.data();
     if (sz_s) CK(cudaMemcpy(p.gdn_S, src, sz_s, cudaMemcpyHostToDevice));
     src += sz_s;
@@ -4047,7 +4068,18 @@ int Engine::ckpt_restore(int id) {
     CK(cudaMemcpy(p.ple_ring, src, sz_p, cudaMemcpyHostToDevice));
     src += sz_p;
     if (sz_m) CK(cudaMemcpy(p.mtp_hprev, src, sz_m, cudaMemcpyHostToDevice));
+    src += sz_m;
     const int rpos = it->pos;
+    const int ir_slot0 = ((rpos - 1) & ~3) & IDX_RAW_MASK;
+    const size_t p_ir = (size_t)IDX_RAW_RING * 128 * 2;
+    if (p.n_attn) {
+        CK(cudaMemcpy2D((uint8_t*)p.idx_raw + (size_t)ir_slot0 * 128 * 2, p_ir, src, w_ir_tail,
+                        w_ir_tail, (size_t)p.n_attn, cudaMemcpyHostToDevice));
+        src += (size_t)p.n_attn * w_ir_tail;
+    }
+    if (p.mtp_on) {
+        CK(cudaMemcpy((uint8_t*)p.raw_m + (size_t)ir_slot0 * 128 * 2, src, w_ir_tail, cudaMemcpyHostToDevice));
+    }
     p.pos = rpos;
     p.hist = it->hist;
     p.rope_off = it->rope_off;
@@ -4092,7 +4124,8 @@ int Engine::sess_save(int id) {
     const size_t n_pool = (size_t)(npos + 3) / 4;
     const size_t w_kv = (size_t)npos * 512 * e_kv, p_kv = (size_t)p.cfg.max_ctx * 512 * e_kv;
     const size_t w_sc = p.cfg.kv8 ? (size_t)npos * 16 * 2 : 0, p_sc = (size_t)p.cfg.max_ctx * 16 * 2;
-    const size_t w_ir = (size_t)npos * 128 * 2, p_ir = (size_t)p.cfg.max_ctx * 128 * 2;
+    const size_t w_ir_tail = (size_t)4 * 128 * 2, p_ir = (size_t)IDX_RAW_RING * 128 * 2;
+    const int ir_slot0 = ((npos - 1) & ~3) & IDX_RAW_MASK;
     const size_t w_ip = n_pool * 128 * e_pool, p_ip = (size_t)(p.cfg.max_ctx / 4 + 1) * 128 * e_pool;
     const size_t total = p.state_bytes_for(npos);
 
@@ -4111,6 +4144,20 @@ int Engine::sess_save(int id) {
     slot->rope_off = p.rope_off;
     slot->mrope_on = p.mrope_on;
     slot->hist = p.hist;
+    // Preserve up to 3 checkpoints (earliest pinned/sys + 2 most recent) for fast rollback after RAM restore
+    slot->ckpts.clear();
+    if (!p.ckpts.empty()) {
+        std::vector<const Impl::Ckpt*> valid;
+        for (const auto& c : p.ckpts) if (c.pos <= npos) valid.push_back(&c);
+        std::sort(valid.begin(), valid.end(), [](const Impl::Ckpt* a, const Impl::Ckpt* b) { return a->pos < b->pos; });
+        if (valid.size() <= 3) {
+            for (const auto* c : valid) slot->ckpts.push_back(*c);
+        } else {
+            slot->ckpts.push_back(*valid.front());
+            slot->ckpts.push_back(*valid[valid.size() - 2]);
+            slot->ckpts.push_back(*valid.back());
+        }
+    }
     if (p.mrope_on && (int)p.mrope_host.size() >= npos)
         slot->mrope.assign(p.mrope_host.begin(), p.mrope_host.begin() + npos);
     else
@@ -4137,7 +4184,7 @@ int Engine::sess_save(int id) {
         cp2d(p.kcs, p_sc, w_sc, (size_t)p.n_attn);
         cp2d(p.vcs, p_sc, w_sc, (size_t)p.n_attn);
     }
-    cp2d(p.idx_raw, p_ir, w_ir, (size_t)p.n_attn);
+    cp2d((const uint8_t*)p.idx_raw + (size_t)ir_slot0 * 128 * 2, p_ir, w_ir_tail, (size_t)p.n_attn);
     cp2d(p.idx_pool, p_ip, w_ip, (size_t)p.n_attn);
     if (p.mtp_on) {
         cp(p.kc_m, w_kv);
@@ -4146,7 +4193,7 @@ int Engine::sess_save(int id) {
             cp(p.kcs_m, w_sc);
             cp(p.vcs_m, w_sc);
         }
-        cp(p.raw_m, w_ir);
+        cp((const uint8_t*)p.raw_m + (size_t)ir_slot0 * 128 * 2, w_ir_tail);
         cp(p.pool_m, w_ip);
     }
     CK(cudaStreamSynchronize(p.s0));
@@ -4175,7 +4222,8 @@ int Engine::sess_load(int id) {
     const size_t n_pool = (size_t)(rpos + 3) / 4;
     const size_t w_kv = (size_t)rpos * 512 * e_kv, p_kv = (size_t)p.cfg.max_ctx * 512 * e_kv;
     const size_t w_sc = p.cfg.kv8 ? (size_t)rpos * 16 * 2 : 0, p_sc = (size_t)p.cfg.max_ctx * 16 * 2;
-    const size_t w_ir = (size_t)rpos * 128 * 2, p_ir = (size_t)p.cfg.max_ctx * 128 * 2;
+    const size_t w_ir_tail = (size_t)4 * 128 * 2, p_ir = (size_t)IDX_RAW_RING * 128 * 2;
+    const int ir_slot0 = ((rpos - 1) & ~3) & IDX_RAW_MASK;
     const size_t w_ip = n_pool * 128 * e_pool, p_ip = (size_t)(p.cfg.max_ctx / 4 + 1) * 128 * e_pool;
 
     const uint8_t* src = slot.buf.data();
@@ -4198,7 +4246,7 @@ int Engine::sess_load(int id) {
         cp2d(p.kcs, p_sc, w_sc, (size_t)p.n_attn);
         cp2d(p.vcs, p_sc, w_sc, (size_t)p.n_attn);
     }
-    cp2d(p.idx_raw, p_ir, w_ir, (size_t)p.n_attn);
+    cp2d((uint8_t*)p.idx_raw + (size_t)ir_slot0 * 128 * 2, p_ir, w_ir_tail, (size_t)p.n_attn);
     cp2d(p.idx_pool, p_ip, w_ip, (size_t)p.n_attn);
     if (p.mtp_on) {
         cp(p.kc_m, w_kv);
@@ -4207,7 +4255,7 @@ int Engine::sess_load(int id) {
             cp(p.kcs_m, w_sc);
             cp(p.vcs_m, w_sc);
         }
-        cp(p.raw_m, w_ir);
+        cp((uint8_t*)p.raw_m + (size_t)ir_slot0 * 128 * 2, w_ir_tail);
         cp(p.pool_m, w_ip);
     }
     CK(cudaStreamSynchronize(p.s0));
@@ -4236,7 +4284,7 @@ int Engine::sess_load(int id) {
     p.spec_need0 = true;
     p.spec_drafts.clear();
     p.spec_next = -1;
-    p.ckpts.clear();
+    p.ckpts = slot.ckpts;
     return rpos;
 }
 
@@ -4250,13 +4298,18 @@ void Engine::sess_clear() { p_->sessions.clear(); }
 
 int64_t Engine::sess_bytes(int id) const {
     const auto& p = *p_;
+    auto sbytes = [](const Impl::Session& s) {
+        int64_t b = (int64_t)s.buf.size();
+        for (const auto& c : s.ckpts) b += (int64_t)c.buf.size();
+        return b;
+    };
     if (id == 0) return (int64_t)p.state_bytes_for(p.pos);
     if (id < 0) {
         int64_t tot = 0;
-        for (const auto& s : p.sessions) tot += (int64_t)s.buf.size();
+        for (const auto& s : p.sessions) tot += sbytes(s);
         return tot;
     }
-    for (const auto& s : p.sessions) if (s.id == id) return (int64_t)s.buf.size();
+    for (const auto& s : p.sessions) if (s.id == id) return sbytes(s);
     return 0;
 }
 

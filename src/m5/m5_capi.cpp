@@ -12,6 +12,17 @@
 
 static std::string g_err;
 
+struct M5Ckpt {
+    int id = 0;
+    int pos = 0;
+    int cur_tok = -1;
+    int d1 = -1;
+    float p1 = 0.f;
+    int win = 0;
+    std::vector<int> fed_toks;
+    std::vector<uint8_t> gdp_data;  // 32 GDP layers + MTP h (~31.7 MB); KV [0, pos) stays intact on GPU
+};
+
 struct M5Session {
     int pos = 0;
     int cur_tok = -1;
@@ -20,6 +31,7 @@ struct M5Session {
     int win = 0;
     std::vector<int> fed_toks;
     std::vector<uint8_t> data;
+    std::vector<M5Ckpt> ckpts;      // up to 3 preserved checkpoints for rollback after RAM restore
 };
 
 struct M5Handle {
@@ -39,6 +51,9 @@ struct M5Handle {
     int win = 0;
     int rb_slot = 0;
     std::vector<int> fed_toks;
+    // Prefix-cache checkpoints along currently resident KV lineage
+    std::vector<M5Ckpt> ckpts;
+    int next_ckpt_id = 1;
     // Parked sessions in host RAM (keyed by positive integer slot id)
     std::unordered_map<int, M5Session> sessions;
     int next_sess_id = 1;
@@ -53,8 +68,9 @@ struct M5Handle {
 extern "C" {
 
 // API version: 1 = initial m5_create/prefill/decode_step;
-// 2 = m5_extend, m5_history, m5_sess_save/load/drop/clear/bytes, hit_eos rollback fix.
-M5_API int m5_version() { return 2; }
+// 2 = m5_extend, m5_history, m5_sess_save/load/drop/clear/bytes, hit_eos rollback fix;
+// 3 = packed FP8 KV/IK + native DSA top-2048 + m5_ckpt_save/restore/drop/clear + parked-session ckpt persistence.
+M5_API int m5_version() { return 3; }
 M5_API const char* m5_last_error() { return g_err.c_str(); }
 
 // Creates and loads the Mistral 5 Nano engine from "key=value" lines.
@@ -91,6 +107,7 @@ M5_API void* m5_create(const char* kv_text) {
             else if (k == "draft_joint") h->draft_joint = F();
             else if (k == "draft1_thresh") h->draft1_thresh = F();
             else if (k == "eos_id") h->eos_id = I();
+            else if (k == "dense_attn") h->opt.dense_attn = B();
             else if (k == "verbose") h->opt.verbose = B();
         }
         if (h->opt.model_dir.empty()) {
@@ -130,6 +147,7 @@ M5_API void m5_reset(void* ptr) {
     h->win = 0;
     h->rb_slot = 0;
     h->fed_toks.clear();
+    h->ckpts.clear();
 }
 
 M5_API int m5_max_ctx(void* ptr) {
@@ -142,6 +160,10 @@ M5_API int m5_has_mtp(void* ptr) {
 
 M5_API int m5_pos(void* ptr) {
     return ptr ? ((M5Handle*)ptr)->pos : 0;
+}
+
+M5_API int m5_cur_tok(void* ptr) {
+    return ptr ? ((M5Handle*)ptr)->cur_tok : -1;
 }
 
 M5_API int m5_history(void* ptr, int* out, int cap) {
@@ -202,6 +224,7 @@ M5_API int m5_prefill(void* ptr, const int* toks, int n) {
         return -1;
     }
     h->eng.reset();
+    h->ckpts.clear();
     h->fed_toks.assign(toks, toks + n);
     return feed_tail(h, toks, n, 0);
 }
@@ -225,7 +248,73 @@ M5_API int m5_extend(void* ptr, const int* toks, int n) {
     return feed_tail(h, toks, n, start_pos);
 }
 
-// ---- multi-session KV/state store (API version 2)
+// ---- prefix-cache checkpoints (API version 3, ~31.7 MB GDP recurrent state each)
+M5_API int m5_ckpt_save(void* ptr) {
+    if (!ptr) { g_err = "m5_ckpt_save: null handle"; return -1; }
+    try {
+        auto* h = (M5Handle*)ptr;
+        if (h->pos <= 0) { g_err = "m5_ckpt_save: pos must be > 0"; return -1; }
+        for (const auto& c : h->ckpts) if (c.pos == h->pos) return c.id;
+        if (h->rb_slot != 0) {
+            h->eng.materialize_rb(h->rb_slot);
+            h->rb_slot = 0;
+        }
+        M5Ckpt c;
+        c.id = h->next_ckpt_id++;
+        c.pos = h->pos;
+        c.cur_tok = h->cur_tok;
+        c.d1 = h->d1;
+        c.p1 = h->p1;
+        c.win = h->win;
+        c.fed_toks = h->fed_toks;
+        c.gdp_data.resize(h->eng.gdp_state_bytes());
+        h->eng.gdp_state_save(c.gdp_data.data());
+        const int id = c.id;
+        h->ckpts.push_back(std::move(c));
+        return id;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+M5_API int m5_ckpt_restore(void* ptr, int id) {
+    if (!ptr) { g_err = "m5_ckpt_restore: null handle"; return -1; }
+    try {
+        auto* h = (M5Handle*)ptr;
+        auto it = std::find_if(h->ckpts.begin(), h->ckpts.end(), [&](const M5Ckpt& c) { return c.id == id; });
+        if (it == h->ckpts.end()) { g_err = "m5_ckpt_restore: unknown checkpoint id"; return -1; }
+        if (it->pos > h->pos) { g_err = "m5_ckpt_restore: checkpoint past current pos"; return -1; }
+        h->eng.gdp_state_load(it->gdp_data.data());
+        const int rpos = it->pos;
+        h->pos = rpos;
+        h->cur_tok = it->cur_tok;
+        h->d1 = -1;
+        h->p1 = 0.f;
+        h->win = 0;
+        h->rb_slot = 0;
+        h->fed_toks = it->fed_toks;
+        h->ckpts.erase(std::remove_if(h->ckpts.begin(), h->ckpts.end(), [&](const M5Ckpt& c) { return c.pos > rpos; }),
+                       h->ckpts.end());
+        return rpos;
+    } catch (const std::exception& e) {
+        g_err = e.what();
+        return -1;
+    }
+}
+
+M5_API void m5_ckpt_drop(void* ptr, int id) {
+    if (!ptr) return;
+    auto* h = (M5Handle*)ptr;
+    h->ckpts.erase(std::remove_if(h->ckpts.begin(), h->ckpts.end(), [&](const M5Ckpt& c) { return c.id == id; }),
+                   h->ckpts.end());
+}
+
+M5_API void m5_ckpt_clear(void* ptr) {
+    if (ptr) ((M5Handle*)ptr)->ckpts.clear();
+}
+
+// ---- multi-session KV/state store (API version 2+)
 M5_API int m5_sess_save(void* ptr, int id) {
     if (!ptr) { g_err = "m5_sess_save: null handle"; return -1; }
     try {
@@ -242,6 +331,20 @@ M5_API int m5_sess_save(void* ptr, int id) {
         s.p1 = h->p1;
         s.win = h->win;
         s.fed_toks = h->fed_toks;
+        // Preserve up to 3 checkpoints (earliest sys/prefix + 2 most recent) for rollback after RAM restore
+        s.ckpts.clear();
+        if (!h->ckpts.empty()) {
+            std::vector<const M5Ckpt*> valid;
+            for (const auto& c : h->ckpts) if (c.pos <= h->pos) valid.push_back(&c);
+            std::sort(valid.begin(), valid.end(), [](const M5Ckpt* a, const M5Ckpt* b) { return a->pos < b->pos; });
+            if (valid.size() <= 3) {
+                for (const auto* c : valid) s.ckpts.push_back(*c);
+            } else {
+                s.ckpts.push_back(*valid.front());
+                s.ckpts.push_back(*valid[valid.size() - 2]);
+                s.ckpts.push_back(*valid.back());
+            }
+        }
         s.data.resize(h->eng.state_bytes(h->pos));
         h->eng.state_save(s.data.data(), h->pos);
         return id;
@@ -273,6 +376,7 @@ M5_API int m5_sess_load(void* ptr, int id) {
         h->win = s.win;
         h->rb_slot = 0;
         h->fed_toks = s.fed_toks;
+        h->ckpts = s.ckpts;
         return h->pos;
     } catch (const std::exception& e) {
         g_err = e.what();
@@ -293,7 +397,10 @@ M5_API long long m5_sess_bytes(void* ptr, int id) {
     auto* h = (M5Handle*)ptr;
     if (id <= 0) return (long long)h->eng.state_bytes(h->pos);
     auto it = h->sessions.find(id);
-    return it == h->sessions.end() ? 0 : (long long)it->second.data.size();
+    if (it == h->sessions.end()) return 0;
+    long long b = (long long)it->second.data.size();
+    for (const auto& c : it->second.ckpts) b += (long long)c.gdp_data.size();
+    return b;
 }
 
 // Executes one confidence-gated multi-draft verify step (identical to m5_main.cpp decode loop).
