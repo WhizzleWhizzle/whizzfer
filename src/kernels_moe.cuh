@@ -1,4 +1,4 @@
-// modelator: MoE kernels for the decode and verify paths that read each routed expert once per pass (one gate/up block
+// whizzfer: MoE kernels for the decode and verify paths that read each routed expert once per pass (one gate/up block
 // per distinct expert computes every token of the pass that routes to it) and can split a layer's routed experts
 // between the cards (hot experts: copies of some of a second-GPU layer's experts on the main GPU). Includes the other
 // kernel headers in turn: kernels_verify.cuh -> kernels_prefill.cuh -> kernels_decode.cuh -> quant.cuh.
@@ -169,7 +169,7 @@ __global__ void __launch_bounds__(256) k_moe_gu_d(const uint8_t* gate_r, const u
 }
 
 // k_moe_gu_d with each weight item unpacked once per row (WI<T>) and dotted with every token that uses the expert:
-// the same per-token sums in the same order (WI::dot = dot_item bit for bit). MODELATOR_MOEWI.
+// the same per-token sums in the same order (WI::dot = dot_item bit for bit). WHIZZFER_MOEWI.
 template <class W>
 DEVI void gu_rows_w(const uint8_t* G, const uint8_t* Up, int rb, int r0, int warp, int lane, int cnt, const short* ut,
                     const int8_t* xq, const float* xd, const float* xs, float (*hrow)[32]) {
@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(256) k_moe_dn_d(const uint8_t* down_r, int rb_
 
 // k_moe_dn_d with each half-warp taking one distinct expert at a time: its weight item (row j) unpacked once (WI<T>)
 // and dotted with every use of that expert. Each use's value, its 16-lane reduction and the per-token sum in slot
-// order are those of k_moe_dn_d (WI::dot = dot_item bit for bit). MODELATOR_MOEWI.
+// order are those of k_moe_dn_d (WI::dot = dot_item bit for bit). WHIZZFER_MOEWI.
 template <int TR, int TS>
 __global__ void __launch_bounds__(256) k_moe_dn_dw(const uint8_t* down_r, int rb_r, size_t estride_r, const uint8_t* down_s,
                                                    int rb_s, const MoeRoute* route, int NT, int mode, const int* hmap,

@@ -1,4 +1,4 @@
-"""Compare next-token distributions: NumPy reference vs modelator vs llama.cpp (server /completion n_probs).
+"""Compare next-token distributions: NumPy reference vs whizzfer vs llama.cpp (server /completion n_probs).
 python vs_llama.py ref.npz eng_logits.bin URL"""
 import sys, json
 import numpy as np

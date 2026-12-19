@@ -1,12 +1,12 @@
 {
-  "name": "Modelator",
-  "id": "com.miyurusagarage.modelator",
-  "version": "1.0.0",
-  "build": 1,
+  "name": "Whizzfer",
+  "id": "com.whizzlewhizzle.whizzfer",
+  "version": "1.1.0",
+  "build": 2,
   "icon": "assets/icon.svg",
   "dependencies": {
-    "modelator-native": {
-      "path": "ext/modelator-native"
+    "whizzfer-native": {
+      "path": "ext/whizzfer-native"
     }
   },
   "theme": {

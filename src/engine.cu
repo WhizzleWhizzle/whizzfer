@@ -1,4 +1,4 @@
-// modelator engine: loading, GPU placement, CUDA graphs and every forward pass (see engine.h for the public API).
+// whizzfer engine: loading, GPU placement, CUDA graphs and every forward pass (see engine.h for the public API).
 //
 // Map of this file (search for the "// ----" banners):
 //   CPU dequantization ........ GGUF rows the host needs at load time (embeddings, repacking)
@@ -152,7 +152,7 @@ struct Layer {
 
 static int g_bpf_rate = 0;    // look-ahead prefetch pace (see g_bpf below)
 static int g_bpf_blocks = 4, g_bpf_blocks_v = 1;  // look-ahead prefetch: one-warp blocks issuing a list, plain steps /
-                                                // verify passes (MODELATOR_BPF_BLOCKS=plain[,verify])
+                                                // verify passes (WHIZZFER_BPF_BLOCKS=plain[,verify])
 
 struct Engine::Impl {
     EngineConfig cfg;
@@ -352,8 +352,8 @@ struct Engine::Impl {
     } pb;
     bool pb_ready = false;
     int pb_T = 0;  // tokens per chunk the prefill buffers hold (cfg.prefill_chunk, at most TMAX)
-    bool qsa_on = getenv("MODELATOR_DENSE") == nullptr;
-    bool use_mmq = getenv("MODELATOR_DP4A") == nullptr;
+    bool qsa_on = getenv("WHIZZFER_DENSE") == nullptr;
+    bool use_mmq = getenv("WHIZZFER_DP4A") == nullptr;
     bool all_logits = false;
     std::vector<float> all_logits_buf;
     void alloc_prefill();
@@ -386,8 +386,8 @@ struct Engine::Impl {
     void bench_moe(int T);
     bool use_flags_now = false;
     bool last_graphs = false;
-    // MODELATOR_HOSTGAP: time each step's / pass's main-GPU graph (the host's share of a step = wall - this)
-    bool hg_on = getenv("MODELATOR_HOSTGAP") != nullptr;
+    // WHIZZFER_HOSTGAP: time each step's / pass's main-GPU graph (the host's share of a step = wall - this)
+    bool hg_on = getenv("WHIZZFER_HOSTGAP") != nullptr;
     cudaEvent_t hg_ev[2] = {nullptr, nullptr};
     double hg_gpu = 0;
     void hg_add() {
@@ -422,7 +422,7 @@ struct Engine::Impl {
     float* lsk_scale = nullptr;
     bool lsk_on = false;                       // g_lsk > 0 and the sketch was made
     unsigned int* lsk_max = nullptr;           // per token: the coarse maximum (f2key)
-    float* lsk_scr = nullptr;                  // probe (MODELATOR_LMSK=probe): NTV x n_vocab coarse logits
+    float* lsk_scr = nullptr;                  // probe (WHIZZFER_LMSK=probe): NTV x n_vocab coarse logits
     unsigned long long* lsk_best = nullptr;    // probe: the sketched head's argmax keys
     unsigned long long* lsk_st = nullptr;      // probe statistics (k_lsk_stats)
     bool lsk_ok() const { return lsk_on && !samp_on; }  // greedy graphs only: sampling keeps the exact head
@@ -496,7 +496,7 @@ struct Engine::Impl {
     unsigned long long rng = 88172645463325252ull;
     long long spec_drafted = 0, spec_accepted = 0;
     long long spec_hist[NTV + 1][NTV] = {};  // passes by tokens verified (1..NTV) and drafts accepted (0..NTV-1)
-    FILE* spec_dump = nullptr;   // MODELATOR_SPEC_DUMP: per pass "NT a conf..." (the drafts' chain confidences)
+    FILE* spec_dump = nullptr;   // WHIZZFER_SPEC_DUMP: per pass "NT a conf..." (the drafts' chain confidences)
     float dump_conf[NTV] = {};
     // confidence-based draft length
     float* conf_part = nullptr;  // [SUMEXP_BLOCKS] softmax partial sums of the current draft row
@@ -514,8 +514,8 @@ struct Engine::Impl {
     // routing dump: chunked prefill appends every token's 8 routed experts per layer (bench/basalt/simulate.py)
     bool rdump_on = false;
     std::vector<std::vector<int>> rdump;  // [layer][token * 8]
-    // timing ablation: routes of decode steps / verify passes recorded (rtab_mode 1, MODELATOR_ROUTE_REC = file, written
-    // at exit) or replayed after the router (2, MODELATOR_ROUTE_PLAY = file); rtab[pos * n_layer + il], RTAB_NPOS positions
+    // timing ablation: routes of decode steps / verify passes recorded (rtab_mode 1, WHIZZFER_ROUTE_REC = file, written
+    // at exit) or replayed after the router (2, WHIZZFER_ROUTE_PLAY = file); rtab[pos * n_layer + il], RTAB_NPOS positions
     static constexpr int RTAB_NPOS = 4096;
     MoeRoute* rtab = nullptr;
     int rtab_mode = 0;
@@ -595,86 +595,86 @@ struct Engine::Impl {
 static void* dmalloc(size_t n) { void* p; CK(cudaMalloc(&p, n)); CK(cudaMemset(p, 0, n)); return p; }
 
 // Kernel launch options, set in the constructor from the main GPU (the hc kernels only run there):
-// g_hcpf  hc mixing with weight tiles fetched first (k_hc_down_pf / k_hc_up2_pf); MODELATOR_HCPF=0 turns it off
-// g_pdl   programmatic dependent launch for kernels that call pdl_wait (sm_90+); MODELATOR_PDL=0 turns it off
+// g_hcpf  hc mixing with weight tiles fetched first (k_hc_down_pf / k_hc_up2_pf); WHIZZFER_HCPF=0 turns it off
+// g_pdl   programmatic dependent launch for kernels that call pdl_wait (sm_90+); WHIZZFER_PDL=0 turns it off
 // g_router16  router weights stored as BF16 when their F32 values are exactly BF16 (bit-identical, half the bytes);
-//             MODELATOR_ROUTER16=0 keeps F32
+//             WHIZZFER_ROUTER16=0 keeps F32
 // g_hcpfv  hc mixing of verify passes (2..8 tokens) with one weight-tile read per pass (k_hc_down_pfv / k_hc_up2_pfv,
-//          bit-identical per token); MODELATOR_HCPFV=0 turns it off
+//          bit-identical per token); WHIZZFER_HCPFV=0 turns it off
 // g_dhead  the MTP draft rows use a Q4_0 copy of the LM head's draft-vocabulary rows (drafts only: verification uses
-//          the real head, so the output is unchanged); MODELATOR_DHEAD=0 uses the Q6_K head
+//          the real head, so the output is unchanged); WHIZZFER_DHEAD=0 uses the Q6_K head
 // g_gdnv2  verify passes' gated DeltaNet with the per-token conv / norms / gates done before the state recurrence
-//          (k_gdn_v2, bit-identical); MODELATOR_GDNV2=0 uses k_gdn_v
+//          (k_gdn_v2, bit-identical); WHIZZFER_GDNV2=0 uses k_gdn_v
 // g_pf_mb  while waiting for the second GPU's experts, read up to this many MB of the next layer's weights into the main
-//          GPU's L2 (k_l2_touch; loads only, same arithmetic); MODELATOR_PF_MB=0 turns it off
-// g_pf_mb_v  the same in verify passes, whose second-GPU wait is longer (MODELATOR_PF_MB_V): the whole next layer
+//          GPU's L2 (k_l2_touch; loads only, same arithmetic); WHIZZFER_PF_MB=0 turns it off
+// g_pf_mb_v  the same in verify passes, whose second-GPU wait is longer (WHIZZFER_PF_MB_V): the whole next layer
 // d_tok_fast (device flag)  the per-token expert kernels of multi-token passes run their blocks token-fastest, so
-//          repeated experts come from the L2 (same work per block); MODELATOR_TOKFAST=0 keeps the grid order
+//          repeated experts come from the L2 (same work per block); WHIZZFER_TOKFAST=0 keeps the grid order
 static bool g_hcpf = true, g_pdl = false, g_router16 = true, g_dhead = true, g_hcpfv = true, g_gdnv2 = true;
 // g_gdnv3  verify passes' gated DeltaNet by k_gdn_v3 (one thread a state column: no block syncs in the recurrence;
-//          bit-identical to k_gdn_v2); MODELATOR_GDNV3=0 uses k_gdn_v2
+//          bit-identical to k_gdn_v2); WHIZZFER_GDNV3=0 uses k_gdn_v2
 static bool g_gdnv3 = false;
 // g_gdncd  deferred GDN commit (with g_gdnv3): the accept stage only writes the accepted drafts' conv inputs
 //          (k_gdn_ring_commit); their state updates run in the next verify pass's k_gdn_v3 as it loads the state
 //          (saves k_gdn_commit's read and write of every state), or in a flush before a plain step or a prompt.
-//          Bit-identical. MODELATOR_GDNCD=0 runs k_gdn_commit in the accept stage
+//          Bit-identical. WHIZZFER_GDNCD=0 runs k_gdn_commit in the accept stage
 static bool g_gdncd = false;
 // g_hcpfw  the verify passes' hc mixing kernels unpack each weight item once and dot it with every token
-//          (k_hc_down_pfw / k_hc_up2_pfw, bit-identical to the _pfv kernels); MODELATOR_HCPFW=0 turns it off
+//          (k_hc_down_pfw / k_hc_up2_pfw, bit-identical to the _pfv kernels); WHIZZFER_HCPFW=0 turns it off
 static bool g_hcpfw = true;
 // g_hcpfb  the _pfw kernels with their per-token warp reductions batched over the tokens (k_hc_down_pfb /
 //          k_hc_up2_pfb, bit-identical): bit 1 verify passes, bit 2 single-token mixes (in place of k_hc_down_pf /
-//          k_hc_up2_pf: the same operations per value); MODELATOR_HCPFB=0..3
+//          k_hc_up2_pf: the same operations per value); WHIZZFER_HCPFB=0..3
 static int g_hcpfb = 3;
 // g_xwf    offloaded layers: the shared expert's down projection runs before the wait for the second card (its sums
 //          into ext) and k_xwait_add adds the reply and both into res (k_moe_down2's arithmetic), so one small kernel
-//          follows the reply instead of the wait's copy and the down kernel. Bit-identical. MODELATOR_XWF: bit 1 verify
+//          follows the reply instead of the wait's copy and the down kernel. Bit-identical. WHIZZFER_XWF: bit 1 verify
 //          passes, bit 2 plain steps (slower there: the plain step's wait is shorter than the down kernel), 0 = off
 static int g_xwf = 1;
 // g_gdnpf  k_gdn_post fused into the GDN kernel: bit 1 verify passes (inside k_gdn_v3), bit 2 plain steps (k_gdn_pf:
-//          the last of a head's blocks runs it). Bit-identical. MODELATOR_GDNPF=0..3
+//          the last of a head's blocks runs it). Bit-identical. WHIZZFER_GDNPF=0..3
 static int g_gdnpf = 0;
 // g_mtpkvb  MTP cache entries: 0 one mtp_kv_row call a row on s0; 1 verify passes in one batch of NT rows after the
 //          acceptance (mtp_prep_v / mtp_kv_v, the same values); 2 the batch on a side stream (smk), forked when the
 //          pass's last layer is done and joined before the acceptance (it runs beside the head mix and the LM head),
 //          and the plain step's row forked at the step's start (joined at its end); 3 verify passes as 1, plain steps
-//          as 2. MODELATOR_MTPKVB=0..3
+//          as 2. WHIZZFER_MTPKVB=0..3
 static int g_mtpkvb = 3;
 // g_lms    the LM head on both cards: rows 0 .. g_lms - 1 on the main card, the rest on the second at the same time (its
-//          top LMS_K keys a token come back; see k_lms_topk). 0 = off. MODELATOR_LMS=rows
+//          top LMS_K keys a token come back; see k_lms_topk). 0 = off. WHIZZFER_LMS=rows
 static int g_lms = 0;
 // g_dsketch  draft rows score the draft vocabulary with a 1-bit sketch of its LM-head rows (33 MB against 217 MB of
 //          Q6_K) and compute exact logits only for rows within g_dsk_delta of the sketch's maximum (k_sketch_coarse,
-//          k_sketch_fix); drafts only, the output is unchanged. MODELATOR_DSKETCH=0 turns it off,
-//          MODELATOR_DSKETCH_DELTA sets the band (logit units)
+//          k_sketch_fix); drafts only, the output is unchanged. WHIZZFER_DSKETCH=0 turns it off,
+//          WHIZZFER_DSKETCH_DELTA sets the band (logit units)
 static bool g_dsketch = true;
 static float g_dsk_delta = 6.f;
 // g_lsk    the greedy LM head from a 1-bit sketch of every row (k_sketch_coarse_n; 65 MB, which the draft rows then also
 //          read, through the draft map) with exact logits for the rows within g_lsk of the coarse maximum
 //          (k_sketch_fix_n, the head's arithmetic) and the argmax over those rows only. NOT exact: the output changes
 //          where the exact argmax falls outside them (quality gate). Sampling keeps the exact head.
-//          MODELATOR_LMSK=delta (0: off); MODELATOR_LMSK=probe keeps the exact head and counts what the sketch would do
-//          (Engine::lsk_report), MODELATOR_LMSK_PD its delta (default 8)
+//          WHIZZFER_LMSK=delta (0: off); WHIZZFER_LMSK=probe keeps the exact head and counts what the sketch would do
+//          (Engine::lsk_report), WHIZZFER_LMSK_PD its delta (default 8)
 static float g_lsk = 0.f, g_lsk_pd = 8.f;
 static bool g_lsk_probe = false;
 // g_moewi  multi-token dedup gate/up (k_moe_gu_dw): each weight item unpacked once and dotted with every token that
 //          uses the expert, and the dedup down kernel likewise (k_moe_dn_dw); bit-identical to k_moe_gu_d / k_moe_dn_d;
-//          MODELATOR_MOEWI=1 turns it on
+//          WHIZZFER_MOEWI=1 turns it on
 static bool g_moewi = false;
-// g_hcg   verify passes' hc mixing in token groups (MODELATOR_HCG = 2 or 4): grid z = groups, each block runs g_hcg
+// g_hcg   verify passes' hc mixing in token groups (WHIZZFER_HCG = 2 or 4): grid z = groups, each block runs g_hcg
 //         tokens with the _pfw kernels (per token the same work; a short last group computes unused token rows, all
 //         inside the NTV-token buffers). 0 = all tokens in one block.
 // g_dn1   verify passes on the 3070 with --dedup3: the dedup down kernel (dn_d: each expert's rows read once for all
-//         its tokens; bit-identical) in place of the per-token down kernel (MODELATOR_DN1=1)
+//         its tokens; bit-identical) in place of the per-token down kernel (WHIZZFER_DN1=1)
 // g_dd0   verify passes on the 5070 Ti with --dedup3: the dedup gate/up and down kernels (as --dedup) in place of the
-//         per-token ones (MODELATOR_DD0=1)
+//         per-token ones (WHIZZFER_DD0=1)
 static int g_hcg = 0;
 static bool g_dn1 = false, g_dd0 = false;
-// g_skip  timing ablation only (wrong output): parts left out of every step and verify pass, MODELATOR_SKIP = comma list
+// g_skip  timing ablation only (wrong output): parts left out of every step and verify pass, WHIZZFER_SKIP = comma list
 //         of hc, gdn_in, gdn_core, gdn_out, attn_in, attn_core, attn_out, router, moe (5070 Ti layers' experts and the
 //         second card's layers' shared expert stay), lm_head, ple, remote (the second card's experts: send, wait and
 //         its graph; the shared expert stays), mtp_kv (MTP cache rows), drafts (MTP draft rows), head (the output mixing).
-//         With MODELATOR_ROUTE_PLAY every pass uses the routes recorded by MODELATOR_ROUTE_REC (k_route_tab), so no
+//         With WHIZZFER_ROUTE_PLAY every pass uses the routes recorded by WHIZZFER_ROUTE_REC (k_route_tab), so no
 //         skipped part changes which experts a pass reads ("router" then removes only the router's own work).
 enum { SK_HC, SK_GDN_IN, SK_GDN_CORE, SK_GDN_OUT, SK_ATTN_IN, SK_ATTN_CORE, SK_ATTN_OUT, SK_ROUTER, SK_MOE, SK_LM_HEAD,
        SK_PLE, SK_REMOTE, SK_MTPKV, SK_DRAFTS, SK_HEAD, SK_N };
@@ -682,18 +682,18 @@ static unsigned g_skip = 0;
 static bool skp(int b) { return (g_skip >> b) & 1u; }
 // g_gemv_rw   rows a warp of the decode GEMVs with K >= 1024 (k_gemvq_rw for 4 / 8, k_gemvq for 2; all bit-identical);
 //             0 = by the row count: 8 for g_gemv_rw8_lo..g_gemv_rw8_hi rows (gdn_in 12352, attn_in 9216), else 2.
-//             MODELATOR_GEMV_RW, MODELATOR_GEMV_RW8 (lo,hi)
-// g_gemv_rwv  the same for the verify passes' GEMVs (k_gemvq_v); MODELATOR_GEMV_RWV. 0 = as decode, except: Q8R
+//             WHIZZFER_GEMV_RW, WHIZZFER_GEMV_RW8 (lo,hi)
+// g_gemv_rwv  the same for the verify passes' GEMVs (k_gemvq_v); WHIZZFER_GEMV_RWV. 0 = as decode, except: Q8R
 //             weights (cheap items) at >= g_gemv_rwv_nt tokens take 2 (attn_in: RW8 loses from ~4 tokens), other
 //             weights at >= g_gemv_rwv_nt4 tokens take 4 (gdn_in at 4 tokens: RW4 25.3 us, RW8 29.5, RW2 28.5), and
-//             more than 65536 rows (the LM head) take 4. MODELATOR_GEMV_RWV_NT (q8r[,other]).
-//             g_gemv_rwv_max > 0: every verify GEMV of more than that many tokens takes 2 (MODELATOR_GEMV_RWV_MAX).
+//             more than 65536 rows (the LM head) take 4. WHIZZFER_GEMV_RWV_NT (q8r[,other]).
+//             g_gemv_rwv_max > 0: every verify GEMV of more than that many tokens takes 2 (WHIZZFER_GEMV_RWV_MAX).
 static int g_gemv_rw = 0, g_gemv_rwv = 0, g_gemv_rw8_lo = 4096, g_gemv_rw8_hi = 16384, g_gemv_rwv_nt = 4;
 static int g_gemv_rwv_nt4 = 4, g_gemv_rwv_max = 0;
 // g_gemvx    verify GEMVs with K >= 1024 by k_gemvq_vx (input read once a warp item, conflict-free; bit-identical)
 //            in place of k_gemvq_v, by shape: bit 1 the LM head (rows > 65536), bit 2 rows 4096 .. 65536 (gdn_in,
 //            attn_in), bit 4 fewer rows (ssm_out, attn_out), from g_gemvx_nt0 to g_gemvx_nt1 tokens.
-//            MODELATOR_GEMVX=mask[,nt0[,nt1]]; default 2,4,8 (gdn_in / attn_in from 4 tokens: +0.4%, LOG 41)
+//            WHIZZFER_GEMVX=mask[,nt0[,nt1]]; default 2,4,8 (gdn_in / attn_in from 4 tokens: +0.4%, LOG 41)
 static int g_gemvx = 2, g_gemvx_nt0 = 4, g_gemvx_nt1 = 8;
 static bool gemvx_on(int rows, int NT) {
     const int cls = rows > 65536 ? 1 : rows >= 4096 ? 2 : 4;
@@ -715,11 +715,11 @@ static int g_pf_mb = 24, g_pf_mb_v = 48;
 // g_bpf  look-ahead L2 prefetch in plain steps: the copy engine fetches the first g_bpf_mb MB of the next heavy
 //        kernel's weights on a side stream while the kernels before it run (k_l2_bulk, sm_90+; loads only), at the
 //        fork points of g_bpf_sel (1 layer start, 2 after the input projection, 4 at the MoE; 8 / 16 / 32: list 2
-//        goes on with the FFN-side mixing, the router, the shared expert after its 4 MB head). MODELATOR_BPF=0 turns
-//        it off; MODELATOR_BPF_MB / MODELATOR_BPF_SEL. Whole kernels (32 MB) are slower: the copy engine's traffic
+//        goes on with the FFN-side mixing, the router, the shared expert after its 4 MB head). WHIZZFER_BPF=0 turns
+//        it off; WHIZZFER_BPF_MB / WHIZZFER_BPF_SEL. Whole kernels (32 MB) are slower: the copy engine's traffic
 //        then delays the running kernel's own loads
-// g_bpf_v  the same in verify passes (MODELATOR_BPF_V=0 turns it off)
-// g_bpf_rate  0: each list is queued at once; > 0: paced at that many GB/s (MODELATOR_BPF_RATE)
+// g_bpf_v  the same in verify passes (WHIZZFER_BPF_V=0 turns it off)
+// g_bpf_rate  0: each list is queued at once; > 0: paced at that many GB/s (WHIZZFER_BPF_RATE)
 static bool g_bpf = true, g_bpf_v = true;
 static int g_bpf_mb = 4, g_bpf_sel = 63;
 
@@ -854,7 +854,7 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
     // the n-gram rows are random reads: keep the whole table (and the embedding) in RAM, not behind the file map
     ple_data = (const uint8_t*)read_file_region(cfg.engram_path.c_str(), (unsigned long long)(ple_tab->data - engram->base()),
                                                 ple_tab->nbytes(), cfg.verbose);
-    if (!ple_data) { fprintf(stderr, "[modelator] warning: n-gram table not loaded into RAM, using the file map\n"); ple_data = ple_tab->data; }
+    if (!ple_data) { fprintf(stderr, "[whizzfer] warning: n-gram table not loaded into RAM, using the file map\n"); ple_data = ple_tab->data; }
     tok_data = (const uint8_t*)read_file_region(cfg.trunk_path.c_str(), (unsigned long long)(tok_embd->data - trunk->base()),
                                                 tok_embd->nbytes(), cfg.verbose);
     if (!tok_data) tok_data = tok_embd->data;
@@ -877,31 +877,31 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
     {
         int ccm = 0;
         CK(cudaDeviceGetAttribute(&ccm, cudaDevAttrComputeCapabilityMajor, cfg.dev0));
-        const char* e = getenv("MODELATOR_PDL");
-        const char* h = getenv("MODELATOR_HCPF");
+        const char* e = getenv("WHIZZFER_PDL");
+        const char* h = getenv("WHIZZFER_HCPF");
         g_pdl = ccm >= 9 && !(e && e[0] == '0');
         g_hcpf = !(h && h[0] == '0');
-        const char* r16 = getenv("MODELATOR_ROUTER16");
+        const char* r16 = getenv("WHIZZFER_ROUTER16");
         g_router16 = !(r16 && r16[0] == '0');
-        const char* dh = getenv("MODELATOR_DHEAD");
+        const char* dh = getenv("WHIZZFER_DHEAD");
         g_dhead = !(dh && dh[0] == '0');
-        const char* hv = getenv("MODELATOR_HCPFV");
+        const char* hv = getenv("WHIZZFER_HCPFV");
         g_hcpfv = !(hv && hv[0] == '0');
-        if (const char* e = getenv("MODELATOR_HCPFW")) g_hcpfw = e[0] != '0';
-        if (const char* e = getenv("MODELATOR_HCPFB")) g_hcpfb = atoi(e);
-        if (const char* e = getenv("MODELATOR_XWF")) g_xwf = atoi(e);
-        if (const char* e = getenv("MODELATOR_GDNPF")) g_gdnpf = atoi(e);
-        if (const char* e = getenv("MODELATOR_MTPKVB")) g_mtpkvb = atoi(e);
-        if (const char* e = getenv("MODELATOR_LMS")) g_lms = atoi(e);
-        if (const char* e = getenv("MODELATOR_DSKETCH")) g_dsketch = e[0] != '0';
-        if (const char* e = getenv("MODELATOR_DSKETCH_DELTA")) g_dsk_delta = (float)atof(e);
-        if (const char* e = getenv("MODELATOR_LMSK")) { if (e[0] == 'p') g_lsk_probe = true; else g_lsk = (float)atof(e); }
-        if (const char* e = getenv("MODELATOR_LMSK_PD")) g_lsk_pd = (float)atof(e);
-        if (const char* e = getenv("MODELATOR_MOEWI")) g_moewi = e[0] != '0';
-        if (const char* e = getenv("MODELATOR_HCG")) { g_hcg = atoi(e); if (g_hcg != 2 && g_hcg != 4) g_hcg = 0; }
-        if (const char* e = getenv("MODELATOR_DN1")) g_dn1 = e[0] != '0';
-        if (const char* e = getenv("MODELATOR_DD0")) g_dd0 = e[0] != '0';
-        if (const char* e = getenv("MODELATOR_SKIP")) {
+        if (const char* e = getenv("WHIZZFER_HCPFW")) g_hcpfw = e[0] != '0';
+        if (const char* e = getenv("WHIZZFER_HCPFB")) g_hcpfb = atoi(e);
+        if (const char* e = getenv("WHIZZFER_XWF")) g_xwf = atoi(e);
+        if (const char* e = getenv("WHIZZFER_GDNPF")) g_gdnpf = atoi(e);
+        if (const char* e = getenv("WHIZZFER_MTPKVB")) g_mtpkvb = atoi(e);
+        if (const char* e = getenv("WHIZZFER_LMS")) g_lms = atoi(e);
+        if (const char* e = getenv("WHIZZFER_DSKETCH")) g_dsketch = e[0] != '0';
+        if (const char* e = getenv("WHIZZFER_DSKETCH_DELTA")) g_dsk_delta = (float)atof(e);
+        if (const char* e = getenv("WHIZZFER_LMSK")) { if (e[0] == 'p') g_lsk_probe = true; else g_lsk = (float)atof(e); }
+        if (const char* e = getenv("WHIZZFER_LMSK_PD")) g_lsk_pd = (float)atof(e);
+        if (const char* e = getenv("WHIZZFER_MOEWI")) g_moewi = e[0] != '0';
+        if (const char* e = getenv("WHIZZFER_HCG")) { g_hcg = atoi(e); if (g_hcg != 2 && g_hcg != 4) g_hcg = 0; }
+        if (const char* e = getenv("WHIZZFER_DN1")) g_dn1 = e[0] != '0';
+        if (const char* e = getenv("WHIZZFER_DD0")) g_dd0 = e[0] != '0';
+        if (const char* e = getenv("WHIZZFER_SKIP")) {
             static const char* names[SK_N] = {"hc", "gdn_in", "gdn_core", "gdn_out", "attn_in", "attn_core", "attn_out",
                                               "router", "moe", "lm_head", "ple", "remote", "mtp_kv", "drafts", "head"};
             std::string s = e;
@@ -913,46 +913,46 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
                 for (int i = 0; i < SK_N; ++i) if (nm == names[i]) g_skip |= 1u << i;
                 a = b + 1;
             }
-            if (g_skip) fprintf(stderr, "[modelator] TIMING ABLATION: parts left out (mask 0x%x), output is wrong\n", g_skip);
+            if (g_skip) fprintf(stderr, "[whizzfer] TIMING ABLATION: parts left out (mask 0x%x), output is wrong\n", g_skip);
         }
         if (cfg.verbose && (g_hcg || g_dn1 || g_dd0))
-            fprintf(stderr, "[modelator] verify options: hc token groups %d, 3070 dedup down %d, 5070 Ti dedup experts %d\n",
+            fprintf(stderr, "[whizzfer] verify options: hc token groups %d, 3070 dedup down %d, 5070 Ti dedup experts %d\n",
                     g_hcg, (int)g_dn1, (int)g_dd0);
-        if (const char* e = getenv("MODELATOR_GEMV_RW")) g_gemv_rw = atoi(e);
-        if (const char* e = getenv("MODELATOR_GEMV_RWV")) g_gemv_rwv = atoi(e);
-        if (const char* e = getenv("MODELATOR_GEMV_RWV_NT")) sscanf(e, "%d,%d", &g_gemv_rwv_nt, &g_gemv_rwv_nt4);
-        if (const char* e = getenv("MODELATOR_GEMV_RWV_MAX")) g_gemv_rwv_max = atoi(e);
-        if (const char* e = getenv("MODELATOR_GEMVX")) sscanf(e, "%d,%d,%d", &g_gemvx, &g_gemvx_nt0, &g_gemvx_nt1);
-        if (const char* e = getenv("MODELATOR_GEMV_RW8")) sscanf(e, "%d,%d", &g_gemv_rw8_lo, &g_gemv_rw8_hi);
-        const char* g2 = getenv("MODELATOR_GDNV2");
+        if (const char* e = getenv("WHIZZFER_GEMV_RW")) g_gemv_rw = atoi(e);
+        if (const char* e = getenv("WHIZZFER_GEMV_RWV")) g_gemv_rwv = atoi(e);
+        if (const char* e = getenv("WHIZZFER_GEMV_RWV_NT")) sscanf(e, "%d,%d", &g_gemv_rwv_nt, &g_gemv_rwv_nt4);
+        if (const char* e = getenv("WHIZZFER_GEMV_RWV_MAX")) g_gemv_rwv_max = atoi(e);
+        if (const char* e = getenv("WHIZZFER_GEMVX")) sscanf(e, "%d,%d,%d", &g_gemvx, &g_gemvx_nt0, &g_gemvx_nt1);
+        if (const char* e = getenv("WHIZZFER_GEMV_RW8")) sscanf(e, "%d,%d", &g_gemv_rw8_lo, &g_gemv_rw8_hi);
+        const char* g2 = getenv("WHIZZFER_GDNV2");
         g_gdnv2 = !(g2 && g2[0] == '0');
-        if (const char* e = getenv("MODELATOR_GDNV3")) g_gdnv3 = e[0] != '0';
-        if (const char* e = getenv("MODELATOR_GDNCD")) g_gdncd = e[0] != '0';
-        const char* pf = getenv("MODELATOR_PF_MB");
+        if (const char* e = getenv("WHIZZFER_GDNV3")) g_gdnv3 = e[0] != '0';
+        if (const char* e = getenv("WHIZZFER_GDNCD")) g_gdncd = e[0] != '0';
+        const char* pf = getenv("WHIZZFER_PF_MB");
         if (pf) g_pf_mb = std::max(0, atoi(pf));
-        const char* pfv = getenv("MODELATOR_PF_MB_V");
+        const char* pfv = getenv("WHIZZFER_PF_MB_V");
         if (pfv) g_pf_mb_v = std::max(0, atoi(pfv));
-        const char* bp = getenv("MODELATOR_BPF");
+        const char* bp = getenv("WHIZZFER_BPF");
         if (bp) g_bpf = bp[0] != '0';
-        const char* bpv = getenv("MODELATOR_BPF_V");
+        const char* bpv = getenv("WHIZZFER_BPF_V");
         if (bpv) g_bpf_v = bpv[0] != '0';
-        if (const char* e = getenv("MODELATOR_BPF_MB")) g_bpf_mb = std::max(1, atoi(e));
-        if (const char* e = getenv("MODELATOR_BPF_SEL")) g_bpf_sel = atoi(e);
-        if (const char* e = getenv("MODELATOR_BPF_RATE")) g_bpf_rate = std::max(0, atoi(e));
-        if (const char* e = getenv("MODELATOR_BPF_BLOCKS")) {
+        if (const char* e = getenv("WHIZZFER_BPF_MB")) g_bpf_mb = std::max(1, atoi(e));
+        if (const char* e = getenv("WHIZZFER_BPF_SEL")) g_bpf_sel = atoi(e);
+        if (const char* e = getenv("WHIZZFER_BPF_RATE")) g_bpf_rate = std::max(0, atoi(e));
+        if (const char* e = getenv("WHIZZFER_BPF_BLOCKS")) {
             int a = g_bpf_blocks, b = g_bpf_blocks_v;
             if (sscanf(e, "%d,%d", &a, &b) == 1) b = g_bpf_blocks_v;
             g_bpf_blocks = std::min(64, std::max(1, a));
             g_bpf_blocks_v = std::min(64, std::max(1, b));
         }
-        const char* tf = getenv("MODELATOR_TOKFAST");
+        const char* tf = getenv("WHIZZFER_TOKFAST");
         if (tf && tf[0] == '0')
             for (int dv : {cfg.dev1, cfg.dev0}) {
                 const int z = 0;
                 CK(cudaSetDevice(dv));
                 CK(cudaMemcpyToSymbol(d_tok_fast, &z, sizeof(int)));
             }
-        if (cfg.verbose && (e || h)) fprintf(stderr, "[modelator] hc prefetch %s, programmatic dependent launch %s\n",
+        if (cfg.verbose && (e || h)) fprintf(stderr, "[whizzfer] hc prefetch %s, programmatic dependent launch %s\n",
                                              g_hcpf ? "on" : "off", g_pdl ? "on" : "off");
     }
     if (split < 0) {
@@ -993,7 +993,7 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
                                      "; try kv8 + pool16, a smaller prefill chunk, no MTP head, or a smaller context)");
     }
     if (cfg.verbose)
-        fprintf(stderr, "[modelator] free VRAM dev0 %.2f GiB dev1 %.2f GiB; experts per layer %.1f MiB; layers 0-%d experts on dev0, %d-39 on dev1\n",
+        fprintf(stderr, "[whizzfer] free VRAM dev0 %.2f GiB dev1 %.2f GiB; experts per layer %.1f MiB; layers 0-%d experts on dev0, %d-39 on dev1\n",
                 free0 / 1073741824.0, free1 / 1073741824.0, exp_bytes / 1048576.0, split - 1, split);
 
     L.resize(n_layer);
@@ -1083,7 +1083,7 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
     }
     auto t1 = std::chrono::steady_clock::now();
     if (cfg.verbose)
-        fprintf(stderr, "[modelator] loaded in %.1f s: dev0 %.2f GiB weights, dev1 %.2f GiB weights, ctx %d\n",
+        fprintf(stderr, "[whizzfer] loaded in %.1f s: dev0 %.2f GiB weights, dev1 %.2f GiB weights, ctx %d\n",
                 std::chrono::duration<double>(t1 - t0).count(), bytes_dev[0] / 1073741824.0, bytes_dev[1] / 1073741824.0,
                 cfg.max_ctx);
 }
@@ -1174,8 +1174,8 @@ Engine::Impl::~Impl() {
 }
 
 void Engine::Impl::init_rtab() {
-    const char* rec = getenv("MODELATOR_ROUTE_REC");
-    const char* play = getenv("MODELATOR_ROUTE_PLAY");
+    const char* rec = getenv("WHIZZFER_ROUTE_REC");
+    const char* play = getenv("WHIZZFER_ROUTE_PLAY");
     if (!(rec && *rec) && !(play && *play)) return;
     CK(cudaSetDevice(cfg.dev0));
     const size_t n = (size_t)RTAB_NPOS * n_layer;
@@ -1183,15 +1183,15 @@ void Engine::Impl::init_rtab() {
     if (play && *play) {
         std::vector<MoeRoute> h(n);
         FILE* f = fopen(play, "rb");
-        if (!f || fread(h.data(), sizeof(MoeRoute), n, f) != n) throw std::runtime_error("MODELATOR_ROUTE_PLAY: cannot read the table");
+        if (!f || fread(h.data(), sizeof(MoeRoute), n, f) != n) throw std::runtime_error("WHIZZFER_ROUTE_PLAY: cannot read the table");
         fclose(f);
         CK(cudaMemcpy(rtab, h.data(), n * sizeof(MoeRoute), cudaMemcpyHostToDevice));
         rtab_mode = 2;
-        fprintf(stderr, "[modelator] TIMING ABLATION: routes replayed from %s\n", play);
+        fprintf(stderr, "[whizzfer] TIMING ABLATION: routes replayed from %s\n", play);
     } else {
         rtab_mode = 1;
         rtab_path = rec;
-        fprintf(stderr, "[modelator] routes recorded to %s at exit\n", rec);
+        fprintf(stderr, "[whizzfer] routes recorded to %s at exit\n", rec);
     }
 }
 
@@ -1656,7 +1656,7 @@ static void graph_census(const char* what, cudaGraph_t g) {
         else ++no;
     }
     cudaGetLastError();
-    fprintf(stderr, "[modelator] %s graph: %zu nodes: %d kernels (%d look-ahead prefetch), %d copies/memsets, %d other\n",
+    fprintf(stderr, "[whizzfer] %s graph: %zu nodes: %d kernels (%d look-ahead prefetch), %d copies/memsets, %d other\n",
             what, nn, nk, nb, nc, no);
 }
 
@@ -2057,7 +2057,7 @@ static void hc_mix_b(cudaStream_t st, const DT& norm, const DT& down, const DT& 
                      Engine::Impl::PB& pb) {
     const int rows = (int)down.ne[1];
     k_rstd_b<<<T, 128, 0, st>>>(res, eps, pb.rstd);
-    if (getenv("MODELATOR_DP4A") == nullptr) {  // tensor cores: quantize xn once, two GEMMs, then the mix
+    if (getenv("WHIZZFER_DP4A") == nullptr) {  // tensor cores: quantize xn once, two GEMMs, then the mix
         k_hc_xn_b<<<dim3(HCD / 32 / 8, T), 256, 0, st>>>(res, norm.f(), pb.rstd, pb.xnq);
         mmq<HCD, 64, TD>(st, seg1(down), T, pb.xnq, OutStoreB{pb.lo_raw, rows});
         k_hc_lo_b<<<T, 256, 0, st>>>(pb.lo_raw, rows, pb.lo, pb.loq);
@@ -2162,7 +2162,7 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
                     }
                 }
                 mark("p_qsa_select");
-                l_attn_prefill(T, getenv("MODELATOR_ATTN2") != nullptr, pb.qatt, kvl, pb.qkv, pos0, pb.sel,
+                l_attn_prefill(T, getenv("WHIZZFER_ATTN2") != nullptr, pb.qatt, kvl, pb.qkv, pos0, pb.sel,
                                any_sel ? pb.nsel : nullptr, pb.att);
                 mark("p_attn_kernel");
             }
@@ -2597,13 +2597,13 @@ void Engine::Impl::load_hot() {
     CK(cudaDeviceSynchronize());
     size_t free0 = 0, tot0 = 0;
     CK(cudaMemGetInfo(&free0, &tot0));
-    const char* me = getenv("MODELATOR_HOT_MARGIN_MB");  // what dev0 keeps free (default 640 MiB)
+    const char* me = getenv("WHIZZFER_HOT_MARGIN_MB");  // what dev0 keeps free (default 640 MiB)
     const size_t margin = (size_t)(me ? atoi(me) : 640) << 20;
     const size_t avail = free0 > margin ? free0 - margin : 0;
     const size_t budget = std::min(avail, (size_t)cfg.hot_mb << 20);
     int l1 = -1;
     for (int il = 0; il < n_layer; ++il) if (L[il].moe_dev == 1) { l1 = il; break; }
-    if (l1 < 0) { fprintf(stderr, "[modelator] hot experts: no layer on dev1\n"); return; }
+    if (l1 < 0) { fprintf(stderr, "[whizzfer] hot experts: no layer on dev1\n"); return; }
     const size_t eb = L[l1].gate_e.estride + L[l1].up_e.estride + L[l1].down_e.estride;
     const int max_n = (int)(budget / eb);
     FILE* f = fopen(cfg.hot_path.c_str(), "rb");
@@ -2621,7 +2621,7 @@ void Engine::Impl::load_hot() {
     }
     fclose(f);
     if (cfg.verbose)
-        fprintf(stderr, "[modelator] hot experts: dev0 free %.0f MiB after all buffers, budget %.0f MiB -> %d experts (%.1f MiB each)\n",
+        fprintf(stderr, "[whizzfer] hot experts: dev0 free %.0f MiB after all buffers, budget %.0f MiB -> %d experts (%.1f MiB each)\n",
                 free0 / 1048576.0, budget / 1048576.0, n, eb / 1048576.0);
     if (n == 0) return;
     std::vector<int> hm((size_t)n_layer * NEXP, -1);
@@ -2657,7 +2657,7 @@ void Engine::Impl::load_hot() {
     for (int il = 0; il < n_layer; ++il)
         if (L[il].n_hot) { L[il].hmap0 = h0 + (size_t)il * NEXP; L[il].hmap1 = h1 + (size_t)il * NEXP; }
     if (cfg.verbose) {
-        fprintf(stderr, "[modelator] hot experts per dev1 layer:");
+        fprintf(stderr, "[whizzfer] hot experts per dev1 layer:");
         for (int il = 0; il < n_layer; ++il) if (L[il].moe_dev == 1) fprintf(stderr, " %d", L[il].n_hot);
         fprintf(stderr, "\n");
     }
@@ -2950,14 +2950,14 @@ void Engine::Impl::load_mtp() {
         dmap = (int*)dmalloc(ids.size() * 4);
         CK(cudaMemcpy(dmap, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
         if (cfg.verbose)
-            fprintf(stderr, "[modelator] draft vocabulary: %d ids from %s (end tokens left out)\n", draft_vocab,
+            fprintf(stderr, "[whizzfer] draft vocabulary: %d ids from %s (end tokens left out)\n", draft_vocab,
                     cfg.draft_ids.empty() ? "the first ids" : cfg.draft_ids.c_str());
     }
     mtp_on = true;
 }
 
 // the draft rows' head: a Q4_0 copy of the LM head's first draft_vocab rows (g_dhead). Made once every buffer (prefill's
-// included) exists, and only if the main GPU then keeps the hot experts' margin free (MODELATOR_HOT_MARGIN_MB, 640 MiB)
+// included) exists, and only if the main GPU then keeps the hot experts' margin free (WHIZZFER_HOT_MARGIN_MB, 640 MiB)
 void Engine::Impl::make_dhead() {
     if (!g_dhead || !mtp_on || output.type != T_Q6_K || output.ne[0] != NE) return;
     if (!pb_ready) alloc_prefill();
@@ -2965,11 +2965,11 @@ void Engine::Impl::make_dhead() {
     CK(cudaDeviceSynchronize());
     size_t free0 = 0, tot0 = 0;
     CK(cudaMemGetInfo(&free0, &tot0));
-    const char* me = getenv("MODELATOR_HOT_MARGIN_MB");
+    const char* me = getenv("WHIZZFER_HOT_MARGIN_MB");
     const size_t margin = (size_t)(me ? atoi(me) : 640) << 20;
     const size_t rb = (size_t)NE / 32 * 18, need = rb * draft_vocab;
     if (free0 < need + margin) {
-        if (cfg.verbose) fprintf(stderr, "[modelator] draft head: no room for the Q4_0 copy (%.0f MiB free); drafts use the LM head\n",
+        if (cfg.verbose) fprintf(stderr, "[whizzfer] draft head: no room for the Q4_0 copy (%.0f MiB free); drafts use the LM head\n",
                                  free0 / 1048576.0);
         return;
     }
@@ -2979,11 +2979,11 @@ void Engine::Impl::make_dhead() {
     CK(cudaDeviceSynchronize());
     dhead.d = (const uint8_t*)d; dhead.type = T_Q4_0; dhead.ne[0] = NE; dhead.ne[1] = draft_vocab; dhead.row_bytes = (int)rb;
     bytes_dev[0] += need;
-    if (cfg.verbose) fprintf(stderr, "[modelator] draft head: Q4_0 copy of %d LM head rows (%.0f MB)\n", draft_vocab, need / 1e6);
+    if (cfg.verbose) fprintf(stderr, "[whizzfer] draft head: Q4_0 copy of %d LM head rows (%.0f MB)\n", draft_vocab, need / 1e6);
 }
 
 // the sketched draft head (g_dsketch), unless the Q4_0 copy was made: 260 bytes a draft row (sign bits + mean |w|) plus
-// the coarse logits, made only if the main GPU keeps MODELATOR_DSKETCH_MARGIN_MB (96 MiB) free after it
+// the coarse logits, made only if the main GPU keeps WHIZZFER_DSKETCH_MARGIN_MB (96 MiB) free after it
 // LM head on both cards: copy rows [r0, n_vocab) to dev1, check that dev1 scores them bit for bit as dev0 does (decode
 // and verify GEMVs) and that k_lms_topk returns the exact top LMS_K keys; any difference leaves it off
 void Engine::Impl::setup_lms() {
@@ -2991,13 +2991,13 @@ void Engine::Impl::setup_lms() {
     const int r0 = std::min(g_lms, n_vocab - 4096), n1 = n_vocab - r0, rb = output.row_bytes;
     const size_t wb = (size_t)n1 * rb, need = wb + (size_t)NTV * n1 * 4 + (size_t)NTV * NE * 2 + (8u << 20);
     size_t margin = 128u << 20;
-    if (const char* m = getenv("MODELATOR_LMS_MARGIN_MB")) margin = (size_t)atoi(m) << 20;
+    if (const char* m = getenv("WHIZZFER_LMS_MARGIN_MB")) margin = (size_t)atoi(m) << 20;
     CK(cudaSetDevice(cfg.dev1));
     size_t fr = 0, tot = 0;
     CK(cudaMemGetInfo(&fr, &tot));
     if (fr < need + margin) {
         CK(cudaSetDevice(cfg.dev0));
-        if (cfg.verbose) fprintf(stderr, "[modelator] LM head on both cards: no room on dev1 (%.0f MiB free)\n", fr / 1048576.0);
+        if (cfg.verbose) fprintf(stderr, "[whizzfer] LM head on both cards: no room on dev1 (%.0f MiB free)\n", fr / 1048576.0);
         return;
     }
     lms_w = (uint8_t*)dmalloc(wb);
@@ -3070,13 +3070,13 @@ void Engine::Impl::setup_lms() {
     memset(lms_slot, 0, sizeof(XchSlotV));
     CK(cudaFree(x0.q)); CK(cudaFree(x0.d)); CK(cudaFree(x0.s)); CK(cudaFree(y0));
     if (bad || keybad) {
-        fprintf(stderr, "[modelator] LM head on both cards: OFF, the second card differs (%zu token rows, %zu keys)\n", bad, keybad);
+        fprintf(stderr, "[whizzfer] LM head on both cards: OFF, the second card differs (%zu token rows, %zu keys)\n", bad, keybad);
         lms_r0 = 0;
         return;
     }
     lms_now = true;
     if (cfg.verbose)
-        fprintf(stderr, "[modelator] LM head on both cards: rows 0-%d here, %d-%d on dev1 (%.0f MB, bit-identical, top %d keys)\n",
+        fprintf(stderr, "[whizzfer] LM head on both cards: rows 0-%d here, %d-%d on dev1 (%.0f MB, bit-identical, top %d keys)\n",
                 r0 - 1, r0, n_vocab - 1, wb / 1e6, LMS_K);
 }
 
@@ -3088,13 +3088,13 @@ void Engine::Impl::make_dsketch() {
     CK(cudaDeviceSynchronize());
     size_t free0 = 0, tot0 = 0;
     CK(cudaMemGetInfo(&free0, &tot0));
-    const char* me = getenv("MODELATOR_DSKETCH_MARGIN_MB");
+    const char* me = getenv("WHIZZFER_DSKETCH_MARGIN_MB");
     const size_t margin = (size_t)(me ? atoi(me) : 96) << 20;
     const int srows = full ? n_vocab : draft_vocab;  // full: every row in token order, the draft rows through dmap
     const size_t need = (size_t)srows * (NE / 8 + 4) + (dr ? (size_t)draft_vocab * 4 + 64 : 0) +
                         (full ? 64 + (g_lsk_probe ? (size_t)NTV * n_vocab * 4 + 64 + LSK_NST * 8 : 0) : 0);
     if (free0 < need + margin) {
-        fprintf(stderr, "[modelator] %s: no room for the sketch (%.0f MiB free)\n", full ? "LM head" : "draft head",
+        fprintf(stderr, "[whizzfer] %s: no room for the sketch (%.0f MiB free)\n", full ? "LM head" : "draft head",
                 free0 / 1048576.0);
         return;
     }
@@ -3126,10 +3126,10 @@ void Engine::Impl::make_dsketch() {
     }
     bytes_dev[0] += need;
     if (cfg.verbose && dr)
-        fprintf(stderr, "[modelator] draft head: 1-bit sketch of %d LM head rows, exact rows within %.1f of its maximum\n",
+        fprintf(stderr, "[whizzfer] draft head: 1-bit sketch of %d LM head rows, exact rows within %.1f of its maximum\n",
                 draft_vocab, g_dsk_delta);
     if (full)
-        fprintf(stderr, "[modelator] LM head: 1-bit sketch of all %d rows (%.0f MB); %s\n", n_vocab, need / 1e6,
+        fprintf(stderr, "[whizzfer] LM head: 1-bit sketch of all %d rows (%.0f MB); %s\n", n_vocab, need / 1e6,
                 g_lsk_probe ? "PROBE (the exact head decides)" : "greedy argmax over the rows within the delta (NOT exact)");
 }
 
@@ -3197,7 +3197,7 @@ void Engine::Impl::build_pf() {
         }
     }
     if (cfg.verbose)
-        fprintf(stderr, "[modelator] L2 prefetch during the dev1 wait: up to %d MB of the next layer (verify passes: %d MB)\n",
+        fprintf(stderr, "[whizzfer] L2 prefetch during the dev1 wait: up to %d MB of the next layer (verify passes: %d MB)\n",
                 g_pf_mb, g_pf_mb_v);
 }
 void Engine::Impl::build_bpf() {
@@ -3234,7 +3234,7 @@ void Engine::Impl::build_bpf() {
         else fill(bpf_c[il], {&out_hc_down, &out_hc_up, &output}, CAP);
     }
     if (cfg.verbose)
-        fprintf(stderr, "[modelator] look-ahead L2 prefetch (copy engine, %d MB, points %d):%s%s\n", g_bpf_mb, g_bpf_sel,
+        fprintf(stderr, "[whizzfer] look-ahead L2 prefetch (copy engine, %d MB, points %d):%s%s\n", g_bpf_mb, g_bpf_sel,
                 g_bpf ? " plain steps" : "", g_bpf_v ? " verify passes" : "");
 }
 
@@ -4490,7 +4490,7 @@ void Engine::spec_begin(int next) {
     p.spec_passes = p.spec_verified = p.spec_rows = 0;
     memset(p.spec_hist, 0, sizeof(p.spec_hist));
     if (!p.spec_dump)
-        if (const char* e = getenv("MODELATOR_SPEC_DUMP")) p.spec_dump = fopen(e, "a");
+        if (const char* e = getenv("WHIZZFER_SPEC_DUMP")) p.spec_dump = fopen(e, "a");
     if (p.spec_dump) { fprintf(p.spec_dump, "# begin\n"); fflush(p.spec_dump); }
 }
 int Engine::spec_step(int* out) {

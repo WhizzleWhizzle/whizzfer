@@ -1,4 +1,4 @@
-"""Compare modelator dumps with the NumPy reference.
+"""Compare whizzfer dumps with the NumPy reference.
 
 python compare.py ref.npz logits.bin [layers.bin POS]
 """

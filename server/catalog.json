@@ -1,11 +1,11 @@
 {
-  "_doc": "Models modelator can serve (server/catalog.py). Only tested entries. memory: estimates for the fit check (MiB unless noted): weights_mb is split over the GPUs (second_gpu_weights_mb on the second, the rest on the main GPU), main_fixed_mb / second_fixed_mb are buffers, kv_bytes_per_token is on the main GPU, ram_mb is host RAM.",
+  "_doc": "Models whizzfer can serve (server/catalog.py). Only tested entries. memory: estimates for the fit check (MiB unless noted): weights_mb is split over the GPUs (second_gpu_weights_mb on the second, the rest on the main GPU), main_fixed_mb / second_fixed_mb are buffers, kv_bytes_per_token is on the main GPU, ram_mb is host RAM.",
   "engines": {
-    "qwen4": {"label": "Modelator Qwen4 MoE", "script": "serve.py", "available": true, "ctx_key": "ctx",
+    "qwen4": {"label": "Whizzfer Qwen4 MoE", "script": "serve.py", "available": true, "ctx_key": "ctx",
               "legacy_model_id": "qwen4-35b-a3b"},
-    "m5": {"label": "Modelator Mistral 5", "script": "serve_m5.py", "available": true, "ctx_key": "m5_ctx",
+    "m5": {"label": "Whizzfer Mistral 5", "script": "serve_m5.py", "available": true, "ctx_key": "m5_ctx",
            "legacy_model_id": "mistral5-nano"},
-    "mg": {"label": "Modelator Muse Glimmer 1.5", "script": "serve_mg.py", "available": true, "ctx_key": "mg_ctx",
+    "mg": {"label": "Whizzfer Muse Glimmer 1.5", "script": "serve_mg.py", "available": true, "ctx_key": "mg_ctx",
            "legacy_model_id": "muse-glimmer-1.5-30b"},
     "llamacpp": {"label": "llama.cpp", "script": null, "available": false, "ctx_key": "ctx",
                  "reason": "Not built yet: reserved for generic GGUF models."}

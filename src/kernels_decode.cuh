@@ -810,7 +810,7 @@ __global__ void __launch_bounds__(256) k_gemvq(Segs segs, int rows_total, Q8 in,
 
 // k_gemvq with RW rows a warp (K >= 1024): each row gets the same work as in k_gemvq (lane l dots items l, l + 32, ..
 // in that order, then the same warp sum), so the results are bit-identical; a warp keeps RW rows' loads in flight and
-// fewer blocks load the input vector. MODELATOR_GEMV_RW.
+// fewer blocks load the input vector. WHIZZFER_GEMV_RW.
 template <int K, int RW, int T0, int T1, int T2, class Out>
 __global__ void __launch_bounds__(256) k_gemvq_rw(Segs segs, int rows_total, Q8 in, Out out) {
     pdl_trigger();
@@ -1399,7 +1399,7 @@ __global__ void __launch_bounds__(128) k_router2(const W* Wr, const W* Wsg, cons
 
 // expert gate/up over a pre-quantized x; 32 rows per block (8 warps x 4 rows); h quantized per block.
 // grid (16, n_exp). e < n_routed: routed (TR), e == n_routed: shared (TS). h block index: e*16 + blockIdx.x
-// token-fastest block order in the per-token expert kernels of multi-token passes (MODELATOR_TOKFAST=0: grid order)
+// token-fastest block order in the per-token expert kernels of multi-token passes (WHIZZFER_TOKFAST=0: grid order)
 __device__ int d_tok_fast = 1;
 template <int TR, int TS>
 __global__ void __launch_bounds__(256) k_moe_gateup2(const uint8_t* gate_r, const uint8_t* up_r, int rb_r,

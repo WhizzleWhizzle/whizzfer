@@ -35,9 +35,9 @@ static unsigned long long perf_core_mask() {
 }
 
 void tune_process_for_latency(bool verbose) {
-    // MODELATOR_CPU_MASK (hex) overrides the automatic performance-core mask
+    // WHIZZFER_CPU_MASK (hex) overrides the automatic performance-core mask
     unsigned long long mask = perf_core_mask();
-    if (const char* m = getenv("MODELATOR_CPU_MASK")) mask = strtoull(m, nullptr, 16);
+    if (const char* m = getenv("WHIZZFER_CPU_MASK")) mask = strtoull(m, nullptr, 16);
     HANDLE proc = GetCurrentProcess();
     DWORD_PTR pm = 0, sm = 0;
     GetProcessAffinityMask(proc, &pm, &sm);
@@ -48,7 +48,7 @@ void tune_process_for_latency(bool verbose) {
     pt.StateMask = 0;  // opt out
     SetProcessInformation(proc, ProcessPowerThrottling, &pt, sizeof(pt));
     SetPriorityClass(proc, ABOVE_NORMAL_PRIORITY_CLASS);
-    if (verbose) fprintf(stderr, "[modelator] host pinned to cpu mask 0x%llx, power throttling off\n", (unsigned long long)(mask & sm));
+    if (verbose) fprintf(stderr, "[whizzfer] host pinned to cpu mask 0x%llx, power throttling off\n", (unsigned long long)(mask & sm));
 }
 
 // Read [offset, offset+n) of a file into newly allocated private memory (sequential, large reads).
@@ -68,7 +68,7 @@ void* read_file_region(const char* path, unsigned long long offset, size_t n, bo
         done += got;
     }
     CloseHandle(f);
-    if (verbose) fprintf(stderr, "[modelator] loaded %.2f GB of %s into RAM\n", n / 1e9, path);
+    if (verbose) fprintf(stderr, "[whizzfer] loaded %.2f GB of %s into RAM\n", n / 1e9, path);
     return buf;
 }
 
@@ -130,14 +130,14 @@ static size_t available_ram_bytes() {
 
 void tune_process_for_latency(bool verbose) {
     unsigned long long mask = perf_core_mask();
-    if (const char* m = getenv("MODELATOR_CPU_MASK")) mask = strtoull(m, nullptr, 16);
+    if (const char* m = getenv("WHIZZFER_CPU_MASK")) mask = strtoull(m, nullptr, 16);
     if (mask) {
         cpu_set_t cs;
         CPU_ZERO(&cs);
         for (int i = 0; i < 64; ++i)
             if ((mask >> i) & 1ull) CPU_SET(i, &cs);
         if (sched_setaffinity(0, sizeof cs, &cs) == 0 && verbose)
-            fprintf(stderr, "[modelator] host pinned to cpu mask 0x%llx\n", mask);
+            fprintf(stderr, "[whizzfer] host pinned to cpu mask 0x%llx\n", mask);
     }
     // Best-effort nice bump (requires CAP_SYS_NICE for negative nice, ignored cleanly if unprivileged)
     (void)setpriority(PRIO_PROCESS, 0, -5);
@@ -150,7 +150,7 @@ void* read_file_region(const char* path, unsigned long long offset, size_t n, bo
     const size_t reserve = 1024ull << 20;  // keep at least 1 GiB headroom for OS + CUDA
     if (avail > 0 && n + reserve > avail) {
         if (verbose)
-            fprintf(stderr, "[modelator] skipping RAM copy of %s (need %.2f GB, only %.2f GB MemAvailable)\n",
+            fprintf(stderr, "[whizzfer] skipping RAM copy of %s (need %.2f GB, only %.2f GB MemAvailable)\n",
                     path, n / 1e9, avail / 1e9);
         return nullptr;
     }
@@ -169,7 +169,7 @@ void* read_file_region(const char* path, unsigned long long offset, size_t n, bo
         done += (size_t)got;
     }
     close(fd);
-    if (verbose) fprintf(stderr, "[modelator] loaded %.2f GB of %s into RAM\n", n / 1e9, path);
+    if (verbose) fprintf(stderr, "[whizzfer] loaded %.2f GB of %s into RAM\n", n / 1e9, path);
     return buf;
 }
 

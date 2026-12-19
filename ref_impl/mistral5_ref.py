@@ -36,7 +36,7 @@ and the output head stay at full precision. --bf16 also rounds to bf16 where vLL
 With quantization on, results depend on summation order (a different prefill split, or --no-fast): MXFP8 rounding
 turns float32 noise into whole fp8 steps and router near-ties flip. Exact comparisons need --no-quant.
 
-Usage (model folder: --model-dir or MODELATOR_M5_DIR):
+Usage (model folder: --model-dir or WHIZZFER_M5_DIR):
   python mistral5_ref.py --chat "What is the capital of France?" --effort low --gen 16
   python mistral5_ref.py --text "The quick brown fox" --gen 8 --mtp
   python mistral5_ref.py --tokens 1,1784,3263 --dump out.npz --all-logits
@@ -313,7 +313,7 @@ class Model:
         self.fast = fast and K5 is not None
         global FAST_Q
         FAST_Q = self.fast
-        self.cache_dir = os.environ.get("MODELATOR_M5_CACHE") or os.path.join(d, "ref_cache")
+        self.cache_dir = os.environ.get("WHIZZFER_M5_CACHE") or os.path.join(d, "ref_cache")
         self._codes = {}
         self.p = json.load(open(os.path.join(d, "params.json"), encoding="utf-8"))
         self.W = Weights(d)
@@ -709,8 +709,8 @@ def main():
     for stream in (sys.stdout, sys.stderr):  # token text can be any Unicode; a cp1252 console must not crash the run
         stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--model-dir", default=os.environ.get("MODELATOR_M5_DIR"),
-                    help="folder with params.json, tekken.json and the consolidated shards (or MODELATOR_M5_DIR)")
+    ap.add_argument("--model-dir", default=os.environ.get("WHIZZFER_M5_DIR"),
+                    help="folder with params.json, tekken.json and the consolidated shards (or WHIZZFER_M5_DIR)")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--tokens", help="comma-separated token ids")
     src.add_argument("--text", help="raw text (BOS is prepended)")
@@ -736,7 +736,7 @@ def main():
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
     if not a.model_dir:
-        ap.error("give --model-dir or set MODELATOR_M5_DIR")
+        ap.error("give --model-dir or set WHIZZFER_M5_DIR")
     QUANT, BF16_ACT = not a.no_quant, a.bf16
     QUANT_ACT = not a.weights_only_quant
 

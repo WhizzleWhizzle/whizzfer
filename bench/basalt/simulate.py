@@ -1,9 +1,9 @@
-"""What would make modelator faster on Basalt's fixtures: offline estimates from the runs of basalt.queue.
+"""What would make whizzfer faster on Basalt's fixtures: offline estimates from the runs of basalt.queue.
 
 Usage: python bench/basalt/simulate.py RUNS_DIR      (writes RUNS_DIR/simulate.md and prints it)
 
 Reads RUNS_DIR/replies.json and results.jsonl (report.py --out) and, when present, route_{fixture}.bin with
-teacher_{fixture}.json (modelator.exe --route-dump).
+teacher_{fixture}.json (whizzfer.exe --route-dump).
 
 1. Pass cost model. From the struct runs with a fixed draft count (every pass verifies K+1 tokens and computes K draft
    rows) and the run computing 3 rows but verifying 2 tokens, fit  ms/pass = a + b * (tokens verified - 1) + d * rows.

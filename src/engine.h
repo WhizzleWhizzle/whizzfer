@@ -1,4 +1,4 @@
-// modelator: a single-stream Qwen4-35B-A3B (qwen4exp GGUF) inference engine for two NVIDIA GPUs.
+// whizzfer: a single-stream Qwen4-35B-A3B (qwen4exp GGUF) inference engine for two NVIDIA GPUs.
 #pragma once
 #include <cstdint>
 #include <memory>
@@ -115,9 +115,9 @@ public:
     // (distinct per layer and pass), out[3] bytes of one routed expert, out[4] main-GPU bytes of one pass besides routed
     // experts and drafts (attention / GDN / hc / shared experts / router / LM head), out[5] bytes of one draft row (the
     // MTP layer with 8 routed experts, the draft head), out[6] / out[7] layers whose experts are on the main / second GPU,
-    // out[8] s of main-GPU graph time (MODELATOR_HOSTGAP; else 0)
+    // out[8] s of main-GPU graph time (WHIZZFER_HOSTGAP; else 0)
     void xstat_reset();
-    // MODELATOR_LMSK=probe: prints what the sketched greedy LM head would have done since the last xstat_reset
+    // WHIZZFER_LMSK=probe: prints what the sketched greedy LM head would have done since the last xstat_reset
     void lsk_report();
     void xstat_read(double* out);
     // routing statistics: count the routed experts of every decode/verify token per layer (write: 40 lines x 256 counts)

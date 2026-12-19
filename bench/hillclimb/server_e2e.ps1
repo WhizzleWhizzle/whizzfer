@@ -8,8 +8,8 @@ param([Parameter(Mandatory = $true)][string]$Dll, [Parameter(Mandatory = $true)]
 # Exit 0, or 5 when the server did not come up / a script failed. Run it only when the GPUs are free (queue.ps1 @ps).
 $R = (Resolve-Path "$PSScriptRoot\..\..").Path
 $py = "$R\.venv\Scripts\python.exe"
-$model = $env:MODELATOR_MODEL  # shard 1 with the Dec 7 MTP head
-if (-not $model) { throw "set MODELATOR_MODEL" }
+$model = $env:WHIZZFER_MODEL  # shard 1 with the Dec 7 MTP head
+if (-not $model) { throw "set WHIZZFER_MODEL" }
 Set-Location $R
 # a previous server may still be shutting down on the port: wait until nothing listens on it (else the health check
 # below can reach the old server)

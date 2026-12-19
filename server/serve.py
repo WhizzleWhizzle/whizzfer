@@ -1,6 +1,6 @@
-"""OpenAI-compatible server for the modelator engine (single stream; greedy, or exact sampling per request).
+"""OpenAI-compatible server for the whizzfer engine (single stream; greedy, or exact sampling per request).
 
-python serve.py [--config modelator.json] [--set key=value ...] [--port 8092] [--mode confidence|draft1|draft2|off]
+python serve.py [--config whizzfer.json] [--set key=value ...] [--port 8092] [--mode confidence|draft1|draft2|off]
 Settings (paths, context, drafting, memory options, ...) come from server/settings.py: its defaults, then the config
 file, then --set / the older flags below. `python server/settings.py --markdown` lists them all.
 
@@ -66,7 +66,7 @@ class Model:
         for k in ("model", "ngram"):
             p = cfg.abspath(v[k])
             if not p or not os.path.exists(p):
-                raise RuntimeError(f"{cfg.BY_KEY[k].label} not found: {p or '(not set)'} (set '{k}' in modelator.json "
+                raise RuntimeError(f"{cfg.BY_KEY[k].label} not found: {p or '(not set)'} (set '{k}' in whizzfer.json "
                                    f"or on the UI's Setup page)")
         self.lib = L = ctypes.CDLL(dll)
         L.mdl_feed.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
@@ -210,7 +210,7 @@ class Model:
         self.started = time.time()
         self.loaded_s = None
         try:
-            _gb = float(os.environ.get("MODELATOR_SESSION_CACHE_GB") or v.get("session_cache_gb") or 10)
+            _gb = float(os.environ.get("WHIZZFER_SESSION_CACHE_GB") or v.get("session_cache_gb") or 10)
         except (TypeError, ValueError):
             _gb = 10.0
         self.session_budget_bytes = max(0, int(_gb * (1024 ** 3)))
@@ -1375,7 +1375,7 @@ def make_handler(model, chat, port, defaults):
             if temperature > 0:
                 sampling = {"temperature": temperature, "top_p": top_p, "top_k": top_k, "seed": seed}
             stream = bool(body.get("stream"))
-            # x_spans (modelator extension, streaming only): each chunk also carries its text split per token, with
+            # x_spans (whizzfer extension, streaming only): each chunk also carries its text split per token, with
             # where each token came from: "m" = the model's own token of a pass, "d" = an MTP draft the verify pass
             # accepted, "p" = plain decoding; and the verify pass number. The web UI draws its drafting view from it.
             want_spans = stream and bool(body.get("x_spans"))
@@ -1708,8 +1708,8 @@ def make_handler(model, chat, port, defaults):
 
 
 def parse_args(argv=None):
-    ap = argparse.ArgumentParser(description="modelator engine server (OpenAI-compatible, local only)")
-    ap.add_argument("--config", default=None, help="settings file (default: modelator.json in the repository root)")
+    ap = argparse.ArgumentParser(description="whizzfer engine server (OpenAI-compatible, local only)")
+    ap.add_argument("--config", default=None, help="settings file (default: whizzfer.json in the repository root)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override a setting (repeatable); see python server/settings.py --markdown")
     ap.add_argument("--settings-json", default=None, help="settings as one JSON object (used by the UI)")
@@ -1795,7 +1795,7 @@ def main():
     m.loaded_s = time.time() - t0
     port = v["engine_port"]
     srv = Server(("127.0.0.1", port), make_handler(m, chat, port, v))
-    print(f"modelator serving on http://127.0.0.1:{port}/v1 (drafting: "
+    print(f"whizzfer serving on http://127.0.0.1:{port}/v1 (drafting: "
           f"{m.mode or f'custom, up to {m.spec} drafts'}; context {m.ctx})", flush=True)
     srv.serve_forever()
 

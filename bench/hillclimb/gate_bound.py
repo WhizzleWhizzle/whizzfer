@@ -1,5 +1,5 @@
 """Perfect-gate bound: the best tok/s any draft-length rule could reach with the MTP head's drafts, if every pass ran at
-the byte floor. From runs with a fixed 7 drafts (every pass verifies 8 tokens) and MODELATOR_SPEC_HIST=1, each pass's
+the byte floor. From runs with a fixed 7 drafts (every pass verifies 8 tokens) and WHIZZFER_SPEC_HIST=1, each pass's
 accepted run a (0..7) is known; an oracle that drafts exactly a tokens commits the same a + 1 tokens (the drafts are a
 chain, so their acceptance does not depend on how many follow) at the cost F(a + 1) + a * D, F the overlapped byte floor
 of a pass verifying a + 1 tokens (floors.py) and D the floor cost of one draft row. Bound = sum(a + 1) / sum(cost).

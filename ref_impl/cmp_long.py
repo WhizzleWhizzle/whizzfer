@@ -1,4 +1,4 @@
-"""Compare modelator runs on long prompts with llama.cpp (llama_long.json from llama_oracle.py; LLAMA_LONG=path).
+"""Compare whizzfer runs on long prompts with llama.cpp (llama_long.json from llama_oracle.py; LLAMA_LONG=path).
 python cmp_long.py N final.bin gen.txt [label]"""
 import json, os, sys
 import numpy as np

@@ -1,11 +1,11 @@
-"""Every modelator setting in one place: the engine server (serve.py), the web UI (ui_server.py and its Settings page),
-the test runner (modelator.exe flags) and docs/SETTINGS.md are all generated from SETTINGS below.
+"""Every whizzfer setting in one place: the engine server (serve.py), the web UI (ui_server.py and its Settings page),
+the test runner (whizzfer.exe flags) and docs/SETTINGS.md are all generated from SETTINGS below.
 
-Values come from, in order: the defaults here, the config file (modelator.json next to the repository root, written
+Values come from, in order: the defaults here, the config file (whizzfer.json next to the repository root, written
 by the UI's Setup and Settings pages; see config.example.json), then whatever the caller overrides.
 
 python server/settings.py --markdown   prints the settings table (docs/SETTINGS.md)
-python server/settings.py --check      validates modelator.json and prints the resolved values
+python server/settings.py --check      validates whizzfer.json and prints the resolved values
 """
 import json
 import os
@@ -14,7 +14,7 @@ import sys
 from urllib.parse import urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_PATH = os.environ.get("MODELATOR_CONFIG") or os.path.join(ROOT, "modelator.json")
+CONFIG_PATH = os.environ.get("WHIZZFER_CONFIG") or os.path.join(ROOT, "whizzfer.json")
 _WIN = os.name == "nt"
 
 # how a setting takes effect
@@ -102,11 +102,11 @@ SETTINGS = [
       "Folder with tokenizer.json and chat_template.jinja from the model's original repository. Used by the server "
       "(chat template, detokenizing) and the tests (tokenizing test prompts).", apply=SERVER),
     S("engine_dll", "Engine library", "files", "path",
-      "build/modelator.dll" if _WIN else "build/libmodelator.so",
+      "build/whizzfer.dll" if _WIN else "build/libwhizzfer.so",
       "The engine shared library the server loads (relative paths are from the repository root). build.bat / build.sh builds it.",
       apply=SERVER),
     S("engine_exe", "Engine CLI", "files", "path",
-      "build/modelator.exe" if _WIN else "build/modelator",
+      "build/whizzfer.exe" if _WIN else "build/whizzfer",
       "The command-line engine used by the Tests page (same code as the shared library).", apply=SERVER),
     S("active_model", "Active model engine", "files", "choice", "qwen4",
       "Which model engine Load starts (one model fits in 24 GB VRAM at a time).",
@@ -254,10 +254,10 @@ SETTINGS = [
       advanced=True),
     S("hot_margin_mb", "Memory kept free on the main GPU for hot experts", "gpus", "int", 640,
       "With hot experts on, their copies use what the main GPU has free after all buffers minus this margin.",
-      env="MODELATOR_HOT_MARGIN_MB", lo=0, hi=8192, step=64, unit="MiB", advanced=True),
+      env="WHIZZFER_HOT_MARGIN_MB", lo=0, hi=8192, step=64, unit="MiB", advanced=True),
     S("cpu_mask", "CPU affinity mask", "gpus", "text", "",
       "Hex mask of the CPU cores the host threads run on (empty = automatic: the performance cores).",
-      env="MODELATOR_CPU_MASK", advanced=True),
+      env="WHIZZFER_CPU_MASK", advanced=True),
 
     # ---- moe
     S("dedup", "Expert de-duplication", "moe", "choice", 3,
@@ -269,7 +269,7 @@ SETTINGS = [
                                                      (3, "Verify gate/up on the second GPU only (same output)")],
       advanced=True),
     S("hot_list", "Hot expert list", "moe", "path", "",
-      "File of 'layer expert count' lines (most used first; make one with modelator.exe --route-stats and "
+      "File of 'layer expert count' lines (most used first; make one with whizzfer.exe --route-stats and "
       "bench/hot/make_hot.py). Copies of those experts of the second GPU's layers go to the main GPU. Needs a budget. "
       "Turns de-duplication 1 on.", cli="--hot", advanced=True),
     S("hot_mb", "Hot expert budget", "moe", "int", 0, "Main-GPU memory for hot expert copies (0 = none).",
@@ -278,12 +278,12 @@ SETTINGS = [
     # ---- kernels
     S("dense_attention", "Dense attention (no sparse selection)", "kernels", "bool", False,
       "Attends to every position instead of the top 512 index blocks. Slower past 2K tokens; for checking.",
-      env="MODELATOR_DENSE", advanced=True),
+      env="WHIZZFER_DENSE", advanced=True),
     S("dp4a_prefill", "Prompt reading without tensor cores", "kernels", "bool", False,
       "Uses the dp4a kernels instead of int8 mma for the prompt-reading projections. Slower; for checking.",
-      env="MODELATOR_DP4A", advanced=True),
+      env="WHIZZFER_DP4A", advanced=True),
     S("attn2_prefill", "Alternative prompt-reading attention kernel", "kernels", "bool", False,
-      "The second prefill attention kernel (one block per query row group).", env="MODELATOR_ATTN2", advanced=True),
+      "The second prefill attention kernel (one block per query row group).", env="WHIZZFER_ATTN2", advanced=True),
 
     # ---- server
     S("engine_port", "Engine API port", "server", "int", 8092,
@@ -294,7 +294,7 @@ SETTINGS = [
     S("allowed_hosts", "Names for access from other computers", "server", "text", "",
       "Further host names or addresses the UI and the API answer to (comma-separated, e.g. mypc, mypc.tail1234.ts.net"
       "), for a reverse proxy that keeps the Host header, such as tailscale serve. The servers "
-      "still listen on 127.0.0.1 only; anyone who can reach the proxy can use and reconfigure modelator. Empty = "
+      "still listen on 127.0.0.1 only; anyone who can reach the proxy can use and reconfigure whizzfer. Empty = "
       "this computer only. Applies when the UI restarts (the API: at the next load).", apply=SERVER),
     S("max_tokens", "Default reply length", "server", "int", 32768,
       "max_tokens when a request gives none (clamped to remaining context window automatically).", apply=SERVER, lo=1, hi=1048576,
@@ -410,7 +410,7 @@ def allowed_hosts(values):
 
 
 def load_config(path=None):
-    """saved values from modelator.json (missing file: {}); raises ValueError on a broken file"""
+    """saved values from whizzfer.json (missing file: {}); raises ValueError on a broken file"""
     path = path or CONFIG_PATH
     if not os.path.exists(path):
         return {}
@@ -421,12 +421,12 @@ def load_config(path=None):
     return vals
 
 
-# top-level sections of modelator.json besides "settings" (server/deployments.py owns them; kept by save_config)
+# top-level sections of whizzfer.json besides "settings" (server/deployments.py owns them; kept by save_config)
 SECTIONS = ("deployments", "installs", "api_keys", "workspace")
 
 
 def load_raw(path=None):
-    """the whole modelator.json as a dict (missing file: {}); a file of bare settings comes back as {"settings": ...}"""
+    """the whole whizzfer.json as a dict (missing file: {}); a file of bare settings comes back as {"settings": ...}"""
     path = path or CONFIG_PATH
     if not os.path.exists(path):
         return {}
@@ -450,7 +450,7 @@ def save_raw(raw, path=None):
 
 
 def save_config(values, path=None):
-    """writes the values that differ from the defaults (plus the file paths) to modelator.json's "settings"; the
+    """writes the values that differ from the defaults (plus the file paths) to whizzfer.json's "settings"; the
     file's other top-level keys (deployments, installs, api_keys, workspace) are kept"""
     path = path or CONFIG_PATH
     vals, errs = validate(values, partial=True)
@@ -522,7 +522,7 @@ def exe_knows(exe, flag):
 
 
 def cli_args(values, drafting=True):
-    """modelator.exe flags for the load-time settings (the Tests page). drafting=False: no MTP flags (the test adds
+    """whizzfer.exe flags for the load-time settings (the Tests page). drafting=False: no MTP flags (the test adds
     its own)."""
     v = dict(defaults(), **values)
     a = ["--trunk", abspath(v["model"]), "--engram", abspath(v["ngram"]), "--ctx", str(v["ctx"]),
@@ -559,15 +559,15 @@ def cli_args(values, drafting=True):
 
 
 def markdown():
-    rows = ["# modelator settings", "",
+    rows = ["# whizzfer settings", "",
             "Generated from `server/settings.py` (`python server/settings.py --markdown`). Set them on the UI's "
-            "Settings page, in `modelator.json` (`{\"settings\": {\"ctx\": 65536, ...}}`), or as `serve.py` "
+            "Settings page, in `whizzfer.json` (`{\"settings\": {\"ctx\": 65536, ...}}`), or as `serve.py` "
             "options (`--set ctx=65536`). The flag column gives the matching option of the command-line engine "
-            "(`modelator.exe`) or the environment variable the engine reads.", "",
+            "(`whizzfer.exe`) or the environment variable the engine reads.", "",
             "**Applies:** *live* = changes while the engine runs; *load* = at the next model load; *server* = UI and "
             "server settings.", ""]
     for g, title in GROUPS:
-        rows += [f"## {title}", "", "| Key | Setting | Default | Applies | modelator.exe flag / env var | Description |",
+        rows += [f"## {title}", "", "| Key | Setting | Default | Applies | whizzfer.exe flag / env var | Description |",
                  "|---|---|---|---|---|---|"]
         for s in SETTINGS:
             if s.group != g:

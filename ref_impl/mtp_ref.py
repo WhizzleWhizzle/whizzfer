@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qwen4_ref import Model, rms_norm, dequantize  # noqa: E402
 
 from qwen4_ref import _cfg, _v  # noqa: E402
-TOK_DIR = _cfg.abspath(_v["tokenizer"])  # modelator.json
+TOK_DIR = _cfg.abspath(_v["tokenizer"])  # whizzfer.json
 
 QUESTION = "Why is the sky blue during the day but red and orange at sunset? Explain it simply."
 ANSWER = (

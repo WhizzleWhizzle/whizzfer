@@ -226,7 +226,7 @@ function cardSvg(x) {
   for (let gx = 0; gx <= W; gx += 24) g += `<line x1="${gx}" x2="${gx}" y1="0" y2="${H}" stroke="${C.grid}" stroke-width="1"/>`;
   for (let gy = 0; gy <= H; gy += 24) g += `<line x1="0" x2="${W}" y1="${gy}" y2="${gy}" stroke="${C.grid}" stroke-width="1"/>`;
   const lbl = (x0, y0, t, fill = C.ink3, anchor = "start") => `<text x="${x0}" y="${y0}" font-family="${mono}" font-size="13" letter-spacing="1.6" fill="${fill}" text-anchor="${anchor}">${e(t.toUpperCase())}</text>`;
-  g += lbl(56, 64, "modelator · run card") + lbl(W - 56, 64, x.date, C.ink3, "end");
+  g += lbl(56, 64, "whizzfer · run card") + lbl(W - 56, 64, x.date, C.ink3, "end");
   g += `<text x="56" y="112" font-family="${sans}" font-size="34" font-weight="700" fill="${C.ink}">${e(x.model)} <tspan fill="${C.ink3}" font-weight="500">on ${e(x.gpus)}</tspan></text>`;
   g += lbl(56, 178, x.temperature === 0 ? "generation · greedy" : `generation · temp ${fmt(x.temperature, 2)}`);
   g += `<text x="52" y="282" font-family="${sans}" font-size="120" font-weight="700" fill="${C.live}" letter-spacing="-4">${e(fmt(x.tps, 1))}<tspan dx="16" font-size="30" font-weight="500" fill="${C.ink2}" letter-spacing="0">tok/s</tspan></text>`;
@@ -274,7 +274,7 @@ function cardSvg(x) {
   g += `<line x1="56" x2="${W - 56}" y1="604" y2="604" stroke="${C.line}"/>`;
   const v = x.verified.slice(0, 3).map((r) => `${r.name} ${r.val} ${r.sub.split(" ·")[0]}`).join("   ·   ");
   g += `<text x="56" y="630" font-family="${mono}" font-size="12.5" fill="${x.verified.length ? C.ok : C.ink3}">${e(v || "exactness not measured on this machine yet")}</text>`;
-  g += `<text x="56" y="652" font-family="${mono}" font-size="13" fill="${C.ink3}">${e(x.repo ? x.repo.replace(/^https:\/\//, "") : "modelator")}${x.commit ? " @ " + e(x.commit) : ""}</text>`;
+  g += `<text x="56" y="652" font-family="${mono}" font-size="13" fill="${C.ink3}">${e(x.repo ? x.repo.replace(/^https:\/\//, "") : "whizzfer")}${x.commit ? " @ " + e(x.commit) : ""}</text>`;
   g += `<text x="${W - 56}" y="652" font-family="${mono}" font-size="13" fill="${C.ink3}" text-anchor="end">${e(x.ctx ? fmt(x.ctx) + " ctx" : "")}${x.kv8 ? " · int8 kv" : ""}</text>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${g}</svg>`;
 }
@@ -289,9 +289,9 @@ function cardMarkdown(x) {
     ["Context", `${fmt(x.ctx)}${x.kv8 ? " · int8 KV" : ""}`],
   ];
   const ver = x.verified.map((r) => `| ${r.name} | ${r.val} ${r.sub} |`).join("\n");
-  return `**modelator** · ${x.model}\n\n| | |\n|---|---|\n` + rows.map(([k, v]) => `| ${k} | ${v} |`).join("\n") +
+  return `**whizzfer** · ${x.model}\n\n| | |\n|---|---|\n` + rows.map(([k, v]) => `| ${k} | ${v} |`).join("\n") +
     (ver ? `\n\n**Exactness (measured on this machine)**\n\n| Check | Result |\n|---|---|\n${ver}` : "") +
-    `\n\n${x.repo || "modelator"}${x.commit ? ` @ ${x.commit}` : ""}\n`;
+    `\n\n${x.repo || "whizzfer"}${x.commit ? ` @ ${x.commit}` : ""}\n`;
 }
 
 // ---------------------------------------------------------------- page mount
@@ -935,7 +935,7 @@ export function mount(root, r) {
     dlg.el.querySelector("#rcPng").onclick = async () => {
       const b = await makeBlob(), a = document.createElement("a");
       a.href = URL.createObjectURL(b);
-      a.download = `modelator-run-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.png`;
+      a.download = `whizzfer-run-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.png`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     };
@@ -988,7 +988,7 @@ export function mount(root, r) {
     } else msgs.push({ role: "user", content: $("#pgInput", root).value.trim() || "Hello" });
     const payload = requestBody(msgs, Number(params.max_tokens) || 1024, false);
     const json = JSON.stringify(payload, null, 2).replace(/'/g, "'\\''");
-    const cmd = `curl ${base}/chat/completions \\\n${ep.require_api_key ? `  -H "Authorization: Bearer $MODELATOR_API_KEY" \\\n` : ""}  -H "Content-Type: application/json" \\\n  -d '${json}'`;
+    const cmd = `curl ${base}/chat/completions \\\n${ep.require_api_key ? `  -H "Authorization: Bearer $WHIZZFER_API_KEY" \\\n` : ""}  -H "Content-Type: application/json" \\\n  -d '${json}'`;
     copyText(cmd, e.currentTarget, "Copied cURL command");
   });
 

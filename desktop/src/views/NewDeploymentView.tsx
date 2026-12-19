@@ -408,7 +408,7 @@ export function NewDeploymentView(props: {
                             Start automatically
                           </Text>
                           <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
-                            Start this deployment when Modelator launches.
+                            Start this deployment when Whizzfer launches.
                           </Text>
                         </View>
                         <ToggleSwitch checked={autostart()} onChange={(v) => autostart.set(v)} />

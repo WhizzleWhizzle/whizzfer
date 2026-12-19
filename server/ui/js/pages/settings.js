@@ -101,7 +101,7 @@ export function mount(root, r) {
       : emptyState({
         icon: "key",
         title: "No API keys yet",
-        desc: "Add a key before exposing Modelator over your network or Tailscale.",
+        desc: "Add a key before exposing Whizzfer over your network or Tailscale.",
         actions: `<button type="button" class="btn primary sm" id="kAddEmpty">${icon("plus", "sm")}Add key</button>`,
         sm: true,
       });
@@ -174,7 +174,7 @@ export function mount(root, r) {
     body.innerHTML = `<div class="page-head">
         <div><h2>Network</h2><p>The endpoint listens on this computer only. To reach it from your other devices, put a private proxy such as Tailscale in front of it.</p></div>
       </div>
-      ${restartNeeded ? `<div class="banner warn">${icon("alert")}<span>Saved. Restart Modelator for port or network changes to take effect.</span></div>` : ""}
+      ${restartNeeded ? `<div class="banner warn">${icon("alert")}<span>Saved. Restart Whizzfer for port or network changes to take effect.</span></div>` : ""}
       <div class="panel">
         <div class="srow">
           <div><div class="sl">Endpoint port <span class="badge plain">Restart</span></div><div class="sd">OpenAI-compatible API for every deployment, at <span class="mono">http://127.0.0.1:${ep}/v1</span>.</div></div>
@@ -217,7 +217,7 @@ export function mount(root, r) {
     body.innerHTML = `<div class="page-head">
         <div><h2>Storage</h2><p>Where models are downloaded and how much memory parked sessions may use.</p></div>
       </div>
-      ${restartNeeded ? `<div class="banner warn">${icon("alert")}<span>Saved. Restart Modelator for changes to take effect.</span></div>` : ""}
+      ${restartNeeded ? `<div class="banner warn">${icon("alert")}<span>Saved. Restart Whizzfer for changes to take effect.</span></div>` : ""}
       <div class="panel">
         <div class="srow wide">
           <div><div class="sl">Models folder</div><div class="sd">New downloads go here. Existing folders elsewhere can be added from the Models page.${free ? ` <span class="num">${esc(free)}.</span>` : ""}</div></div>

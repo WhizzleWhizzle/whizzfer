@@ -1,4 +1,4 @@
-"""Modelator control plane, gateway and web UI server.
+"""Whizzfer control plane, gateway and web UI server.
 
 Serves two local listeners (127.0.0.1 only; reverse proxy via allowed_hosts):
   - UI & control API (default 127.0.0.1:8093): serves server/ui/ (legacy UI at /legacy/), /api/*, and /v1/*
@@ -6,7 +6,7 @@ Serves two local listeners (127.0.0.1 only; reverse proxy via allowed_hosts):
     lists serving deployments on /v1/models, and enforces API keys when workspace.require_api_key is true.
 
 Each running deployment is a child process (serve.py / serve_m5.py, or server/dev/fake_engine.py when
-MODELATOR_FAKE_ENGINES=1) listening on an internal port (workspace.engine_base_port, default 8101+).
+WHIZZFER_FAKE_ENGINES=1) listening on an internal port (workspace.engine_base_port, default 8101+).
 
 Legacy endpoints (/api/state, /api/load, /api/unload, /api/live, /api/config, /api/models/catalog, /api/models/scan,
 /api/find, /api/setup, /api/stats, /api/tests*) are kept so the existing desktop app continues to work.
@@ -52,7 +52,7 @@ VERSION = "1.2"
 QUIET = re.compile(r"steam\.exe|EpicGamesLauncher|EOSOverlayRenderer|dwm\.exe|explorer\.exe", re.I)
 WIN = os.name == "nt"
 NO_WIN = subprocess.CREATE_NO_WINDOW if WIN else 0
-FAKE = os.environ.get("MODELATOR_FAKE_ENGINES", "").strip().lower() in ("1", "true", "yes", "on")
+FAKE = os.environ.get("WHIZZFER_FAKE_ENGINES", "").strip().lower() in ("1", "true", "yes", "on")
 FAKE_SCRIPT = os.path.join(HERE, "dev", "fake_engine.py")
 
 MIME = {
@@ -213,7 +213,7 @@ def procs_ram_mb(pids):
 
 
 def system_ram():
-    fake_ram = os.environ.get("MODELATOR_FAKE_RAM_MB", "").strip()
+    fake_ram = os.environ.get("WHIZZFER_FAKE_RAM_MB", "").strip()
     if FAKE and fake_ram.isdigit():
         tot = float(fake_ram)
         return {"total_mb": tot, "free_mb": tot * 0.72}
@@ -226,7 +226,7 @@ def system_ram():
                     info[k] = float(v.strip().split()[0]) / 1024
             tot = info["MemTotal"]
             free = info.get("MemAvailable", info.get("MemFree", 0))
-            if FAKE and os.environ.get("MODELATOR_FAKE_GPUS"):
+            if FAKE and os.environ.get("WHIZZFER_FAKE_GPUS"):
                 tot = max(tot, 131072.0)
                 free = max(free, 110000.0)
             return {"total_mb": tot, "free_mb": free}
@@ -237,7 +237,7 @@ def system_ram():
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
     tot = ms.ullTotalPhys / 2 ** 20
     free = ms.ullAvailPhys / 2 ** 20
-    if FAKE and os.environ.get("MODELATOR_FAKE_GPUS"):
+    if FAKE and os.environ.get("WHIZZFER_FAKE_GPUS"):
         tot = max(tot, 131072.0)
         free = max(free, 110000.0)
     return {"total_mb": tot, "free_mb": free}
@@ -263,7 +263,7 @@ _gpu_lock = threading.Lock()
 
 
 def _fake_gpus_spec():
-    spec = os.environ.get("MODELATOR_FAKE_GPUS", "").strip()
+    spec = os.environ.get("WHIZZFER_FAKE_GPUS", "").strip()
     if spec:
         out = []
         for i, part in enumerate(spec.split(",")):
@@ -394,9 +394,9 @@ class DeploymentProc:
                    "--settings-file", sf, "--model-id", self.name]
             self._add_log(f"starting {self.engine} engine ({script}) for {self.name} on internal port {self.port}", "info")
         env = dict(os.environ, **cfg.engine_env(vals), PYTHONUNBUFFERED="1",
-                   MODELATOR_SESSION_CACHE_GB=str(self.session_cache_gb))
+                   WHIZZFER_SESSION_CACHE_GB=str(self.session_cache_gb))
         if FAKE:
-            env["MODELATOR_FAKE_ENGINES"] = "1"
+            env["WHIZZFER_FAKE_ENGINES"] = "1"
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      stdin=subprocess.DEVNULL, env=env, creationflags=NO_WIN,
                                      start_new_session=not WIN)
@@ -1007,7 +1007,7 @@ class Manager:
         if self.gateway_error:
             ep["error"] = self.gateway_error
         return {
-            "version": f"modelator {VERSION}",
+            "version": f"whizzfer {VERSION}",
             "fake": FAKE,
             "endpoint": ep,
             "serving": serving,
@@ -1200,7 +1200,7 @@ def setup_report(values):
     r["build"] = {"cuda_path": cuda, "nvcc": nvcc_ok, "vswhere": cc_ok}
     checks = []
     checks.append(("Two NVIDIA GPUs", len(gl) >= 2,
-                   f"{len(gl)} found" + ("" if len(gl) >= 2 else ": both Modelator engines need two GPUs")))
+                   f"{len(gl)} found" + ("" if len(gl) >= 2 else ": both Whizzfer engines need two GPUs")))
     vram = sum(g["mem_total_mb"] for g in gl[:2]) / 1024 if gl else 0
     checks.append(("About 22 GB of VRAM on the two GPUs", vram >= 21.5,
                    f"{vram:.1f} GB on GPUs 0 and 1 (weights ~19-21 GB plus caches)"))
@@ -1672,7 +1672,7 @@ def _route_v1_models(h, store, mgr):
         if not p or p.state() != "ready":
             continue
         ctx = p.est.get("ctx") or (p.last_status or {}).get("ctx")
-        data.append({"id": d["name"], "object": "model", "owned_by": "modelator",
+        data.append({"id": d["name"], "object": "model", "owned_by": "whizzfer",
                      "context_window": ctx, "model": d["model"], "variant": d["variant"], "engine": d["engine"]})
     _send_json(h, 200, {"object": "list", "data": data})
 
@@ -2343,7 +2343,7 @@ class QuietHTTPServer(ThreadingHTTPServer):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="modelator control plane, gateway and web UI")
+    ap = argparse.ArgumentParser(description="whizzfer control plane, gateway and web UI")
     ap.add_argument("--port", type=int, default=None, help="UI port (setting ui_port, default 8093)")
     ap.add_argument("--endpoint-port", type=int, default=None, help="Gateway port (setting engine_port, default 8092)")
     ap.add_argument("--no-load", action="store_true", help="do not auto-start deployments")
@@ -2452,7 +2452,7 @@ def main():
 
     ui_srv = QuietHTTPServer(("127.0.0.1", ui_port), make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn))
     url = f"http://127.0.0.1:{ui_port}/"
-    print(f"modelator UI on {url} (gateway on http://127.0.0.1:{ep_port}/v1"
+    print(f"whizzfer UI on {url} (gateway on http://127.0.0.1:{ep_port}/v1"
           + (" · FAKE ENGINES" if FAKE else "") + "); Ctrl+C stops all", flush=True)
     hs = hosts_fn()
     if hs:

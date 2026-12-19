@@ -1,5 +1,5 @@
 """Basalt's three decode fixtures (github.com/jesdga95/basalt, data/bench) as comma-separated token ids for
-modelator.exe --tokens-file.
+whizzfer.exe --tokens-file.
 
 The prompts are Basalt's, rendered with the template Basalt uses for its fixtures (a user turn and an empty think
 block, no system turn), so both engines read the same ids:
@@ -19,7 +19,7 @@ from tokenizers import Tokenizer
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPTS = {
     # Basalt's bench_main.cpp: conv and prose are sampled there (temperature 0.6, 1,200 tokens), struct is greedy
-    # (up to 8,192 tokens). modelator's CLI decodes greedily, so only struct is the same task on both engines.
+    # (up to 8,192 tokens). whizzfer's CLI decodes greedily, so only struct is the same task on both engines.
     "conv": "Explain how a B-tree differs from an LSM tree, with a worked example of each. About 600 words.",
     "struct": 'Output a JSON array of 200 objects, no prose, no fence. Keys in order: "id" (1..200), "name" '
               '("item_"+id), "category" (cycle alpha,beta,gamma,delta), "value" (id*7), "active" (true if id even), '

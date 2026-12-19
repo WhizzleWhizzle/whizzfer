@@ -2,7 +2,7 @@ import { cleanup, computed, Image, keymap, mount, signal, Text, View } from "nsh
 import type { ImageAsset } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import { Application, Window, windowState } from "nsh/desktop";
-import { ServerHost } from "modelator-native";
+import { ServerHost } from "whizzfer-native";
 import overviewIcon from "./assets/icons/overview.svg";
 import deploymentsIcon from "./assets/icons/deployments.svg";
 import sessionsIcon from "./assets/icons/sessions.svg";
@@ -72,7 +72,7 @@ type PageId =
 
 function startHostOnce(): { ok: boolean; url: string; error: string } {
   try {
-    // 0 = the host's default port (8093, or MODELATOR_UI_PORT for a dev/demo server).
+    // 0 = the host's default port (8093, or WHIZZFER_UI_PORT for a dev/demo server).
     const raw = ServerHost.startBundledServer(0);
     const res = JSON.parse(raw || "{}");
     if (res.ok && res.url) {
@@ -81,14 +81,14 @@ function startHostOnce(): { ok: boolean; url: string; error: string } {
     return {
       ok: false,
       url: "http://127.0.0.1:8093",
-      error: res.error || "Failed to start bundled Modelator server.",
+      error: res.error || "Failed to start bundled Whizzfer server.",
     };
   } catch (e: any) {
     return { ok: false, url: "http://127.0.0.1:8093", error: String(e?.message || e) };
   }
 }
 
-export function ModelatorApp() {
+export function WhizzferApp() {
   const initialHost = startHostOnce();
 
   const page = signal<PageId>("overview");
@@ -257,7 +257,7 @@ export function ModelatorApp() {
   const servingNames = computed(() => overview()?.serving ?? []);
   const versionText = computed(() => {
     const raw = overview()?.version || "1.0.0";
-    return raw.replace(/^modelator\s*/i, "");
+    return raw.replace(/^whizzfer\s*/i, "");
   });
   const totalSessions = computed(() => overview()?.totals?.sessions ?? sessions()?.sessions.length ?? 0);
 
@@ -330,7 +330,7 @@ export function ModelatorApp() {
     const p = page();
     if (p === "deployment") return [{ label: "Deployments", to: "deployments" }, { label: detailName(), mono: true }];
     if (p === "new") return [{ label: "Deployments", to: "deployments" }, { label: "New deployment" }];
-    return [{ label: "Modelator", to: p === "overview" ? undefined : "overview" }, { label: PAGE_LABEL[p] }];
+    return [{ label: "Whizzfer", to: p === "overview" ? undefined : "overview" }, { label: PAGE_LABEL[p] }];
   });
 
   // App-wide shortcuts (bound while the shell is mounted).
@@ -551,7 +551,7 @@ export function ModelatorApp() {
           }}
         >
           <Button
-            accessibilityLabel="Modelator home"
+            accessibilityLabel="Whizzfer home"
             onPress={() => navigate("overview")}
             hoverStyle={{ backgroundColor: hoverChrome() }}
             style={{ height: 26, paddingHorizontal: 3, borderRadius: RADIUS.sm, justifyContent: "center", marginRight: 6 }}
@@ -969,7 +969,7 @@ setThemeMode("dark");
 mount(() => (
   <Window
     id="main"
-    title="Modelator"
+    title="Whizzfer"
     // Hidden system title bar with app-drawn compact window controls (see WindowControlBtn).
     titleBar={{ style: "hidden", height: TITLEBAR_H, controls: "app" }}
     defaultSize={{ width: 1380, height: 860 }}
@@ -980,6 +980,6 @@ mount(() => (
       ServerHost.stopBundledServer();
     }}
   >
-    {ModelatorApp}
+    {WhizzferApp}
   </Window>
 ));

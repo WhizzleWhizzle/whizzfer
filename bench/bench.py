@@ -5,7 +5,7 @@ fresh (cache-busting) prompts for the prefill tests. Times are measured on the c
   prefill tok/s = prompt_tokens / time-to-first-token
   decode tok/s  = (completion_tokens - 1) / (t_last_token - t_first_token)
 
-usage: python bench/bench.py --url http://127.0.0.1:8092 --label modelator [--runs 3] [--tests prose,decode,code,edit,p4k]
+usage: python bench/bench.py --url http://127.0.0.1:8092 --label whizzfer [--runs 3] [--tests prose,decode,code,edit,p4k]
 Tests: prose (a 700-word essay, 512 tokens), decode (counting 1..400: very predictable, flatters drafting), code (new
 code), edit (a 110-line file back in full with one change; input: bench/fixtures/edit_input.py.txt), pNk (an N-thousand
 token prompt, time to first token). Results are appended to bench/results.jsonl.

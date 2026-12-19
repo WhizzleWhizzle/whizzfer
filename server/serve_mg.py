@@ -1,6 +1,6 @@
 """OpenAI-compatible server for Muse Glimmer 1.5 (30B dense NVFP4) + DFlash-2 (mg.dll / libmg.so).
 
-python serve_mg.py [--config modelator.json] [--settings-file FILE] [--port 8093]
+python serve_mg.py [--config whizzfer.json] [--settings-file FILE] [--port 8093]
 
 Endpoints (local only):
   GET  /health, GET /v1/models, POST /v1/chat/completions (stream or non-stream, x_spans supported)
@@ -244,7 +244,7 @@ class MGModel:
         self.totals = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                        "reused_tokens": 0, "draft_proposed": 0, "draft_accepted": 0, "verify_passes": 0}
         try:
-            _gb = float(os.environ.get("MODELATOR_SESSION_CACHE_GB") or v.get("session_cache_gb") or 10)
+            _gb = float(os.environ.get("WHIZZFER_SESSION_CACHE_GB") or v.get("session_cache_gb") or 10)
         except (TypeError, ValueError):
             _gb = 10.0
         self.session_budget_bytes = max(0, int(_gb * (1024 ** 3)))
@@ -908,7 +908,7 @@ def make_handler(model, chat, port, defaults):
             if p == "/v1/models":
                 return self._json(200, {
                     "object": "list",
-                    "data": [{"id": MODEL_ID, "object": "model", "owned_by": "modelator",
+                    "data": [{"id": MODEL_ID, "object": "model", "owned_by": "whizzfer",
                               "context_window": model.ctx}],
                 })
             if p == "/api/status":
@@ -1223,7 +1223,7 @@ def make_handler(model, chat, port, defaults):
 
 def main():
     global MODEL_ID
-    ap = argparse.ArgumentParser(description="modelator Muse Glimmer 1.5 server (OpenAI-compatible, local only)")
+    ap = argparse.ArgumentParser(description="whizzfer Muse Glimmer 1.5 server (OpenAI-compatible, local only)")
     ap.add_argument("--config", default=None)
     ap.add_argument("--settings-file", default=None)
     ap.add_argument("--port", type=int, default=None)
@@ -1249,7 +1249,7 @@ def main():
     m.loaded_s = time.time() - t0
     port = int(v["engine_port"])
     srv = Server(("127.0.0.1", port), make_handler(m, chat, port, v))
-    print(f"modelator mg serving on http://127.0.0.1:{port}/v1 (loaded in {m.loaded_s:.1f} s; "
+    print(f"whizzfer mg serving on http://127.0.0.1:{port}/v1 (loaded in {m.loaded_s:.1f} s; "
           f"dflash2: {m.mode or 'custom'}; split: {m.split_layer}/{52 - m.split_layer}; context {m.ctx})", flush=True)
     srv.serve_forever()
 

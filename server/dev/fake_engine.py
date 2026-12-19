@@ -1,12 +1,12 @@
 """A stand-in for serve.py / serve_m5.py that needs no GPU: the same CLI and HTTP API with made-up text at a realistic
-speed. The control plane starts it instead of the real engines when MODELATOR_FAKE_ENGINES=1.
+speed. The control plane starts it instead of the real engines when WHIZZFER_FAKE_ENGINES=1.
 
 python server/dev/fake_engine.py --port 8101 --settings-file F [--model-id NAME] [--engine qwen4|m5]
 
 Endpoints: GET /health, /v1/models, /api/status, /api/settings, /api/stats; POST /api/settings, /api/mode,
 /v1/chat/completions (stream or not, x_spans). Conversations are tracked as sessions by the longest prefix of the
 message list, so several show up (the most recent one "on the GPU", the others parked in RAM).
-Env: MODELATOR_FAKE_LOAD_S (load time, default 1.5), MODELATOR_FAKE_TPS (decode speed, default 150-250 random).
+Env: WHIZZFER_FAKE_LOAD_S (load time, default 1.5), WHIZZFER_FAKE_TPS (decode speed, default 150-250 random).
 """
 import argparse
 import collections
@@ -54,7 +54,7 @@ def canon(m):
 class Fake:
     def __init__(self, v, engine, model_id):
         self.v, self.engine, self.model_id = dict(v), engine, model_id
-        self.ctx = int(v["m5_ctx"] if engine == "m5" else v["ctx"])
+        self.ctx = int(v["m5_ctx"] if engine == "m5" else v["mg_ctx"] if engine == "mg" else v["ctx"])
         self.lock = threading.Lock()       # one request at a time, like the real engines
         self.state_lock = threading.Lock()
         self.sessions = []                 # [{id, msgs, n_tokens, requests, last_active, decode_tps, prefill_tps, preview}]
@@ -70,10 +70,16 @@ class Fake:
     def mode(self):
         if self.engine == "m5":
             return {3: "confidence", 1: "draft1", 2: "draft2", 0: "off"}.get(int(self.v["m5_max_drafts"]), "custom")
+        if self.engine == "mg":
+            return "dflash2" if int(self.v.get("mg_max_drafts", 15)) > 0 else "off"
         return cfg.mode_of(self.v)
 
     def drafts(self):
-        return int(self.v["m5_max_drafts"] if self.engine == "m5" else self.v["drafts"])
+        if self.engine == "m5":
+            return int(self.v["m5_max_drafts"])
+        if self.engine == "mg":
+            return int(self.v.get("mg_max_drafts", 15))
+        return int(self.v["drafts"])
 
     def match(self, msgs):
         """(session, reused tokens): the session whose conversation is the longest prefix of msgs"""
@@ -87,7 +93,9 @@ class Fake:
 
     def kv_bytes(self, n):
         if self.engine == "m5":
-            return 23040 * n + 33187020
+            return 6320 * n + 33187020
+        if self.engine == "mg":
+            return 3744 * n + 215000000
         per = 26752 - (9626 if self.v.get("kv8") else 0) - (666 if self.v.get("pool16") else 0)
         return per * n + (67403776 if self.v.get("mtp", True) else 0)
 
@@ -182,7 +190,7 @@ def make_handler(fk, port, hosts):
                 return self._json(200, {"status": "ok", "model": fk.model_id, "fake": True})
             if p == "/v1/models":
                 return self._json(200, {"object": "list", "data": [{"id": fk.model_id, "object": "model",
-                                                                    "owned_by": "modelator", "context_window": fk.ctx}]})
+                                                                    "owned_by": "whizzfer", "context_window": fk.ctx}]})
             if p == "/api/status":
                 return self._json(200, fk.status())
             if p == "/api/settings":
@@ -262,7 +270,7 @@ def make_handler(fk, port, hosts):
             stream = bool(body.get("stream"))
             want_spans = stream and bool(body.get("x_spans"))
             cid = "chatcmpl-" + uuid.uuid4().hex[:12]
-            tps = float(os.environ.get("MODELATOR_FAKE_TPS") or random.uniform(150, 250))
+            tps = float(os.environ.get("WHIZZFER_FAKE_TPS") or random.uniform(150, 250))
             rng = random.Random(json.dumps(msgs[-1:], sort_keys=True))
             with fk.lock:
                 req_sid = self.headers.get("X-Session-Id") or body.get("x_session") or body.get("session_id")
@@ -410,12 +418,12 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="fake modelator engine (no GPU)")
+    ap = argparse.ArgumentParser(description="fake whizzfer engine (no GPU)")
     ap.add_argument("--port", type=int, default=None)
     ap.add_argument("--settings-file", default=None)
     ap.add_argument("--config", default=None)
     ap.add_argument("--model-id", default=None)
-    ap.add_argument("--engine", default=None, choices=["qwen4", "m5"])
+    ap.add_argument("--engine", default=None, choices=["qwen4", "m5", "mg"])
     a = ap.parse_args()
     over = {}
     if a.settings_file:
@@ -425,16 +433,16 @@ def main():
         over["engine_port"] = a.port
     v = cfg.resolve(over, a.config)
     engine = a.engine or v.get("active_model") or "qwen4"
-    model_id = a.model_id or ("mistral5-nano" if engine == "m5" else "qwen4-35b-a3b")
+    model_id = a.model_id or ("mistral5-nano" if engine == "m5" else "muse-glimmer-1.5-30b" if engine == "mg" else "qwen4-35b-a3b")
     t0 = time.time()
     print(f"fake {engine} engine: loading {model_id} (no GPU used)", flush=True)
-    time.sleep(float(os.environ.get("MODELATOR_FAKE_LOAD_S") or 1.5))
+    time.sleep(float(os.environ.get("WHIZZFER_FAKE_LOAD_S") or 1.5))
     fk = Fake(v, engine, model_id)
     fk.loaded_s = time.time() - t0
     port = int(v["engine_port"])
     srv = Server(("127.0.0.1", port), make_handler(fk, port, cfg.allowed_hosts(v)))
     print(f"loaded in {fk.loaded_s:.1f} s", flush=True)
-    print(f"modelator (fake {engine}) serving on http://127.0.0.1:{port}/v1 as {model_id}; context {fk.ctx}", flush=True)
+    print(f"whizzfer (fake {engine}) serving on http://127.0.0.1:{port}/v1 as {model_id}; context {fk.ctx}", flush=True)
     srv.serve_forever()
 
 

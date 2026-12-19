@@ -86,7 +86,7 @@ each run is 1-3% slower: graph capture and warm-up). Every run gave the same tok
 | D + 3070-only expert dedup (`--dedup3`) | | **228.5** | **314.0** | **265.7** | **136.1** |
 | E + Q4_0 draft head | | 228.4 | 314.5 | | |
 
-- **Router in BF16** (`MODELATOR_ROUTER16`): the router's F32 weights (`ffn_gate_inp`, `ffn_gate_inp_shexp`) are exactly
+- **Router in BF16** (`WHIZZFER_ROUTER16`): the router's F32 weights (`ffn_gate_inp`, `ffn_gate_inp_shexp`) are exactly
   BF16 values (every low 16 bits zero, checked at load), so storing them as BF16 is lossless: 84 -> 42 MB a token.
   +0.4% plain, within noise on the drafting runs. Gate passed (build_r16: same hashes, same selftest errors). Kept
   (it can only help: fewer bytes, same numbers).
@@ -230,12 +230,12 @@ reference (greedy and sampled).
 | H = E, draft vocabulary 65536 | | **242.2** | **336.1** | **281.6** | |
 | S = E sampled (T 0.6 / top_p 0.95 / top_k 20, seed 1) | 177.4 | 221.9 | 317.4 | 261.9 | |
 
-- **L2 prefetch** (`MODELATOR_PF_MB`, k_l2_touch): while the 5070 Ti waits for the 3070's experts of a layer, it reads
+- **L2 prefetch** (`WHIZZFER_PF_MB`, k_l2_touch): while the 5070 Ti waits for the 3070's experts of a layer, it reads
   the next layer's weights (hc, attention / GDN projections, router, shared expert, in kernel order; the output head
   after the last layer) up to 24 MB into its 48 MB L2. Loads only, the values are discarded: same arithmetic. Plain
   +4.5%, prose +3.6%, code / conv +2%. 16 MB is less, 32 MB the same within noise: 24 kept. This is the first piece
   of "both cards reading at once".
-- **Token-fastest block order** (`MODELATOR_TOKFAST`): in multi-token expert kernels the blocks of one weight tile
+- **Token-fastest block order** (`WHIZZFER_TOKFAST`): in multi-token expert kernels the blocks of one weight tile
   for all tokens run next to each other, so a tile is read from DRAM once and its repeats hit the L2. +0.9% code,
   +3.1% at 8 tokens a pass. Kept.
 - **GDN v2**: +2.0% prose, +0.4% code (noise). Kept (bit-identical).
@@ -296,7 +296,7 @@ The L2 prefetch hides most of the 3070's 0.75 ms a token in plain decoding (the 
 verify passes the 3070 needs ~90 us a layer and the 5070 Ti spins 9-11% of the time (section 12 tries a larger
 prefetch there). While busy the 3070 reads ~270 GB/s (60% of 448).
 
-**k_remote1** (`MODELATOR_FUSE1`): the 3070's whole decode layer (receive, gate/up, grid barrier, down, reply) as one
+**k_remote1** (`WHIZZFER_FUSE1`): the 3070's whole decode layer (receive, gate/up, grid barrier, down, reply) as one
 kernel instead of four. Exact (`--spec-test`: plain steps through k_remote1 vs verify rows through the old kernels,
 max |diff| 0), but slower: plain prose 175.3 vs 177.1, code 175.3 vs 176.5; the 3070's busy time rises from 0.75 to
 0.80-0.84 ms a token (128 resident blocks read less in parallel than the separate kernels' 256 down blocks).
@@ -340,7 +340,7 @@ use, `draft_vocab` 98304 is the faster setting (documented in the setting's help
 ### 12. Prefetch size in verify passes; long context (build_x10, queue `runs/ab_x10.queue`)
 
 Verify passes keep the 5070 Ti waiting ~9-11% of the time (section 10): the 3070 needs ~90 us a layer for 3 tokens,
-the 24 MB prefetch covers ~30 us. `MODELATOR_PF_MB_V` sets the verify-pass prefetch separately (draft vocabulary
+the 24 MB prefetch covers ~30 us. `WHIZZFER_PF_MB_V` sets the verify-pass prefetch separately (draft vocabulary
 65536 here, up to 3 drafts by confidence, `--dedup3`; same tokens everywhere):
 
 | verify prefetch | prose | code | conv | 5070 Ti waits (prose / code / conv) |
@@ -361,7 +361,7 @@ prefill 2341 tok/s; 31K prompt decode 153.9 vs 159.8 (+3.9%), with up to 3 draft
 T 0.6 / top_p 0.95 / top_k 20, seed 1, up to 3 drafts by confidence, draft vocabulary 65536, `--dedup3`; checks
 (`--moe-test`, greedy and sampled `--spec-test`) passed, every run gave the sampled plain ids.
 
-| draft confidence (MODELATOR_SAMP_CONF) | prose | code | conv | geometric mean |
+| draft confidence (WHIZZFER_SAMP_CONF) | prose | code | conv | geometric mean |
 |---|---:|---:|---:|---:|
 | 0 sampled token's probability in its kept set (first rule) | 229.2 (2.19 a pass) | 330.9 (3.39) | 272.6 (2.59) | 1.000 |
 | 1 draft head's top probability at T 1 | 234.4 (2.16) | 329.4 (3.33) | 270.9 (2.50) | 1.004 |
@@ -393,7 +393,7 @@ prose 238 greedy / 228 sampled, conv 278 / 265.
 ### 15. How far could a perfect draft-length rule go? (build_x14, queue `runs/hist_x14.queue`, 2026-12-08)
 
 Section 7 used the measured acceptance per draft, which is an average under today's confidence gate, not a ceiling.
-build_x14 adds a host-only count of each pass's accepted run (`MODELATOR_SPEC_HIST=1` prints `spec_hist NT a0..a7`;
+build_x14 adds a host-only count of each pass's accepted run (`WHIZZFER_SPEC_HIST=1` prints `spec_hist NT a0..a7`;
 same tokens, `--spec-test` max |diff| 0). With a fixed 7 drafts every pass verifies 8 tokens, so the run a (0..7) the
 MTP chain gets right is known for every pass. A rule that drafts exactly a tokens commits the same a + 1 tokens (the
 drafts are a chain: their acceptance does not depend on how many follow) at the floor cost F(a + 1) + a * 0.29 ms
@@ -448,8 +448,8 @@ Plain prose (`--mtp --dedup3`), second of two repeats, same session per table:
 
 Whole-kernel prefetches flood the memory pipe and delay the running kernel's demand loads; a few MB at the head of
 the next kernel fill its ramp-up and pay. Verify passes (4 MB, A + B), up to 3 drafts: prose 238.6 -> 244.0 (+2.3%),
-conv 277.0 -> 280.7 (+1.4%). Kept on by default in both (4 MB, A + B + C; `MODELATOR_BPF=0` / `MODELATOR_BPF_V=0` turn
-it off, `MODELATOR_BPF_MB` / `MODELATOR_BPF_SEL` set the size and the fork points). Gate: section 17.
+conv 277.0 -> 280.7 (+1.4%). Kept on by default in both (4 MB, A + B + C; `WHIZZFER_BPF=0` / `WHIZZFER_BPF_V=0` turn
+it off, `WHIZZFER_BPF_MB` / `WHIZZFER_BPF_SEL` set the size and the fork points). Gate: section 17.
 
 ### 17. Gate of x18 (look-ahead prefetch on by default); split and draft head (2026-12-08)
 
@@ -478,7 +478,7 @@ passes) and again a different output: not taken either.
 
 ### 18. Draft-length rule from per-pass dumps (build_x19, queues `runs/dump_x19.queue`, `runs/ab_rule19.queue`)
 
-build_x19 adds `MODELATOR_SPEC_DUMP=<file>` (host only, same tokens): each pass appends `NT a c0..c6`, the accepted
+build_x19 adds `WHIZZFER_SPEC_DUMP=<file>` (host only, same tokens): each pass appends `NT a c0..c6`, the accepted
 run and the drafts' chain confidences. With 7 drafts computed and verified every pass (thresholds 1e-30, so the
 confidence kernels run and nothing is skipped) the dumps give, for every pass, the run any shorter rule would have
 accepted and the confidences it would have seen. `rule_sim.py` replays the engine's rule (row j >= 1 while
@@ -557,7 +557,7 @@ through every layer's weights; each time includes the gap to the next launch in 
   token, so every token re-reads and re-unpacks the weight tile (for the Q6_K up projection ~32 shared-memory loads and
   the bit unpacking per item). Section 20 unpacks once.
 
-**Look-ahead lists** (`MODELATOR_BPF_SEL`): list B (forked after the input projection) stopped inside the output
+**Look-ahead lists** (`WHIZZFER_BPF_SEL`): list B (forked after the input projection) stopped inside the output
 projection at 4 MB, so the FFN-side mixing weights, the router and the shared expert were never prefetched. New bits
 append them after that 4 MB head: 8 the FFN-side mixing (4 MB), 16 the router, 32 the shared expert. Up to 6 drafts
 (0.95 / 0.6), second of two repeats; 7 was run at the start and the end of the queue:
@@ -571,14 +571,14 @@ append them after that 4 MB head: 8 the FFN-side mixing (4 MB), 16 the router, 3
 
 Kept: 63 is the new default (list B ~12.5 MB).
 
-**GEMV row prefetch** (`MODELATOR_GPF=1`: each k_gemvq / k_gemvq_v block issues `prefetch.global.L2` for its weight
+**GEMV row prefetch** (`WHIZZFER_GPF=1`: each k_gemvq / k_gemvq_v block issues `prefetch.global.L2` for its weight
 rows before loading the input vector, so the weight reads do not wait behind the input's round trip): plain 175.7
 (-2.9%), prose 236.6 (-3.5%), conv 269.5 (-3.3%). Like GPDL (section 9), the early requests cost more than the latency
 they hide. Removed.
 
 ### 20. Verify mixing with each weight item unpacked once (build_x21, queue `runs/ab_x21.queue`)
 
-`k_hc_down_pfw` / `k_hc_up2_pfw` (`MODELATOR_HCPFW`): the same tiles and the same per-token operations in the same
+`k_hc_down_pfw` / `k_hc_up2_pfw` (`WHIZZFER_HCPFW`): the same tiles and the same per-token operations in the same
 order as the _pfv kernels, but each thread unpacks its weight items once (`WI<T>`, whose `dot` equals `dot_item` bit for
 bit) and dots them with every token; the residual values and the final mix's inputs are read before the tile wait.
 Checks with it on: `--moe-test`, three `--spec-test` (prose 7 drafts at thresholds 0, code at the new rule, conv sampled)
@@ -603,7 +603,7 @@ first):
 | **on** | **254.57** | **347.40** | **286.69** | **144.97** | **232.56** | **343.69** | **273.89** |
 | | +1.8% | +1.5% | +2.0% | +1.5% | +0.5% | +2.9% | +1.5% |
 
-Kept: on by default (`MODELATOR_HCPFW=0` turns it off).
+Kept: on by default (`WHIZZFER_HCPFW=0` turns it off).
 
 ### 21. Exact block max by redux.sync, mixing preload, MoE items unpacked once (build_x22, queue `runs/ab_x22.queue`)
 
@@ -613,7 +613,7 @@ Three changes on top of x21 (whose defaults become: HCPFW on, look-ahead lists 6
   activation block uses it (decode, verify, MoE).
 - `k_hc_up2_pfw` loads every token's 8 partial sums before any store (the compiler could not move the next token's
   loads above the store to `lo_final`, which it must assume may alias `part`).
-- `MODELATOR_MOEWI=1`: the multi-token dedup expert kernels (`k_moe_gu_dw` / `k_moe_dn_dw`) unpack each weight item
+- `WHIZZFER_MOEWI=1`: the multi-token dedup expert kernels (`k_moe_gu_dw` / `k_moe_dn_dw`) unpack each weight item
   once per expert and dot it with every token that uses the expert (bit-identical to `k_moe_gu_d` / `k_moe_dn_d`).
 
 Checks with everything on: `--moe-test` (0 of 16384 values differ), three `--spec-test` max |diff| 0, selftest errors
@@ -687,7 +687,7 @@ the MTP output projection RW1 and the 151643-row draft head RW8, both slower, an
 RW option yet. Next: RW8 for 4096-16384 rows only, RW2 elsewhere, and the same option for the verify GEMVs.
 
 Prefetch pacing and size (x24, plain prose, same queue: default 184.48):
-- `MODELATOR_BPF_RATE=600` (each list paced to 600 GB/s in 1 MB bursts): 182.46 (-1.1%).
+- `WHIZZFER_BPF_RATE=600` (each list paced to 600 GB/s in 1 MB bursts): 182.46 (-1.1%).
 - Whole-kernel lists (`BPF_MB=32`, `BPF_SEL=7`): 150.31; paced at 300 GB/s: 126.09. Prefetching more than the next
   kernel's first megabytes steals DRAM time from the kernels that run meanwhile.
 
@@ -701,7 +701,7 @@ x25: RW8 for 4096-16384 rows, RW2 elsewhere, in decode (`k_gemvq_rw`) and verify
 template); verify: Q8R weights (attn_in) at >= 4 tokens take RW2, the LM head RW4 at >= 2 tokens. Bit-identical
 (each row's lane -> item order and warp sum unchanged): spec-tests max |diff| 0, plain hashes = reference.
 
-CLI A/B (`runs/ab_x25.queue`, second of two repeats; x22 kernels = `MODELATOR_GEMV_RW=2 MODELATOR_GEMV_RWV=2`, at the
+CLI A/B (`runs/ab_x25.queue`, second of two repeats; x22 kernels = `WHIZZFER_GEMV_RW=2 WHIZZFER_GEMV_RWV=2`, at the
 start and the end):
 
 | | plain | prose | code | conv |
@@ -721,7 +721,7 @@ Long context and the server (`runs/long_x25.queue`, CPU loaded by other jobs; pr
   test orders (section 25), decode is x22 441.3 / 442.2 / 444.2 / 442.4 against x27 442.9 / 439.7 and x29 450.6 /
   454.7. The x25 runs fell in a session with heavier CPU load from other jobs.
 
-x26 (`runs/ab_x26.queue`): `k_l2_bulk` over several blocks (`MODELATOR_BPF_BLOCKS`), and verify sweeps. x26 = x25 in
+x26 (`runs/ab_x26.queue`): `k_l2_bulk` over several blocks (`WHIZZFER_BPF_BLOCKS`), and verify sweeps. x26 = x25 in
 the bracketed pairs (plain 189.38 / 189.97 vs x25 189.46 / 189.96; prose 259.24 / 259.52 vs 258.86 / 259.48; code
 351.79 / 352.69 vs 350.63 / 351.24; conv 293.04 / 292.55 vs 293.48 / 292.87). BPF_BLOCKS 4: plain 193.09 (one run),
 prose 258.94; 8: plain 190.89, prose 256.46, code 348.84, conv 289.78; 16: 189.39 / 257.11; 8 with BPF_MB 8: 189.27 /
@@ -738,7 +738,7 @@ Verify GEMV sweep (`--bench-kernels`, us, hot; auto = x26's pick):
 | 7 | 40.6 / 38.3 / 37.7 / 37.6 | **28.6** / 29.3 / 35.5 / 28.7 | 694 / 671 / 670 |
 
 In the drafting profile gdn_in jumps from 0.94 to 1.27 ms a pass between 3- and 4-token passes, where auto (RW8) is the
-worst choice. x28 gives non-Q8R weights RW4 from 4 tokens and adds `MODELATOR_GEMV_RWV_MAX` (RW2 above N tokens) for
+worst choice. x28 gives non-Q8R weights RW4 from 4 tokens and adds `WHIZZFER_GEMV_RWV_MAX` (RW2 above N tokens) for
 an end-to-end sweep, since the micro-benchmarks did not predict the server's decode loss.
 
 Tooling fixes in this round:
@@ -785,7 +785,7 @@ in every language measured; the first 98304 alone is ~1.3 points better on the E
 Chinese and Russian. The engine reads ids or `a-b` ranges and `#` comment lines; C API version 7 (the server passes
 `draft_ids` only to engines that report it; the Tests page only to CLIs whose `--help` lists `--draft-ids`).
 
-**gdn_in RW4 from 4 tokens** (x28/x29; `MODELATOR_GEMV_RWV_NT=4,99` restores the x27 picks), with the list, second of
+**gdn_in RW4 from 4 tokens** (x28/x29; `WHIZZFER_GEMV_RWV_NT=4,99` restores the x27 picks), with the list, second of
 two repeats, two rounds:
 
 | | prose | code | conv |
@@ -882,8 +882,8 @@ stay for later use.
 
 Idea (section 25's pdlbench: trigger at start + a first batch of weight loads before `griddepcontrol.wait` hid the
 boundary in a synthetic chain): `k_gemvq` / `k_gemvq_rw` launched with programmatic dependent launch
-(`MODELATOR_PDLG=1`), each warp fetching `MODELATOR_PRE_B` bytes of its rows into the L2 before the wait (p1) and/or
-loading its first weight items into registers (`MODELATOR_PRE_R=1`, p2: `WI<T>` items, dotted after the wait in
+(`WHIZZFER_PDLG=1`), each warp fetching `WHIZZFER_PRE_B` bytes of its rows into the L2 before the wait (p1) and/or
+loading its first weight items into registers (`WHIZZFER_PRE_R=1`, p2: `WI<T>` items, dotted after the wait in
 `seg_dot`'s order, bit-identical). Tree: a separate checkout.
 
 Checks with PDLG + PRE_R: moe-test 0 values differ, three spec-tests max |diff| 0, selftest = reference, and the output
@@ -964,7 +964,7 @@ per-token chain in 64-72 blocks (one an SM).
 
 **The profile's router row** (0.76 ms a plain step, ~19 us a layer against a 4.8 us kernel): with the look-ahead
 prefetch off (`runs/prof29b.queue`) it is 0.58; the fork of list C sits in that segment. The remaining ~14 us a layer
-is not explained by the router kernel; the next build adds a timing ablation (`MODELATOR_SKIP`) to measure each
+is not explained by the router kernel; the next build adds a timing ablation (`WHIZZFER_SKIP`) to measure each
 part's real cost in the step instead of trusting event-node segments.
 
 **Expert-parallel bound** (every layer's experts split over both cards; per layer the slower of the 5070 Ti's share
@@ -975,8 +975,8 @@ reply, its expert rate ~400 GB/s, the 5070 Ti's ~640 GB/s in situ): with the mem
 4-token passes) does not fit the 5070 Ti's memory. Today's wait on the 3070 is 0.22-0.31 ms a token (5-7%): that is
 the ceiling of any 3070 rearrangement for plain steps. Not built.
 
-**Next build (x30, env switches):** verify mixing in token groups (`MODELATOR_HCG`), dedup down on the 3070
-(`MODELATOR_DN1`), dedup experts on the 5070 Ti (`MODELATOR_DD0`), the ablation switch, and the end-token guard.
+**Next build (x30, env switches):** verify mixing in token groups (`WHIZZFER_HCG`), dedup down on the 3070
+(`WHIZZFER_DN1`), dedup experts on the 5070 Ti (`WHIZZFER_DD0`), the ablation switch, and the end-token guard.
 
 ### 31. Lossless LM-head pruning: ruled out offline (2026-12-08)
 
@@ -999,9 +999,9 @@ the Q6_K head's bytes plus a heavy tail, and need 286 MB more memory on the 5070
 
 ### 32. Verify mixing in token groups, dedup down / experts in verify passes (build_x30, queue `runs/x30a.queue`)
 
-Switches (all verify passes only): `MODELATOR_HCG=2|4` runs the hc mixing over groups of 2 or 4 tokens (each weight item
-unpacked once a group, every token's sum in the old order); `MODELATOR_DN1=1` dedups the 3070's down projection (one
-weight load an expert, the token's sum through `dn_d` / `dn_dw`); `MODELATOR_DD0=1` (+ `MOEWI`) does the same for the
+Switches (all verify passes only): `WHIZZFER_HCG=2|4` runs the hc mixing over groups of 2 or 4 tokens (each weight item
+unpacked once a group, every token's sum in the old order); `WHIZZFER_DN1=1` dedups the 3070's down projection (one
+weight load an expert, the token's sum through `dn_d` / `dn_dw`); `WHIZZFER_DD0=1` (+ `MOEWI`) does the same for the
 5070 Ti's experts.
 
 Checks: HCG 2 and 4 pass every spec-test (fixed 2 / 3 / 4 / 6 / 7 drafts, the code rule, conv at T 0.6) with max |diff|
@@ -1026,7 +1026,7 @@ Plain steps unchanged (189.6-190.2). Nothing kept.
 
 ### 33. Timing ablation: what each part of a step / verify pass really costs (build_x30, queue `runs/x30b.queue`)
 
-`MODELATOR_SKIP` leaves parts out of every step and verify pass (output wrong on purpose; no `--stop-eos`, 1200
+`WHIZZFER_SKIP` leaves parts out of every step and verify pass (output wrong on purpose; no `--stop-eos`, 1200
 tokens a run; second of two repeats). Drafting runs use fixed 3 / 7 drafts (4 / 8 tokens a pass, 3 / 7 draft rows);
 acceptance is garbage there, so compare ms a pass. `moe` skips the 5070 Ti layers' experts only (the 3070 layers'
 experts and shared expert stay). `router` alone runs the experts on a zeroed route (expert 0 eight times), which
@@ -1069,10 +1069,10 @@ mostly that. (2) Any part skipped upstream changes the routes (SKIP=hc never rew
 token routes alike: tokens a pass 1.00), so multi-token rows read other expert sets; hence the non-monotonic rows
 (gdn_out 0.32 / 0.08 / 0.39, gdn_core 0.20 / 0.06 / 0.30, hc 0.42 / 0.38 / 1.44). Only the plain column's non-router
 rows are clean. "hc jumps at 8", "experts 0.31 ms a token" and the PLE estimate are not established by this table.
-build_x32 replays routes recorded from a real run (`MODELATOR_ROUTE_REC` / `MODELATOR_ROUTE_PLAY`) so no skip can
+build_x32 replays routes recorded from a real run (`WHIZZFER_ROUTE_REC` / `WHIZZFER_ROUTE_PLAY`) so no skip can
 change which experts a pass reads, and adds classes for the 3070 path, the MTP cache / draft rows and the head mix.
 
-### 34. Verify GEMVs on int8 tensor cores (build_x31, `MODELATOR_MMAV`, queue `runs/x31.queue`): bit-identical, slower
+### 34. Verify GEMVs on int8 tensor cores (build_x31, `WHIZZFER_MMAV`, queue `runs/x31.queue`): bit-identical, slower
 
 `k_gemvq_vm` reproduces `k_gemvq_v` bit for bit with `mma.m16n8k32` int8: each lane's in-order item sums become the
 leaves of the same binary tree the warp sum builds (lane = bitrev5 of its position), each leaf an exact integer MMA
@@ -1096,7 +1096,7 @@ Dropped (the end-to-end A/B was not run). hc mixing pair, same bench: 7.2 / 9.1 
 
 ### 35. The ablation's leftover and the 3070 layers, measured without artefacts (build_x31, `runs/x31b.queue`, `runs/x31c.queue`)
 
-Prefetches off (`MODELATOR_BPF=0`, `PF_MB=0`, `PF_MB_V=0`), second of two repeats, ms a step / pass:
+Prefetches off (`WHIZZFER_BPF=0`, `PF_MB=0`, `PF_MB_V=0`), second of two repeats, ms a step / pass:
 
 | config | plain (`--mtp`) | 4-token pass | 8-token pass |
 |---|---:|---:|---:|
@@ -1148,8 +1148,8 @@ but it needs nearly perfect compute / DRAM overlap. Conv with an oracle draft-le
 ### 37. Timing ablation on recorded routes; PLE projections; look-ahead prefetch blocks (build_x32, `runs/x32.queue`)
 
 Checks (build_x32): moe-test 0 values differ, spec-tests at fixed 1-7 drafts, the code rule and conv at T 0.6 all max
-|diff| 0, selftest as the reference. `MODELATOR_ROUTE_REC` recorded the routes of a plain greedy prose run (1200 tokens);
-`MODELATOR_ROUTE_PLAY` replays them by position, so no skipped part changes which experts a pass reads (the replayed
+|diff| 0, selftest as the reference. `WHIZZFER_ROUTE_REC` recorded the routes of a plain greedy prose run (1200 tokens);
+`WHIZZFER_ROUTE_PLAY` replays them by position, so no skipped part changes which experts a pass reads (the replayed
 baseline is 5.200 ms a plain step, the recorded one 5.200: replay costs nothing). Saved time against the baseline
 (plain 5.200 ms, 4-token pass 9.609, 8-token pass 16.006; fixed 3 / 7 drafts; second of two repeats), and the cost per
 extra verified token from 4 to 8 tokens:
@@ -1177,8 +1177,8 @@ of the pass ((16.006 - 9.609) / 4). Of the 1.18: experts 0.535 (45%; ~1.9x their
 0.21, GDN 0.25, attention 0.11, the rest 0.09. A draft row costs 0.45-0.48 ms (the 0.35 of section 30's fit was
 confounded with the verified count): ~280 MB, of which the LM head's draft rows are 217 MB.
 
-**Correction to section 35.** `MODELATOR_BPF=0` turns off the look-ahead prefetch of plain steps only;
-`MODELATOR_BPF_V=0` is the verify passes' switch. Section 35's "prefetches off" verify rows still had it on, so its
+**Correction to section 35.** `WHIZZFER_BPF=0` turns off the look-ahead prefetch of plain steps only;
+`WHIZZFER_BPF_V=0` is the verify passes' switch. Section 35's "prefetches off" verify rows still had it on, so its
 "nothing measurable in verify passes" and its 5.6 / 11.2 ms "leftover" do not stand: with every part and the drafts
 skipped a pass still runs the verify prefetch chain alone (2.80 / 2.93 ms at 4 / 8 tokens, against 0.27 ms for a plain
 step with every prefetch off). Section 16's A/B (+2.3% prose) is the measured value of the verify prefetch.
@@ -1195,14 +1195,14 @@ build_x31 against build_x32, server rule, second of two repeats, x31 / x32 / x31
 
 Six of six pairs for x32; geometric mean +0.51% (prose +0.36%, code +0.71%, conv +0.45%). **Kept.**
 
-**Look-ahead prefetch issued by several one-warp blocks** (`MODELATOR_BPF_BLOCKS`, plain `--mtp` prose, ms a step):
+**Look-ahead prefetch issued by several one-warp blocks** (`WHIZZFER_BPF_BLOCKS`, plain `--mtp` prose, ms a step):
 1 block 5.154 / 5.171 (start / end), 2 blocks 5.140, **4 blocks 5.060 / 5.053**, 8 blocks 5.119. Four blocks: plain
 +1.9% (two runs). Prose drafting with 4 blocks (prefetch lists of verify passes too): 268.19 against 268.46 / 268.53,
 inside the noise. Next build: 4 blocks for plain steps, verify passes unchanged.
 
 ### 38. Verify GEMVs through k_gemvq_vx; verify-pass prefetch and the true leftover (build_x33, `runs/x33.queue`)
 
-`MODELATOR_GEMVX=1` runs the verify GEMVs with K >= 1024 through `k_gemvq_vx`: each token's input read from shared
+`WHIZZFER_GEMVX=1` runs the verify GEMVs with K >= 1024 through `k_gemvq_vx`: each token's input read from shared
 memory once per weight item and dotted with all rows of the warp, input stored lane-major. Bit-identical: spec-tests at
 fixed 1-7 drafts, the code rule and conv at T 0.6 all max |diff| 0 with it on. A/B, bracketed 0 / 1 / 0 / 1 (second of
 two repeats):
@@ -1219,7 +1219,7 @@ two repeats):
 else; the gathered input load (32-byte stride) and the per-item weight loads are the suspects. kbench's `--gemv`
 section (x34) times a v2 with coalesced input loads and every weight item loaded up front, shape by shape.
 
-**Verify-pass look-ahead prefetch** (`MODELATOR_BPF_V=0`, bracketed off / on / off): prose 260.74 / 268.56 / 260.53,
+**Verify-pass look-ahead prefetch** (`WHIZZFER_BPF_V=0`, bracketed off / on / off): prose 260.74 / 268.56 / 260.53,
 code 362.58 / 368.20 / 362.47, conv 297.36 / 304.31 / 297.73: worth **+2.3%** (section 16's value stands). At a fixed
 7 drafts it is slightly negative (15.890 / 15.940 / 15.914 ms a pass).
 
@@ -1233,7 +1233,7 @@ costs **0.43 ms** even with nothing else running (section 37 measured 0.45-0.48 
 Checks (build_x34): moe-test 0 values differ, spec-tests at fixed 1-7 drafts, the code rule and conv at T 0.6 all max
 |diff| 0, selftest as the reference.
 
-**Look-ahead prefetch by 4 one-warp blocks in plain steps, 1 in verify passes** (`MODELATOR_BPF_BLOCKS=plain,verify`,
+**Look-ahead prefetch by 4 one-warp blocks in plain steps, 1 in verify passes** (`WHIZZFER_BPF_BLOCKS=plain,verify`,
 default 4,1), plain `--mtp` prose, bracketed 1,1 / default, three pairs: 194.20 / 197.96, 193.93 / 197.47, 193.83 /
 197.60 tok/s: **+1.9% plain** (5.155 -> 5.059 ms a step), three of three. The server rule is unchanged by design
 (prose 268.79, code 368.00, conv 304.39; x33 268.8 / 368.5 / 304.1). **Kept.**
@@ -1249,9 +1249,9 @@ coalesced input loads and every weight item loaded up front; all three exact). A
 | ssm_out Q8R (2048 rows, RW4) | 4 / 8 | 15.2 / 17.2 | 14.2 / 15.2 | 13.9 / 15.3 |
 | LM head Q6_K (248320 rows, RW4) | 3 / 4 / 5 / 8 | 545 / 566 / 597 / 723 | 533 / 545 / 557 / 812 | 534 / 547 / 555 / 822 |
 
-v2 is no better than v1. In the engine `MODELATOR_GEMVX=1` (all shapes) lost 2.3% (section 38) where these times
+v2 is no better than v1. In the engine `WHIZZFER_GEMVX=1` (all shapes) lost 2.3% (section 38) where these times
 predict ~0.2 ms saved a 4-token pass, so the bench does not carry over as a whole; build_x36 switches it by shape
-(`MODELATOR_GEMVX=mask,nt0,nt1`: 1 the LM head, 2 gdn_in / attn_in, 4 the small ones) to find the shapes that do.
+(`WHIZZFER_GEMVX=mask,nt0,nt1`: 1 the LM head, 2 gdn_in / attn_in, 4 the small ones) to find the shapes that do.
 
 **Sketched draft head, isolated** (`skbench`, 129438 draft rows): `k_gemvq_map` today 265 us; the sign sketch's coarse
 pass 29 us hot / 52 cold (grid 4 x SMs); the exact fix 3.4 us for 16 candidates, 6.5 for 256, 7.9 for 1024, 16 for 4096
@@ -1275,7 +1275,7 @@ the engine's kernels over part, rstd, mixed, lo_final and mixed_q at 1-8 tokens.
 | up, batched | 3.83 | 4.91 | 5.76 | 6.68 | 7.60 | 8.47 | 9.57 | 10.26 |
 
 ~1.5 us a mix at 4 tokens and ~3.1 at 8, 81 mixes a pass: ~0.12 / 0.25 ms a pass if it carries over. In build_x36 as
-`k_hc_down_pfb` / `k_hc_up2_pfb` (`MODELATOR_HCPFB`, bit 1 verify passes, bit 2 single-token mixes in place of the
+`k_hc_down_pfb` / `k_hc_up2_pfb` (`WHIZZFER_HCPFB`, bit 1 verify passes, bit 2 single-token mixes in place of the
 `_pf` kernels: the same operations per value).
 
 ### 40. Sketched draft head (build_x35, `runs/x35.queue`): kept
@@ -1287,7 +1287,7 @@ rows within delta of the coarse maximum get their exact Q6_K logit (`k_sketch_fi
 for bit), the rest keep the coarse value. Only drafts change, never the output: greedy verification keeps every token,
 and sampled drafting couples the draft and the target on the same noise, so any draft distribution stays lossless.
 Offline on the MTP inputs (`mtp_ref.npz`): at delta 6, 1 of 378 first drafts changes and 6 / 11 of the confidences
-cross 0.6 / 0.95. `MODELATOR_DSKETCH=0` turns it off, `MODELATOR_DSKETCH_DELTA` sets delta (default 6).
+cross 0.6 / 0.95. `WHIZZFER_DSKETCH=0` turns it off, `WHIZZFER_DSKETCH_DELTA` sets delta (default 6).
 
 Checks (build_x35, sketch on): moe-test 0 values differ, spec-tests at fixed 1-7 drafts, the code rule, conv and prose
 at T 0.6 all max |diff| 0, selftest as the reference. Greedy and sampled (same seed) outputs identical with the sketch
@@ -1314,7 +1314,7 @@ effects; the sketch does not touch prompt reading; the gate checks it). **Kept**
 
 ### 41. Batched hc reductions and verify GEMV shapes (build_x36, `runs/x36.queue`): HCPFB kept, GEMVX 2,4,8 kept
 
-`MODELATOR_HCPFB` (§39's batched hc mixes: bit 1 verify passes, bit 2 single-token mixes) and `MODELATOR_GEMVX`
+`WHIZZFER_HCPFB` (§39's batched hc mixes: bit 1 verify passes, bit 2 single-token mixes) and `WHIZZFER_GEMVX`
 (verify GEMVs with K >= 1024 through `k_gemvq_vx`, as `class bits, first NT, last NT`). Checks (build_x36, HCPFB 3):
 moe-test 0 values differ, spec-tests at 1-7 drafts, the code rule and conv / prose at T 0.6 all max |diff| 0, selftest
 as the reference; `--bench-kernels` gemvx check 0 of 6923776 values differ.
@@ -1346,9 +1346,9 @@ GEMVX (HCPFB 3), in run order:
 2,4,8 against the three 0 runs: prose +0.3%, code +0.55%, conv +0.3% (geometric mean +0.4%; the 0 runs spread 0.1%).
 4,4,8 loses 2% on code. **Kept** at 2,4,8 (default flipped in the next build).
 
-### 42. LM head on both cards (build_x38, `MODELATOR_LMS`, `runs/x38.queue`): bit-identical, not kept yet
+### 42. LM head on both cards (build_x38, `WHIZZFER_LMS`, `runs/x38.queue`): bit-identical, not kept yet
 
-`MODELATOR_LMS=r0`: the 5070 Ti scores LM-head rows 0 .. r0-1 while the 3070 (its own copy of rows r0 .. 248319, 115-150
+`WHIZZFER_LMS=r0`: the 5070 Ti scores LM-head rows 0 .. r0-1 while the 3070 (its own copy of rows r0 .. 248319, 115-150
 MB) scores the rest at the same time and returns each token's top 64 keys; the main card sets its logits beyond r0 to
 -inf except those keys (the argmax, and sampling with top_k <= 64, see exactly what the full row gives). Checks with
 LMS 171000: moe-test, spec-tests at 1-7 drafts, the code rule, conv / prose at T 0.6 all max |diff| 0, selftest as the
@@ -1368,9 +1368,9 @@ ms they save). Drafting improves as fewer rows go to the 3070: -0.5% at 171000, 
 conv, one run) at 180000. Long context with 171000: 8K 281.6, 31K 285.3 tok/s drafting, 173.2 plain; prefill 2593 /
 2264 tok/s (memory fits). Default stays 0; next: LMS for verify passes only, at 180000-210000.
 
-### 43. MTP cache rows in one batch (build_x40, `MODELATOR_MTPKVB`, `runs/x40.queue`); expert-parallel closed; a sketched greedy LM head bounded offline
+### 43. MTP cache rows in one batch (build_x40, `WHIZZFER_MTPKVB`, `runs/x40.queue`); expert-parallel closed; a sketched greedy LM head bounded offline
 
-`MODELATOR_MTPKVB`: 0 one `mtp_kv_row` call a row (as before); 1 a verify pass's rows in one batch after the acceptance;
+`WHIZZFER_MTPKVB`: 0 one `mtp_kv_row` call a row (as before); 1 a verify pass's rows in one batch after the acceptance;
 2 that batch on a side stream beside the head mix and the LM head, and the plain step's row beside the whole step.
 Checks (build_x40): moe-test 0 values differ; with 2: spec-tests at 1 / 2 / 3 / 5 / 7 drafts, the code rule, conv and
 prose at T 0.6 all max |diff| 0, MTP draft acceptance as with 0 (0.707 / 0.600 / 0.486 / 0.328 / 0.247), selftest as the
@@ -1429,7 +1429,7 @@ are a subset: the drafts then read it through the draft map): greedy only, sampl
 4.85 covers every top-1 (coarse error sd 0.79), with a median of 159 rows within it and 31094 at the flattest position.
 Not exact: where the exact argmax falls outside the exactly scored rows the output changes, so the GOAL's quality gate
 applies. Expected: ~0.1 ms coarse pass + the exact rows, ~0.35-0.4 ms saved a step and a pass (plain ~+8%, greedy
-drafting ~+4-5%; the server's default is greedy). build_x44 (`MODELATOR_LMSK`): `probe` keeps the exact head and counts,
+drafting ~+4-5%; the server's default is greedy). build_x44 (`WHIZZFER_LMSK`): `probe` keeps the exact head and counts,
 over every benchmark prompt, the argmax's coarse gap and rank and the rows within 2-16 of the coarse maximum; a number
 runs the sketched head at that delta.
 
@@ -1445,7 +1445,7 @@ confirm. build_x43's spec-test also runs verify passes and plain steps mixed in 
 right, the first right and the rest random, plain steps in between): 0 of 194-200 logit vectors differ at every draft
 count, so the deferred GDN commit's flush before a plain step is exact.
 
-**x41: GDN v3 (one thread a state column) and the deferred commit** (`MODELATOR_GDNV3`, `MODELATOR_GDNCD`), bracketed
+**x41: GDN v3 (one thread a state column) and the deferred commit** (`WHIZZFER_GDNV3`, `WHIZZFER_GDNCD`), bracketed
 v2 / v3 / v3+cd twice, second of two repeats (tok/s):
 
 | | prose | code | conv | prose T 0.6 | conv T 0.6 | prose 3 drafts | prose 7 drafts |
@@ -1467,11 +1467,11 @@ under the 0.5% bar: **not kept** (default off from x45; the code stays behind th
 | 1 / 3 | 196.69 / 197.55 | 287.22 / 287.42 | 403.96 / 404.05 | 329.19 / 328.74 | 280.64 / 279.72 | 313.95 / 313.71 |
 
 XWF: drafting +1.2-1.4% everywhere, plain steps -2.0% (the plain step's 3070 wait is shorter than the shared down
-kernel it now waits behind). From x45 `MODELATOR_XWF` is a bit mask (1 verify passes, 2 plain steps; x42's "1" is 3
+kernel it now waits behind). From x45 `WHIZZFER_XWF` is a bit mask (1 verify passes, 2 plain steps; x42's "1" is 3
 now) and the default is 1: **kept for verify passes**. GDNPF: +0.2% prose, the rest within +-0.1%: **not kept**
 (default 0 from x45).
 
-**x43: host time between passes** (`MODELATOR_HOSTGAP=1`: events around each graph launch; main-GPU graph time against
+**x43: host time between passes** (`WHIZZFER_HOSTGAP=1`: events around each graph launch; main-GPU graph time against
 the wall time a pass, second repeat): plain 0.040 ms a step (0.8%), prose 0.058 (0.8%), code 0.071 (0.7%), conv 0.059
 (0.8%), prose / conv T 0.6 0.058 / 0.065 (0.7%). The host is not where time goes; device-side loops over passes
 (GOAL's "fewer host round trips") are worth at most ~0.8%. Closed.
@@ -1489,7 +1489,7 @@ Mode 1: drafting +1.0% (prose), +1.1% (code), +1.0% (conv), +1.2 / +1.1% sampled
 equal (prose 290.93 / 290.13 against 290.86 / 290.19, code 411.10 / 410.75 against 409.96 / 410.41, conv 332.84 /
 333.25 against 332.86 / 332.99). **Mode 3 kept** (default from x45).
 
-**x44: the sketched greedy LM head** (`MODELATOR_LMSK`, section 43). Probe (the exact head decides, every check passes
+**x44: the sketched greedy LM head** (`WHIZZFER_LMSK`, section 43). Probe (the exact head decides, every check passes
 as before with the drafts reading the full sketch through the draft map), greedy drafting on eight prompts (prose, code,
 conv, struct, chat_code, chat_edit, chat_en, chat_zh), plain prose and chat_en, 8K and 31K prompts: 13,738 argmax
 decisions. The exact argmax's coarse value lies below the coarse maximum by at most 8.00 (p99 0.25-4.75, p99.9

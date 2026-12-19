@@ -42,7 +42,7 @@ function consoleHtml(lines) {
     else if (s.startsWith("$ ")) c = "cmd";
     else if (/FAILED|^error|stopped by|not found|exit [1-9]/i.test(s)) c = "bad";
     else if (/passed|every tap identical|is ready|serving on/i.test(s)) c = "ok";
-    else if (s.startsWith("[modelator]") || s.startsWith("[tests]")) c = "dim";
+    else if (s.startsWith("[whizzfer]") || s.startsWith("[tests]")) c = "dim";
     return c ? `<span class="${c}">${esc(s)}</span>` : esc(s);
   }).join("\n");
 }

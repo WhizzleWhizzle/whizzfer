@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a self-contained portable Linux x64 bundle for Modelator (Desktop GUI + Headless Server).
+# Build a self-contained portable Linux x64 bundle for Whizzfer (Desktop GUI + Headless Server).
 #
 # Usage:
 #   ./build_desktop.sh [--release] [--version 1.0.0] [--keep-python] [--server-only]
 #
 # Output:
-#   dist/Modelator-Linux/                          (portable directory)
-#   dist/release/Modelator-v<ver>-Linux-x64-Portable.tar.gz  (with --release)
+#   dist/Whizzfer-Linux/                          (portable directory)
+#   dist/release/Whizzfer-v<ver>-Linux-x64-Portable.tar.gz  (with --release)
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DIST_NAME="Modelator-Linux"
+DIST_NAME="Whizzfer-Linux"
 DIST="$REPO/dist/$DIST_NAME"
 STAGE="$REPO/dist/_nsh_stage_linux"
 OUT_RELEASE="$REPO/dist/release"
@@ -37,7 +37,7 @@ done
 
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$HOME/.nsh/bin:$PATH"
 if [ -z "${CARGO_TARGET_DIR:-}" ]; then
-    export CARGO_TARGET_DIR="$HOME/.cache/modelator-linux-target"
+    export CARGO_TARGET_DIR="$HOME/.cache/whizzfer-linux-target"
 fi
 
 # Resolve version from desktop/nsh.json when --version is not given
@@ -47,8 +47,8 @@ fi
 NSH_VER="${APP_VERSION%%-*}"
 
 # Verify engine shared libraries exist
-if [ ! -f "$REPO/build/libmodelator.so" ] || [ ! -f "$REPO/build_m5/libm5.so" ] || [ ! -f "$REPO/build_mg/libmg.so" ]; then
-    echo "[error] Linux CUDA engine binaries not found (build/libmodelator.so, build_m5/libm5.so, and/or build_mg/libmg.so)."
+if [ ! -f "$REPO/build/libwhizzfer.so" ] || [ ! -f "$REPO/build_m5/libm5.so" ] || [ ! -f "$REPO/build_mg/libmg.so" ]; then
+    echo "[error] Linux CUDA engine binaries not found (build/libwhizzfer.so, build_m5/libm5.so, and/or build_mg/libmg.so)."
     echo "        Build them first with: ./build.sh && ./build_m5.sh && ./build_mg.sh"
     exit 1
 fi
@@ -70,8 +70,8 @@ if [ "$SERVER_ONLY" -eq 0 ]; then
         cd "$REPO/desktop"
         nsh package --target linux --app-version "$NSH_VER" --out "$STAGE"
     )
-    if [ ! -f "$STAGE/Modelator/Modelator" ]; then
-        echo "[error] nsh package did not produce $STAGE/Modelator/Modelator"
+    if [ ! -f "$STAGE/Whizzfer/Whizzfer" ]; then
+        echo "[error] nsh package did not produce $STAGE/Whizzfer/Whizzfer"
         exit 1
     fi
 else
@@ -85,8 +85,8 @@ fi
 mkdir -p "$DIST"
 
 if [ "$SERVER_ONLY" -eq 0 ]; then
-    cp -a "$STAGE/Modelator/." "$DIST/"
-    chmod +x "$DIST/Modelator"
+    cp -a "$STAGE/Whizzfer/." "$DIST/"
+    chmod +x "$DIST/Whizzfer"
     mkdir -p "$DIST/nsh"
     if [ -f "$REPO/desktop/assets/icon.svg" ] && [ ! -f "$DIST/nsh/icon.svg" ]; then
         cp -f "$REPO/desktop/assets/icon.svg" "$DIST/nsh/icon.svg"
@@ -104,8 +104,8 @@ tar -C "$REPO/server" \
     -cf - . | tar -C "$DIST/server" -xf -
 
 mkdir -p "$DIST/build" "$DIST/build_m5" "$DIST/build_mg" "$DIST/data"
-cp -f "$REPO/build/libmodelator.so" "$DIST/build/"
-[ -f "$REPO/build/modelator" ] && cp -f "$REPO/build/modelator" "$DIST/build/" && chmod +x "$DIST/build/modelator"
+cp -f "$REPO/build/libwhizzfer.so" "$DIST/build/"
+[ -f "$REPO/build/whizzfer" ] && cp -f "$REPO/build/whizzfer" "$DIST/build/" && chmod +x "$DIST/build/whizzfer"
 
 cp -f "$REPO/build_m5/libm5.so" "$DIST/build_m5/"
 [ -f "$REPO/build_m5/m5" ] && cp -f "$REPO/build_m5/m5" "$DIST/build_m5/" && chmod +x "$DIST/build_m5/m5"
@@ -120,15 +120,15 @@ cp -f "$REPO/build_mg/libmg.so" "$DIST/build_mg/"
 [ -f "$REPO/THIRD_PARTY_NOTICES.md" ] && cp -f "$REPO/THIRD_PARTY_NOTICES.md" "$DIST/"
 
 if [ "$RELEASE_MODE" -eq 1 ]; then
-    rm -f "$DIST/modelator.json"
+    rm -f "$DIST/whizzfer.json"
 fi
 
 # Generate headless server launcher (works without GTK4 / display server)
-cat > "$DIST/modelator-server" <<'EOF'
+cat > "$DIST/whizzfer-server" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Resolve symlinks so ~/.local/bin/modelator-server locates its installation directory
+# Resolve symlinks so ~/.local/bin/whizzfer-server locates its installation directory
 SOURCE="${BASH_SOURCE[0]}"
 while [ -L "$SOURCE" ]; do
     DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
@@ -138,19 +138,19 @@ done
 DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
 
 export PYTHONUNBUFFERED=1
-if [ -z "${MODELATOR_CONFIG:-}" ]; then
+if [ -z "${WHIZZFER_CONFIG:-}" ]; then
     if [ -f "$DIR/.installed" ] || [ ! -w "$DIR" ]; then
-        CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/modelator"
+        CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/whizzfer"
         mkdir -p "$CFG_DIR"
-        export MODELATOR_CONFIG="$CFG_DIR/modelator.json"
+        export WHIZZFER_CONFIG="$CFG_DIR/whizzfer.json"
     else
-        export MODELATOR_CONFIG="$DIR/modelator.json"
+        export WHIZZFER_CONFIG="$DIR/whizzfer.json"
     fi
 fi
 
 exec "$DIR/runtime/python/bin/python3" -I -u "$DIR/server/ui_server.py" "$@"
 EOF
-chmod +x "$DIST/modelator-server"
+chmod +x "$DIST/whizzfer-server"
 
 # Generate optional 1-command per-user installer & uninstaller
 cat > "$DIST/install.sh" <<'EOF'
@@ -173,33 +173,33 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-APP_DIR="$PREFIX/share/modelator"
+APP_DIR="$PREFIX/share/whizzfer"
 BIN_DIR="$PREFIX/bin"
 DESKTOP_DIR="$PREFIX/share/applications"
 ICON_DIR="$PREFIX/share/icons/hicolor/scalable/apps"
-APP_ID="com.miyurusagarage.modelator"
+APP_ID="com.whizzlewhizzle.whizzfer"
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    echo "Removing Modelator from $PREFIX..."
+    echo "Removing Whizzfer from $PREFIX..."
     rm -rf "$APP_DIR"
-    rm -f "$BIN_DIR/modelator" "$BIN_DIR/modelator-server"
+    rm -f "$BIN_DIR/whizzfer" "$BIN_DIR/whizzfer-server"
     rm -f "$DESKTOP_DIR/$APP_ID.desktop" "$ICON_DIR/$APP_ID.svg"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
-    echo "Done. Your config remains untouched at ${XDG_CONFIG_HOME:-$HOME/.config}/modelator/modelator.json"
+    echo "Done. Your config remains untouched at ${XDG_CONFIG_HOME:-$HOME/.config}/whizzfer/whizzfer.json"
     exit 0
 fi
 
-echo "Installing Modelator into $APP_DIR..."
+echo "Installing Whizzfer into $APP_DIR..."
 mkdir -p "$PREFIX/share" "$BIN_DIR"
 rm -rf "$APP_DIR"
 cp -a "$SRC_DIR" "$APP_DIR"
 touch "$APP_DIR/.installed"
-chmod +x "$APP_DIR/modelator-server"
-ln -sfn "$APP_DIR/modelator-server" "$BIN_DIR/modelator-server"
+chmod +x "$APP_DIR/whizzfer-server"
+ln -sfn "$APP_DIR/whizzfer-server" "$BIN_DIR/whizzfer-server"
 
-if [ -f "$APP_DIR/Modelator" ]; then
-    chmod +x "$APP_DIR/Modelator"
-    ln -sfn "$APP_DIR/Modelator" "$BIN_DIR/modelator"
+if [ -f "$APP_DIR/Whizzfer" ]; then
+    chmod +x "$APP_DIR/Whizzfer"
+    ln -sfn "$APP_DIR/Whizzfer" "$BIN_DIR/whizzfer"
     mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
     if [ -f "$APP_DIR/nsh/icon.svg" ]; then
         cp -f "$APP_DIR/nsh/icon.svg" "$ICON_DIR/$APP_ID.svg"
@@ -207,9 +207,9 @@ if [ -f "$APP_DIR/Modelator" ]; then
     cat > "$DESKTOP_DIR/$APP_ID.desktop" <<DESK
 [Desktop Entry]
 Type=Application
-Name=Modelator
+Name=Whizzfer
 Comment=Local GPU LLM Inference Server & Control Plane
-Exec=$APP_DIR/Modelator
+Exec=$APP_DIR/Whizzfer
 Icon=$APP_ID
 StartupWMClass=$APP_ID
 Terminal=false
@@ -220,12 +220,12 @@ DESK
 fi
 
 echo ""
-echo "Modelator installed successfully!"
-echo "  Config file : ${XDG_CONFIG_HOME:-$HOME/.config}/modelator/modelator.json"
-if [ -f "$APP_DIR/Modelator" ]; then
-    echo "  Desktop GUI : modelator  (or launch 'Modelator' from your application menu)"
+echo "Whizzfer installed successfully!"
+echo "  Config file : ${XDG_CONFIG_HOME:-$HOME/.config}/whizzfer/whizzfer.json"
+if [ -f "$APP_DIR/Whizzfer" ]; then
+    echo "  Desktop GUI : whizzfer  (or launch 'Whizzfer' from your application menu)"
 fi
-echo "  Headless UI : modelator-server [--host 0.0.0.0 --port 8093]"
+echo "  Headless UI : whizzfer-server [--host 0.0.0.0 --port 8093]"
 echo "  Uninstall   : $APP_DIR/install.sh --uninstall"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
@@ -240,27 +240,27 @@ chmod +x "$DIST/install.sh"
 
 # Generate quick-start README inside the portable bundle
 cat > "$DIST/README-Linux.txt" <<EOF
-Modelator v${APP_VERSION} (Linux x64 Portable)
+Whizzfer v${APP_VERSION} (Linux x64 Portable)
 ==============================================
 
 No Python or CUDA Toolkit installation is required — only an NVIDIA Linux driver
 (and GTK 4.14+ for the native desktop window; headless server mode needs no GUI).
 
 1. Run immediately (portable, zero installation)
-   - Desktop App : ./Modelator
-   - Headless/Web: ./modelator-server --port 8093
+   - Desktop App : ./Whizzfer
+   - Headless/Web: ./whizzfer-server --port 8093
      (Then open http://127.0.0.1:8093 in a browser, or pass --host 0.0.0.0 for LAN)
 
 2. Optional: Install to your app launcher & ~/.local/bin
    ./install.sh
-   (Config is then stored in ~/.config/modelator/modelator.json so upgrades keep your settings.)
+   (Config is then stored in ~/.config/whizzfer/whizzfer.json so upgrades keep your settings.)
    To uninstall later:
-   ~/.local/share/modelator/install.sh --uninstall
+   ~/.local/share/whizzfer/install.sh --uninstall
 
 3. Requirements
    - Linux x86_64 (glibc 2.39+ / Ubuntu 24.04+, Fedora 40+, Debian 13+, Arch, Mint 22+)
    - NVIDIA GPU driver (RTX 30xx / 40xx / 50xx)
-   - For ./Modelator GUI: GTK 4.14+ (standard on modern GNOME/Ubuntu/Fedora/Arch desktops)
+   - For ./Whizzfer GUI: GTK 4.14+ (standard on modern GNOME/Ubuntu/Fedora/Arch desktops)
 EOF
 
 echo "=== [4/5] Building Isolated Portable Linux Python 3.12 Runtime ==="
@@ -279,7 +279,7 @@ env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C.UTF-8 \
 import sys, ctypes
 sys.path.insert(0, '$DIST/server')
 import settings, hf_download, httpguard, serve, serve_m5, serve_mg, ui_server
-q = ctypes.CDLL('$DIST/build/libmodelator.so')
+q = ctypes.CDLL('$DIST/build/libwhizzfer.so')
 m = ctypes.CDLL('$DIST/build_m5/libm5.so')
 g = ctypes.CDLL('$DIST/build_mg/libmg.so')
 assert q.mdl_version() >= 10, f'unexpected qwen version {q.mdl_version()}'
@@ -293,9 +293,9 @@ rm -rf "$STAGE"
 if [ "$RELEASE_MODE" -eq 1 ]; then
     mkdir -p "$OUT_RELEASE"
     if [ "$SERVER_ONLY" -eq 1 ]; then
-        ARCHIVE_NAME="Modelator-v${APP_VERSION}-Linux-x64-Server.tar.gz"
+        ARCHIVE_NAME="Whizzfer-v${APP_VERSION}-Linux-x64-Server.tar.gz"
     else
-        ARCHIVE_NAME="Modelator-v${APP_VERSION}-Linux-x64-Portable.tar.gz"
+        ARCHIVE_NAME="Whizzfer-v${APP_VERSION}-Linux-x64-Portable.tar.gz"
     fi
     ARCHIVE_PATH="$OUT_RELEASE/$ARCHIVE_NAME"
     echo "Creating release archive: $ARCHIVE_PATH ..."
@@ -309,9 +309,9 @@ if [ "$RELEASE_MODE" -eq 1 ]; then
 fi
 
 echo ""
-echo "[ok] Portable Linux Modelator bundle built at:"
+echo "[ok] Portable Linux Whizzfer bundle built at:"
 echo "     $DIST"
 if [ "$SERVER_ONLY" -eq 0 ]; then
-    echo "     Desktop GUI : $DIST/Modelator"
+    echo "     Desktop GUI : $DIST/Whizzfer"
 fi
-echo "     Server CLI  : $DIST/modelator-server"
+echo "     Server CLI  : $DIST/whizzfer-server"

@@ -669,7 +669,7 @@ export function DeploymentDetailView(props: {
                         Start automatically
                       </Text>
                       <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
-                        Launch this deployment when Modelator starts.
+                        Launch this deployment when Whizzfer starts.
                       </Text>
                     </View>
                     <ToggleSwitch checked={formAutostart()} onChange={(v) => formAutostart.set(v)} />

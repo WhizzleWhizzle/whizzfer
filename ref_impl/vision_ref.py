@@ -3,7 +3,7 @@
 Written from transformers' Qwen3-VL vision tower, independently of src/vision.cu: it works on the patch grid in
 natural (row, column) order and moves to the merger's 2 x 2 group order only before the merger.
 
-  python ref_impl/vision_ref.py IMAGE [--mmproj FILE] [--max-tokens N] [--dll build/modelator.dll] [--dev 1]
+  python ref_impl/vision_ref.py IMAGE [--mmproj FILE] [--max-tokens N] [--dll build/whizzfer.dll] [--dev 1]
 
 With --dll it also runs the CUDA encoder (mdl_vision_create / mdl_vision_encode) on the same pixels and prints how
 far apart the two are.
@@ -111,7 +111,7 @@ def encode(kv, W, rgb):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("image")
-    ap.add_argument("--mmproj", default=None, help="the mmproj GGUF (default: the mmproj setting in modelator.json)")
+    ap.add_argument("--mmproj", default=None, help="the mmproj GGUF (default: the mmproj setting in whizzfer.json)")
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--dll", default=None)
     ap.add_argument("--dev", type=int, default=1)
@@ -119,7 +119,7 @@ def main():
     a = ap.parse_args()
     a.mmproj = a.mmproj or cfg.abspath(cfg.resolve().get("mmproj"))
     if not a.mmproj:
-        ap.error("no mmproj: pass --mmproj or set mmproj in modelator.json")
+        ap.error("no mmproj: pass --mmproj or set mmproj in whizzfer.json")
     raw, (gh, gw) = vision_prep.load_image(open(a.image, "rb").read(), max_tokens=a.max_tokens)
     rgb = np.frombuffer(raw, dtype=np.uint8).reshape(gh * 32, gw * 32, 3)
     print(f"image {a.image}: resized to {rgb.shape[1]} x {rgb.shape[0]}, {gh} x {gw} = {gh * gw} tokens")

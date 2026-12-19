@@ -1,4 +1,4 @@
-name: Release Modelator Desktop (Windows & Linux x64)
+name: Release Whizzfer Desktop (Windows & Linux x64)
 
 on:
   push:
@@ -112,7 +112,7 @@ jobs:
     name: Build Windows x64 Installer & Portable Bundle
     needs: meta
     if: needs.meta.outputs.build_windows == 'true'
-    runs-on: [self-hosted, Windows, X64, modelator-release]
+    runs-on: [self-hosted, Windows, X64, whizzfer-release]
     timeout-minutes: 120
 
     env:
@@ -164,7 +164,7 @@ jobs:
           }
           if (-not $py) { throw "Python 3.12 not found on runner" }
 
-          $venvDir = "D:\modelator-runner\venv-py312"
+          $venvDir = "D:\whizzfer-runner\venv-py312"
           if (-not (Test-Path "$venvDir\Scripts\python.exe")) {
             & $py -m venv $venvDir
           }
@@ -179,9 +179,9 @@ jobs:
           } else {
             Write-Host "Using cached runner venv ($venvDir)"
           }
-          echo "MODELATOR_PY=$venvPy" >> $env:GITHUB_ENV
+          echo "WHIZZFER_PY=$venvPy" >> $env:GITHUB_ENV
 
-      - name: Build or restore cached Qwen4 engine (modelator.dll + modelator.exe)
+      - name: Build or restore cached Qwen4 engine (whizzfer.dll + whizzfer.exe)
         shell: pwsh
         env:
           CUDA_ARCH: ${{ needs.meta.outputs.cuda_arch }}
@@ -196,23 +196,23 @@ jobs:
           }
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
           $hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').Substring(0, 16).ToLowerInvariant()
-          $cacheDir = "D:\modelator-runner\cuda-cache\qwen4-$hash"
+          $cacheDir = "D:\whizzfer-runner\cuda-cache\qwen4-$hash"
 
           New-Item -ItemType Directory -Force "build" | Out-Null
-          if ((Test-Path "$cacheDir\modelator.dll") -and (Test-Path "$cacheDir\modelator.exe")) {
+          if ((Test-Path "$cacheDir\whizzfer.dll") -and (Test-Path "$cacheDir\whizzfer.exe")) {
             Write-Host "CUDA cache HIT: $cacheDir"
-            Copy-Item "$cacheDir\modelator.dll" "build\" -Force
-            Copy-Item "$cacheDir\modelator.exe" "build\" -Force
+            Copy-Item "$cacheDir\whizzfer.dll" "build\" -Force
+            Copy-Item "$cacheDir\whizzfer.exe" "build\" -Force
           } else {
             Write-Host "CUDA cache MISS ($hash): compiling Qwen4 engine for sm $env:CUDA_ARCH..."
             cmd /c "call build.bat"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Remove-Item -Recurse -Force "build\obj" -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force $cacheDir | Out-Null
-            Copy-Item "build\modelator.dll" "$cacheDir\" -Force
-            Copy-Item "build\modelator.exe" "$cacheDir\" -Force
+            Copy-Item "build\whizzfer.dll" "$cacheDir\" -Force
+            Copy-Item "build\whizzfer.exe" "$cacheDir\" -Force
           }
-          Get-Item "build\modelator.dll", "build\modelator.exe" | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB, 2)}}
+          Get-Item "build\whizzfer.dll", "build\whizzfer.exe" | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB, 2)}}
 
       - name: Build or restore cached Mistral 5 Nano engine (m5.dll + m5.exe)
         shell: pwsh
@@ -229,7 +229,7 @@ jobs:
           }
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
           $hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').Substring(0, 16).ToLowerInvariant()
-          $cacheDir = "D:\modelator-runner\cuda-cache\m5-$hash"
+          $cacheDir = "D:\whizzfer-runner\cuda-cache\m5-$hash"
 
           New-Item -ItemType Directory -Force "build_m5" | Out-Null
           if ((Test-Path "$cacheDir\m5.dll") -and (Test-Path "$cacheDir\m5.exe")) {
@@ -262,7 +262,7 @@ jobs:
           }
           $bytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
           $hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash($bytes)) -replace '-', '').Substring(0, 16).ToLowerInvariant()
-          $cacheDir = "D:\modelator-runner\cuda-cache\mg-$hash"
+          $cacheDir = "D:\whizzfer-runner\cuda-cache\mg-$hash"
 
           New-Item -ItemType Directory -Force "build_mg" | Out-Null
           if ((Test-Path "$cacheDir\mg.dll") -and (Test-Path "$cacheDir\mg.exe")) {
@@ -297,14 +297,14 @@ jobs:
       - name: Verify bundled portable layout and isolated Python runtime
         shell: pwsh
         run: |
-          $root = Join-Path $PWD "dist\ModelatorDesktop"
+          $root = Join-Path $PWD "dist\WhizzferDesktop"
           $required = @(
-            "Modelator.exe",
+            "Whizzfer.exe",
             "dxcompiler.dll",
             "nsh\bundle.nshc",
             "nsh\icon.ico",
-            "build\modelator.dll",
-            "build\modelator.exe",
+            "build\whizzfer.dll",
+            "build\whizzfer.exe",
             "build_m5\m5.dll",
             "build_m5\m5.exe",
             "build_mg\mg.dll",
@@ -323,8 +323,8 @@ jobs:
             $full = Join-Path $root $rel
             if (-not (Test-Path $full)) { throw "Missing required bundle file: $rel" }
           }
-          if (Test-Path (Join-Path $root "modelator.json")) {
-            throw "Unexpected local modelator.json found inside release bundle!"
+          if (Test-Path (Join-Path $root "whizzfer.json")) {
+            throw "Unexpected local whizzfer.json found inside release bundle!"
           }
           $py = Join-Path $root "runtime\python\python.exe"
           $srv = Join-Path $root "server"
@@ -336,12 +336,12 @@ jobs:
         run: |
           $ver = "${{ needs.meta.outputs.version }}"
           $issVer = "${{ needs.meta.outputs.iss_version }}"
-          $bundleDir = Join-Path $PWD "dist\ModelatorDesktop"
+          $bundleDir = Join-Path $PWD "dist\WhizzferDesktop"
           $outDir = Join-Path $PWD "dist\release"
           New-Item -ItemType Directory -Force $outDir | Out-Null
 
-          $setupBase = "Modelator-v$ver-Windows-x64-Setup"
-          $zipPath = Join-Path $outDir "Modelator-v$ver-Windows-x64-Portable.zip"
+          $setupBase = "Whizzfer-v$ver-Windows-x64-Setup"
+          $zipPath = Join-Path $outDir "Whizzfer-v$ver-Windows-x64-Portable.zip"
 
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
@@ -360,7 +360,7 @@ jobs:
             "/DSourceDir=$bundleDir" `
             "/DOutputDir=$outDir" `
             "/DOutputBase=$setupBase" `
-            "desktop\installer\Modelator.iss"
+            "desktop\installer\Whizzfer.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $7z = Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
@@ -369,7 +369,7 @@ jobs:
           }
           if ($7z) {
             Push-Location (Join-Path $PWD "dist")
-            & $7z a -tzip -mx=5 $zipPath "ModelatorDesktop"
+            & $7z a -tzip -mx=5 $zipPath "WhizzferDesktop"
             Pop-Location
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
@@ -389,7 +389,7 @@ jobs:
       - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Modelator-v${{ needs.meta.outputs.version }}-Windows-x64
+          name: Whizzfer-v${{ needs.meta.outputs.version }}-Windows-x64
           path: dist/release/*
           retention-days: 14
           if-no-files-found: error
@@ -463,7 +463,7 @@ jobs:
       - name: Configure CUDA environment
         run: |
           echo "CUDA_PATH=$HOME/cuda" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_DIR=$HOME/.cache/modelator-linux-target" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$HOME/.cache/whizzfer-linux-target" >> "$GITHUB_ENV"
           echo "$HOME/cuda/bin" >> "$GITHUB_PATH"
           "$HOME/cuda/bin/nvcc" --version
 
@@ -472,8 +472,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            build/libmodelator.so
-            build/modelator
+            build/libwhizzfer.so
+            build/whizzfer
           key: linux-cuda129-qwen4-${{ needs.meta.outputs.cuda_arch }}-${{ hashFiles('build.sh', 'src/*.cu', 'src/*.cpp', 'src/*.h') }}
 
       - name: Build Qwen4 Linux CUDA engine
@@ -484,7 +484,7 @@ jobs:
           chmod +x build.sh
           ./build.sh
           rm -rf build/obj_linux
-          ls -lh build/libmodelator.so build/modelator
+          ls -lh build/libwhizzfer.so build/whizzfer
 
       - name: Cache Mistral 5 Nano Linux CUDA engine
         id: m5-cache
@@ -537,9 +537,9 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            ~/.cache/modelator-linux-target
-            ~/.cache/modelator-standalone-py
-          key: linux-rust-nsh-${{ hashFiles('desktop/nsh.json', 'desktop/ext/modelator-native/Cargo.toml', 'desktop/ext/modelator-native/src/lib.rs') }}
+            ~/.cache/whizzfer-linux-target
+            ~/.cache/whizzfer-standalone-py
+          key: linux-rust-nsh-${{ hashFiles('desktop/nsh.json', 'desktop/ext/whizzfer-native/Cargo.toml', 'desktop/ext/whizzfer-native/src/lib.rs') }}
           restore-keys: |
             linux-rust-nsh-
 
@@ -565,23 +565,23 @@ jobs:
         run: |
           set -euo pipefail
           VER="${{ needs.meta.outputs.version }}"
-          ARCHIVE="dist/release/Modelator-v${VER}-Linux-x64-Portable.tar.gz"
+          ARCHIVE="dist/release/Whizzfer-v${VER}-Linux-x64-Portable.tar.gz"
           test -f "$ARCHIVE"
 
           rm -rf /tmp/verify_linux
           mkdir -p /tmp/verify_linux
           tar -xzf "$ARCHIVE" -C /tmp/verify_linux
-          ROOT="/tmp/verify_linux/Modelator-Linux"
+          ROOT="/tmp/verify_linux/Whizzfer-Linux"
 
           for rel in \
-            Modelator \
-            modelator-server \
+            Whizzfer \
+            whizzfer-server \
             install.sh \
             README-Linux.txt \
             nsh/bundle.nshc \
             nsh/icon.svg \
-            build/libmodelator.so \
-            build/modelator \
+            build/libwhizzfer.so \
+            build/whizzfer \
             build_m5/libm5.so \
             build_m5/m5 \
             build_mg/libmg.so \
@@ -598,22 +598,22 @@ jobs:
             test -e "$ROOT/$rel" || { echo "Missing required bundle file: $rel"; exit 1; }
           done
 
-          if [ -e "$ROOT/modelator.json" ]; then
-            echo "Unexpected local modelator.json found inside Linux release bundle!"
+          if [ -e "$ROOT/whizzfer.json" ]; then
+            echo "Unexpected local whizzfer.json found inside Linux release bundle!"
             exit 1
           fi
 
-          echo "--- Check shared library links of Modelator binary ---"
-          if ldd "$ROOT/Modelator" | grep -q "not found"; then
-            ldd "$ROOT/Modelator"
-            echo "Missing shared library dependency in Modelator binary!"
+          echo "--- Check shared library links of Whizzfer binary ---"
+          if ldd "$ROOT/Whizzfer" | grep -q "not found"; then
+            ldd "$ROOT/Whizzfer"
+            echo "Missing shared library dependency in Whizzfer binary!"
             exit 1
           fi
 
-          echo "--- Isolated env -i smoke test of modelator-server ---"
+          echo "--- Isolated env -i smoke test of whizzfer-server ---"
           env -i PATH=/usr/bin:/bin HOME=/tmp/verify_linux LANG=C.UTF-8 \
-            MODELATOR_FAKE_ENGINES=1 \
-            "$ROOT/modelator-server" --port 18096 --no-load >/tmp/verify_srv.log 2>&1 &
+            WHIZZFER_FAKE_ENGINES=1 \
+            "$ROOT/whizzfer-server" --port 18096 --no-load >/tmp/verify_srv.log 2>&1 &
           SRV_PID=$!
           trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
 
@@ -630,7 +630,7 @@ jobs:
       - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Modelator-v${{ needs.meta.outputs.version }}-Linux-x64
+          name: Whizzfer-v${{ needs.meta.outputs.version }}-Linux-x64
           path: dist/release/*
           retention-days: 14
           if-no-files-found: error
@@ -650,7 +650,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: Modelator-v*
+          pattern: Whizzfer-v*
           path: release-assets
           merge-multiple: true
 
@@ -667,45 +667,45 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.meta.outputs.tag }}
-          name: Modelator ${{ needs.meta.outputs.tag }}
+          name: Whizzfer ${{ needs.meta.outputs.tag }}
           prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: release-assets/*
           body: |
-            ## Modelator ${{ needs.meta.outputs.tag }} (Windows & Linux x64)
+            ## Whizzfer ${{ needs.meta.outputs.tag }} (Windows & Linux x64)
 
             Self-contained native desktop app (built with [Native Shell (`nsh`)](https://nsh.dev)) and local OpenAI-compatible inference server bundling all three CUDA engines (**Mistral 5 Nano 95B-A7B**, **Qwen4-35B-A3B**, and **Muse Glimmer 1.5 30B**) and an isolated Python 3.12 runtime — **no Python or CUDA Toolkit installation required**.
 
             ### Downloads
             - **Windows x64**
-              - **`Modelator-v${{ needs.meta.outputs.version }}-Windows-x64-Setup.exe`** — Recommended Windows installer (per-user install, Start Menu & Desktop shortcuts, clean uninstaller).
-              - **`Modelator-v${{ needs.meta.outputs.version }}-Windows-x64-Portable.zip`** — Extract anywhere and launch `ModelatorDesktop\Modelator.exe`.
+              - **`Whizzfer-v${{ needs.meta.outputs.version }}-Windows-x64-Setup.exe`** — Recommended Windows installer (per-user install, Start Menu & Desktop shortcuts, clean uninstaller).
+              - **`Whizzfer-v${{ needs.meta.outputs.version }}-Windows-x64-Portable.zip`** — Extract anywhere and launch `WhizzferDesktop\Whizzfer.exe`.
             - **Linux x64**
-              - **`Modelator-v${{ needs.meta.outputs.version }}-Linux-x64-Portable.tar.gz`** — Self-contained portable archive containing both the native GTK 4 desktop app (`./Modelator`) and the headless Web/API server (`./modelator-server`), plus an optional one-command installer (`./install.sh`).
+              - **`Whizzfer-v${{ needs.meta.outputs.version }}-Linux-x64-Portable.tar.gz`** — Self-contained portable archive containing both the native GTK 4 desktop app (`./Whizzfer`) and the headless Web/API server (`./whizzfer-server`), plus an optional one-command installer (`./install.sh`).
             - **`SHA256SUMS.txt`** — SHA-256 verification checksums for all artifacts.
 
             ### Quick Start (Linux)
             ```bash
-            tar -xzf Modelator-v${{ needs.meta.outputs.version }}-Linux-x64-Portable.tar.gz
-            cd Modelator-Linux
+            tar -xzf Whizzfer-v${{ needs.meta.outputs.version }}-Linux-x64-Portable.tar.gz
+            cd Whizzfer-Linux
 
             # Option A: Launch the native desktop app immediately
-            ./Modelator
+            ./Whizzfer
 
             # Option B: Install to your application menu & ~/.local/bin (recommended)
             ./install.sh
 
             # Option C: Run headless on a GPU server / SSH / WSL2 (no desktop GUI required)
-            ./modelator-server --host 0.0.0.0 --port 8093
+            ./whizzfer-server --host 0.0.0.0 --port 8093
             ```
 
             ### First Launch
-            1. Open **Modelator** (or visit `http://127.0.0.1:8093` in server mode) — the bundled inference server starts automatically in the background.
+            1. Open **Whizzfer** (or visit `http://127.0.0.1:8093` in server mode) — the bundled inference server starts automatically in the background.
             2. Go to **Models** to download **Mistral 5 Nano**, **Qwen4-35B-A3B**, or **Muse Glimmer 1.5** directly from Hugging Face (resumable), or scan an existing local model folder.
             3. Launch a deployment to chat in the Playground or call the local OpenAI-compatible API at `http://127.0.0.1:8092/v1`.
 
             ### Hardware & Driver Requirements
             - **Windows:** Windows 10 / 11 (x64)
-            - **Linux:** x86_64 with glibc 2.39+ (Ubuntu 24.04+, Fedora 40+, Debian 13+, Arch, Linux Mint 22+, WSL2); GTK 4.14+ for `./Modelator` GUI (headless `./modelator-server` needs no GUI libraries)
+            - **Linux:** x86_64 with glibc 2.39+ (Ubuntu 24.04+, Fedora 40+, Debian 13+, Arch, Linux Mint 22+, WSL2); GTK 4.14+ for `./Whizzfer` GUI (headless `./whizzfer-server` needs no GUI libraries)
             - **GPUs:** NVIDIA RTX 30xx / 40xx / 50xx (compiled for CUDA `sm`: `${{ needs.meta.outputs.cuda_arch }}`; requires a recent NVIDIA driver; ~22 GB combined VRAM recommended)
             - **RAM:** 32 GB+ for Qwen4-35B-A3B / Muse Glimmer 1.5, 64 GB recommended for Mistral 5 Nano

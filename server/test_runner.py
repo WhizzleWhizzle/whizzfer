@@ -1,4 +1,4 @@
-"""The UI's Tests page: correctness checks and benchmarks run through the command-line engine (modelator.exe).
+"""The UI's Tests page: correctness checks and benchmarks run through the command-line engine (whizzfer.exe).
 
 The list is fixed here (the browser only picks test ids). Each test loads its own copy of the model, so the engine
 server must be unloaded first. Test prompts are tokenized at run time with the configured tokenizer from text in this
@@ -29,7 +29,7 @@ def _f(rx, text, cast=float):
 
 
 def run_metrics(out):
-    """numbers from a modelator.exe generation run (the 'prompt ... gen ...' line)"""
+    """numbers from a whizzfer.exe generation run (the 'prompt ... gen ...' line)"""
     m = {}
     r = re.search(r"^prompt (\d+) tok ([\d.]+) s \(([\d.]+) tok/s\)(?:\s+gen (\d+) tok ([\d.]+) s \(([\d.]+) tok/s\))?"
                   r"(?:\s+draft acceptance ([\d.]+)\s+passes (\d+), tokens/pass ([\d.]+))?", out, re.M)
@@ -178,7 +178,7 @@ def _repo_text():
 
 
 def prompt_file(spec, values, chat=None):
-    """writes the prompt's token ids (comma-separated, as modelator.exe reads them) to .work/; returns the path"""
+    """writes the prompt's token ids (comma-separated, as whizzfer.exe reads them) to .work/; returns the path"""
     os.makedirs(WORK, exist_ok=True)
     chat = chat or _chat(values)
     if isinstance(spec, tuple):

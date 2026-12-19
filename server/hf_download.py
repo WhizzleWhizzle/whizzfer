@@ -1,4 +1,4 @@
-"""Resumable Hugging Face model downloader and local model folder scanner for modelator.
+"""Resumable Hugging Face model downloader and local model folder scanner for whizzfer.
 
 Stdlib only (zero extra pip dependencies): handles HF redirects safely (strips Authorization on cross-origin
 S3/CDN redirects), resumes partial downloads with HTTP Range headers via `.part` files, tracks live speed/ETA,
@@ -13,7 +13,7 @@ import urllib.parse
 import urllib.request
 
 HF_BASE = "https://huggingface.co"
-UA = "modelator-desktop/1.0"
+UA = "whizzfer-desktop/1.0"
 
 # Static file manifests for Qwen4-35B-A3B (Unsloth UD-IQ4_XS + engram + Qwen tokenizer + optional vision mmproj)
 QWEN4_FILES = [

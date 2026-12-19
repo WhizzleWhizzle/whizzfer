@@ -1,7 +1,7 @@
 @echo off
-REM modelator API server only (no UI): http://127.0.0.1:8092/v1/chat/completions (OpenAI-compatible, greedy, one
-REM request at a time). Uses the settings in modelator.json (model paths, context, ...; see docs\SETTINGS.md).
-REM Usage: start-modelator.bat [mode]
+REM whizzfer API server only (no UI): http://127.0.0.1:8092/v1/chat/completions (OpenAI-compatible, greedy, one
+REM request at a time). Uses the settings in whizzfer.json (model paths, context, ...; see docs\SETTINGS.md).
+REM Usage: start-whizzfer.bat [mode]
 REM   confidence  up to 2 MTP drafts a step, the second only when the draft head is confident (default)
 REM   draft1      1 draft a step (slightly faster on plain prose)
 REM   draft2      2 drafts a step

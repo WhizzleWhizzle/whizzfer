@@ -3,7 +3,7 @@ setlocal enabledelayedexpansion
 
 set "REPO=%~dp0"
 if "%REPO:~-1%"=="\" set "REPO=%REPO:~0,-1%"
-set "DIST=%REPO%\dist\ModelatorDesktop"
+set "DIST=%REPO%\dist\WhizzferDesktop"
 set "STAGE=%REPO%\dist\_nsh_stage"
 if "%CARGO_TARGET_DIR%"=="" set "CARGO_TARGET_DIR=%REPO%\desktop\target"
 set "KEEP_PY=0"
@@ -65,7 +65,7 @@ if "%RELEASE_MODE%"=="1" (
     )
 )
 if not exist "%DIST%" mkdir "%DIST%"
-robocopy "%STAGE%\Modelator" "%DIST%" /E /NFL /NDL /NJH /NJS /NC /NS >nul
+robocopy "%STAGE%\Whizzfer" "%DIST%" /E /NFL /NDL /NJH /NJS /NC /NS >nul
 if errorlevel 8 (
     echo [error] failed copying packaged NSH app
     exit /b 1
@@ -79,8 +79,8 @@ if errorlevel 8 (
 )
 
 if not exist "%DIST%\build" mkdir "%DIST%\build"
-if exist "%REPO%\build\modelator.dll" copy /Y "%REPO%\build\modelator.dll" "%DIST%\build\" >nul
-if exist "%REPO%\build\modelator.exe" copy /Y "%REPO%\build\modelator.exe" "%DIST%\build\" >nul
+if exist "%REPO%\build\whizzfer.dll" copy /Y "%REPO%\build\whizzfer.dll" "%DIST%\build\" >nul
+if exist "%REPO%\build\whizzfer.exe" copy /Y "%REPO%\build\whizzfer.exe" "%DIST%\build\" >nul
 
 if not exist "%DIST%\build_m5" mkdir "%DIST%\build_m5"
 if exist "%REPO%\build_m5\m5.dll" copy /Y "%REPO%\build_m5\m5.dll" "%DIST%\build_m5\" >nul
@@ -98,15 +98,15 @@ if exist "%REPO%\LICENSE" copy /Y "%REPO%\LICENSE" "%DIST%\" >nul
 if exist "%REPO%\THIRD_PARTY_NOTICES.md" copy /Y "%REPO%\THIRD_PARTY_NOTICES.md" "%DIST%\" >nul
 
 if "%RELEASE_MODE%"=="0" (
-    if exist "%REPO%\modelator.json" (
-        if not exist "%DIST%\modelator.json" copy /Y "%REPO%\modelator.json" "%DIST%\modelator.json" >nul
+    if exist "%REPO%\whizzfer.json" (
+        if not exist "%DIST%\whizzfer.json" copy /Y "%REPO%\whizzfer.json" "%DIST%\whizzfer.json" >nul
     )
 ) else (
-    if exist "%DIST%\modelator.json" del /F /Q "%DIST%\modelator.json"
+    if exist "%DIST%\whizzfer.json" del /F /Q "%DIST%\whizzfer.json"
 )
 
 echo === [4/4] Building Isolated Portable Python Runtime ===
-set "PY=%MODELATOR_PY%"
+set "PY=%WHIZZFER_PY%"
 if "%PY%"=="" set "PY=%REPO%\.venv\Scripts\python.exe"
 if not exist "%PY%" set "PY=python"
 if "%KEEP_PY%"=="1" (
@@ -124,6 +124,6 @@ if errorlevel 1 (
 :done_py
 if exist "%STAGE%" rmdir /S /Q "%STAGE%"
 echo.
-echo [ok] Portable Modelator Desktop built at:
-echo      %DIST%\Modelator.exe
+echo [ok] Portable Whizzfer Desktop built at:
+echo      %DIST%\Whizzfer.exe
 endlocal

@@ -1,4 +1,4 @@
-// modelator CLI: correctness dumps and greedy generation benchmarks.
+// whizzfer CLI: correctness dumps and greedy generation benchmarks.
 #include "engine.h"
 
 #include <cctype>
@@ -374,11 +374,11 @@ static int run_ckpt_test(Engine& eng, const std::vector<int>& tokens, bool with_
     return fails ? 5 : 0;
 }
 
-static const char* USAGE = R"(modelator: command-line engine for Qwen4-35B-A3B (benchmarks and correctness checks).
-The server and the web UI use modelator.dll; this program loads its own copy of the model.
+static const char* USAGE = R"(whizzfer: command-line engine for Qwen4-35B-A3B (benchmarks and correctness checks).
+The server and the web UI use whizzfer.dll; this program loads its own copy of the model.
 
-usage: modelator --trunk MODEL.gguf --engram NGRAM.gguf_file --tokens-file IDS.txt [options]
-  Model files can also come from the MODELATOR_MODEL / MODELATOR_NGRAM environment variables. Token files hold
+usage: whizzfer --trunk MODEL.gguf --engram NGRAM.gguf_file --tokens-file IDS.txt [options]
+  Model files can also come from the WHIZZFER_MODEL / WHIZZFER_NGRAM environment variables. Token files hold
   token ids separated by commas, spaces or newlines (the web UI's Tests page writes them to .work\).
 
 Model and memory (the same settings as docs/SETTINGS.md)
@@ -431,9 +431,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
     EngineConfig cfg;
-    // model files: --trunk / --engram, or the MODELATOR_MODEL / MODELATOR_NGRAM environment variables
-    if (const char* e = getenv("MODELATOR_MODEL")) cfg.trunk_path = e;
-    if (const char* e = getenv("MODELATOR_NGRAM")) cfg.engram_path = e;
+    // model files: --trunk / --engram, or the WHIZZFER_MODEL / WHIZZFER_NGRAM environment variables
+    if (const char* e = getenv("WHIZZFER_MODEL")) cfg.trunk_path = e;
+    if (const char* e = getenv("WHIZZFER_NGRAM")) cfg.engram_path = e;
     std::vector<int> tokens;
     std::string logits_out, layers_out;
     int dump_pos = -1, gen = 0, repeat = 1;
@@ -461,7 +461,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() {
-            if (i + 1 >= argc) { fprintf(stderr, "%s needs a value (modelator --help lists the options)\n", a.c_str()); exit(1); }
+            if (i + 1 >= argc) { fprintf(stderr, "%s needs a value (whizzfer --help lists the options)\n", a.c_str()); exit(1); }
             return argv[++i];
         };
         if (a == "--trunk") cfg.trunk_path = next();
@@ -530,14 +530,14 @@ int main(int argc, char** argv) {
         else if (a == "--prefill-chunk") cfg.prefill_chunk = atoi(next());  // tokens per prefill chunk (buffers too)
         else if (a == "--gpu0") cfg.dev0 = atoi(next());  // CUDA device of the dense weights and caches
         else if (a == "--gpu1") cfg.dev1 = atoi(next());  // CUDA device of the last layers' routed experts
-        else { fprintf(stderr, "unknown option %s (modelator --help lists the options)\n", a.c_str()); return 1; }
+        else { fprintf(stderr, "unknown option %s (whizzfer --help lists the options)\n", a.c_str()); return 1; }
     }
     if (cfg.trunk_path.empty() || cfg.engram_path.empty()) {
-        fprintf(stderr, "need the model files: --trunk MODEL.gguf --engram NGRAM.gguf (or MODELATOR_MODEL / MODELATOR_NGRAM)\n");
+        fprintf(stderr, "need the model files: --trunk MODEL.gguf --engram NGRAM.gguf (or WHIZZFER_MODEL / WHIZZFER_NGRAM)\n");
         return 1;
     }
     if (tokens.empty() && mtp_check.empty() && !moe_test) {
-        fprintf(stderr, "need a prompt: --tokens LIST or --tokens-file FILE (modelator --help lists the options)\n");
+        fprintf(stderr, "need a prompt: --tokens LIST or --tokens-file FILE (whizzfer --help lists the options)\n");
         return 1;
     }
     try {
@@ -646,7 +646,7 @@ int main(int argc, char** argv) {
                        st[0] ? st[2] / st[0] : 0.0);
             }
             printf("\n");
-            if (gen && spec && getenv("MODELATOR_SPEC_HIST")) {
+            if (gen && spec && getenv("WHIZZFER_SPEC_HIST")) {
                 // passes by tokens verified and drafts accepted: "spec_hist NT a0 a1 ... a7"
                 long long h[(NTV_MAX + 1) * NTV_MAX];
                 eng.spec_hist(h);

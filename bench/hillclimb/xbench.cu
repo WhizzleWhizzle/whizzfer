@@ -1,4 +1,4 @@
-// Cross-GPU round trip through mapped pinned host memory (modelator's exchange path): a kernel on GPU 0 and one on
+// Cross-GPU round trip through mapped pinned host memory (whizzfer's exchange path): a kernel on GPU 0 and one on
 // GPU 1 ping-pong N times. Reports the round-trip time for several payload sizes (bytes sent to GPU 1 / returned).
 // Build: nvcc -O3 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_120,code=sm_120 xbench.cu -o xbench.exe
 #include <cuda_runtime.h>

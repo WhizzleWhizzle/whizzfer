@@ -2,7 +2,7 @@
 
 ## ggml / llama.cpp
 
-Parts of modelator follow code from ggml (llama.cpp): the GGUF quantization block layouts and value tables, and a
+Parts of whizzfer follow code from ggml (llama.cpp): the GGUF quantization block layouts and value tables, and a
 few small helpers ported from it:
 
 - `src/quant.cuh`: `ld_b2` / `ld_b4`, `scale_min_k4` and `nib_table16` (ggml's `get_int_b2` / `get_int_b4`,

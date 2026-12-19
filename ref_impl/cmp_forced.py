@@ -2,7 +2,7 @@
 
 llama_forced.json: a list with one entry per position, {"ids": [top-20 token ids], "lp": [their log-probs]}, from
 llama-server's /completion with n_probs 20 on each prefix (the request vs_llama.py makes; no script here writes the file);
-logits.bin: modelator's logits for the same positions (modelator.exe --chunk-upto N --logits-out logits.bin).
+logits.bin: whizzfer's logits for the same positions (whizzfer.exe --chunk-upto N --logits-out logits.bin).
 python cmp_forced.py llama_forced.json logits.bin LABEL
 """
 import json, sys

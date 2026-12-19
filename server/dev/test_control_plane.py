@@ -1,6 +1,6 @@
 """End-to-end tests for the control plane, gateway, migration, API keys and static serving using fake engines.
 
-Runs without GPUs (MODELATOR_FAKE_ENGINES=1) on high ports with a temp copy of config.
+Runs without GPUs (WHIZZFER_FAKE_ENGINES=1) on high ports with a temp copy of config.
 Usage: .venv\\Scripts\\python.exe server/dev/test_control_plane.py
 """
 import http.client
@@ -80,7 +80,7 @@ class MigrationTest(unittest.TestCase):
         td = tempfile.mkdtemp(prefix="mdl_mig_")
         try:
             paths = _make_fake_files(td)
-            cp = os.path.join(td, "modelator.json")
+            cp = os.path.join(td, "whizzfer.json")
             orig = {"settings": dict(paths, allowed_hosts="mypc.tail1234.ts.net", active_model="m5", drafts=4)}
             with open(cp, "w", encoding="utf-8") as f:
                 json.dump(orig, f)
@@ -119,7 +119,7 @@ class ControlPlaneBase(unittest.TestCase):
     def setUpClass(cls):
         cls.td = tempfile.mkdtemp(prefix="mdl_cp_")
         cls.paths = _make_fake_files(cls.td)
-        cls.cp = os.path.join(cls.td, "modelator.json")
+        cls.cp = os.path.join(cls.td, "whizzfer.json")
         with open(cls.cp, "w", encoding="utf-8") as f:
             json.dump({
                 "settings": dict(cls.paths, engine_port=cls.EP_PORT, ui_port=cls.UI_PORT,
@@ -127,9 +127,9 @@ class ControlPlaneBase(unittest.TestCase):
                 "workspace": {"require_api_key": False, "models_dir": cls.td.replace("\\", "/"),
                               "session_cache_gb": 8, "engine_base_port": cls.BASE_PORT},
             }, f)
-        env = dict(os.environ, MODELATOR_CONFIG=cls.cp, MODELATOR_FAKE_ENGINES="1",
-                   MODELATOR_FAKE_LOAD_S="0.4", MODELATOR_FAKE_GPUS=cls.FAKE_GPUS,
-                   MODELATOR_FAKE_TPS="200", PYTHONUNBUFFERED="1")
+        env = dict(os.environ, WHIZZFER_CONFIG=cls.cp, WHIZZFER_FAKE_ENGINES="1",
+                   WHIZZFER_FAKE_LOAD_S="0.4", WHIZZFER_FAKE_GPUS=cls.FAKE_GPUS,
+                   WHIZZFER_FAKE_TPS="200", PYTHONUNBUFFERED="1")
         cls.proc = subprocess.Popen(
             [sys.executable, "-I", os.path.join(ROOT, "server", "ui_server.py"),
              "--port", str(cls.UI_PORT), "--endpoint-port", str(cls.EP_PORT), "--no-load"],
@@ -314,7 +314,7 @@ class ConcurrentGatewayAndAuthTest(ControlPlaneBase):
         c, krec, _ = _http(self.UI_PORT, "POST", "/api/keys", {"label": "CI test"})
         self.assertEqual(c, 201)
         secret = krec["secret"]
-        self.assertTrue(secret.startswith("mdl_"))
+        self.assertTrue(secret.startswith("whz_"))
         c, klist, _ = _http(self.UI_PORT, "GET", "/api/keys")
         self.assertEqual(c, 200)
         self.assertNotIn(secret, json.dumps(klist))

@@ -65,7 +65,7 @@ export function DeploymentsView(props: {
           />
 
           <If when={Boolean(props.serverError())}>
-            <Banner tone="err" text={`The Modelator server is not answering (${props.serverError()}). Retrying…`} />
+            <Banner tone="err" text={`The Whizzfer server is not answering (${props.serverError()}). Retrying…`} />
           </If>
 
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>

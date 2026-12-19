@@ -79,7 +79,7 @@ function renderSide(ov) {
   }
   patchHtml($("#meters"), m ? `<div style="display:flex;flex-direction:column;gap:12px">${m}</div>` : "");
   if (ov) {
-    $("#ver").textContent = ov.version ? String(ov.version).replace(/^modelator\s*/i, "") : "";
+    $("#ver").textContent = ov.version ? String(ov.version).replace(/^whizzfer\s*/i, "") : "";
     $("#ver").title = ov.version || "";
     $("#who").textContent = location.host;
     $("#who").title = ov.fake ? "Fake engines (development mode)" : location.host;
@@ -112,7 +112,7 @@ let asking = false;
 window.addEventListener("mdl-unauthorized", async () => {
   if (asking) return;
   asking = true;
-  const k = await promptDialog({ title: "API key required", message: "This Modelator requires an API key for access over the network. Paste one of your keys; it is kept in this browser only.", label: "API key", placeholder: "mdl_…", ok: "Use key", mono: true });
+  const k = await promptDialog({ title: "API key required", message: "This Whizzfer requires an API key for access over the network. Paste one of your keys; it is kept in this browser only.", label: "API key", placeholder: "whz_…", ok: "Use key", mono: true });
   asking = false;
   if (k) { setKey(k); toast("Key saved in this browser"); refresh(); if (cur && cur.reload) cur.reload(); }
 });

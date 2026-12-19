@@ -1,6 +1,6 @@
-# Goal: make modelator the fastest Qwen4-35B-A3B engine for this PC, by far
+# Goal: make whizzfer the fastest Qwen4-35B-A3B engine for this PC, by far
 
-Hill-climb modelator's decode speed until it is in a different league from Basalt and everything else on this exact
+Hill-climb whizzfer's decode speed until it is in a different league from Basalt and everything else on this exact
 hardware: RTX 5070 Ti 16 GB + RTX 3070 8 GB, 64 GB RAM, Core i5-13500, Windows 11. You have full freedom to research
 the latest work (papers, repos, vendor docs), try lateral and unconventional ideas, and rebuild any part of the engine.
 Measure everything; keep only what wins.
@@ -14,7 +14,7 @@ its 15 layers of experts). Turn it into speed: both cards working at the same ti
 
 | | plain | prose | conv | code |
 |---|---:|---:|---:|---:|
-| modelator now (build_hc, new MTP head, up to 3 drafts) | 170 | 222 | ~257 | 308 |
+| whizzfer now (build_hc, new MTP head, up to 3 drafts) | 170 | 222 | ~257 | 308 |
 | Basalt, best single RTX 5070 Ti community run | ? | 275 | 373 | - |
 | Basalt, single RTX 5060 Ti 16 GB | ? | 169 | 197 | - |
 
@@ -63,7 +63,7 @@ bandwidth in use.
 1. Profile before optimizing: graph-mode micro-benchmarks (`--bench-kernels`, cold variants), the per-kernel profile,
    and a bandwidth floor for every part. Know the ceiling before investing in an idea.
 2. One change at a time, A/B against the current best in the same session (env switches where possible, like
-   `MODELATOR_PDL` / `MODELATOR_HCPF`). Keep a change only if it beats noise (about 0.5%) and passes every check.
+   `WHIZZFER_PDL` / `WHIZZFER_HCPF`). Keep a change only if it beats noise (about 0.5%) and passes every check.
 3. Log every experiment in `bench/hillclimb/LOG.md`: idea, source, change, numbers, kept or reverted, and why. Failed
    ideas are results too.
 4. After every few kept changes, run the full regression: all fixtures, long context, prefill, the server end to end.
@@ -92,5 +92,5 @@ bandwidth in use.
 ## Pointers
 
 Fixtures and reports: `bench/basalt/` (`make_fixtures.py`, `report.py`, `*.queue`). Build: `build.bat` with `OUTDIR`,
-`VCVARS`, `CUDA_PATH`. Model files: `MODELATOR_MODEL` (new MTP head: a copy of shard 1 patched with Unsloth's `MTP/graft_mtp.py`) and
-`MODELATOR_NGRAM`. History and earlier results: `docs/RESULTS.md`.
+`VCVARS`, `CUDA_PATH`. Model files: `WHIZZFER_MODEL` (new MTP head: a copy of shard 1 patched with Unsloth's `MTP/graft_mtp.py`) and
+`WHIZZFER_NGRAM`. History and earlier results: `docs/RESULTS.md`.

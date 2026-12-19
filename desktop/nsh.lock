@@ -2,10 +2,10 @@
   "version": 2,
   "packages": [
     {
-      "name": "modelator-native",
+      "name": "whizzfer-native",
       "version": "0.1.0",
-      "path": "ext/modelator-native",
-      "module": "modelator-native"
+      "path": "ext/whizzfer-native",
+      "module": "whizzfer-native"
     }
   ]
 }

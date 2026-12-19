@@ -155,5 +155,5 @@ export function frame({ top, body, pageCls = "", noScroll = false }) {
 export function serverDownBanner() {
   const e = state.overviewError;
   if (!e) return "";
-  return `<div class="banner err">${icon("alert")}<span>The Modelator server is not answering (${esc(e.message)}). Retrying…</span></div>`;
+  return `<div class="banner err">${icon("alert")}<span>The Whizzfer server is not answering (${esc(e.message)}). Retrying…</span></div>`;
 }

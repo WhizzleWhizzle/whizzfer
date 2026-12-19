@@ -33,7 +33,7 @@ export async function request(path, opts = {}) {
     r = await fetch(path, { method, headers: headers(opts.body !== undefined), body: opts.body === undefined ? undefined : JSON.stringify(opts.body), signal: opts.signal, cache: "no-store" });
   } catch (e) {
     if (e.name === "AbortError") throw e;
-    throw new ApiError("The Modelator server did not answer (" + e.message + ")", 0, { network: true });
+    throw new ApiError("The Whizzfer server did not answer (" + e.message + ")", 0, { network: true });
   }
   const txt = await r.text();
   let j = null;
@@ -63,7 +63,7 @@ export async function streamChat(body, { signal, onEvent } = {}) {
     r = await fetch("/v1/chat/completions", { method: "POST", headers: headers(true), body: JSON.stringify(Object.assign({ stream: true }, body)), signal });
   } catch (e) {
     if (e.name === "AbortError") throw e;
-    throw new ApiError("The Modelator server did not answer (" + e.message + ")", 0, { network: true });
+    throw new ApiError("The Whizzfer server did not answer (" + e.message + ")", 0, { network: true });
   }
   if (!r.ok) {
     const j = await r.json().catch(() => null);

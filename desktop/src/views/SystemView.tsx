@@ -1,6 +1,6 @@
 import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
 import { Grid, Line, Plot, PlotAxis } from "nsh/base/plot";
-import { ServerHost } from "modelator-native";
+import { ServerHost } from "whizzfer-native";
 import {
   ApiClient,
   LogEntry,

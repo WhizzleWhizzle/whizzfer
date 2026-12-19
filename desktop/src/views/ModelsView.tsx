@@ -1,6 +1,6 @@
 import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
-import { ServerHost } from "modelator-native";
+import { ServerHost } from "whizzfer-native";
 import {
   ApiClient,
   DownloadJob,

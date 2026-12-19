@@ -1,7 +1,7 @@
 import { cleanup, computed, createMotion, signal, Text, untracked, View } from "nsh";
 import type { JSX } from "nsh";
 import { Button, Switch } from "nsh/base";
-import { ServerHost } from "modelator-native";
+import { ServerHost } from "whizzfer-native";
 import { FONT_MONO, FONT_SANS, MOTION, P, RADIUS, TABULAR } from "../theme";
 
 export type DotKind = "ok" | "warn" | "err" | "live" | "off";

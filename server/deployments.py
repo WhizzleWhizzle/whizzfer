@@ -1,4 +1,4 @@
-"""Deployments, installs, API keys and workspace options: the sections of modelator.json besides "settings".
+"""Deployments, installs, API keys and workspace options: the sections of whizzfer.json besides "settings".
 
 A deployment is a name (what clients send as `model`) + a catalog variant + an engine + setting overrides + placement.
 Its engine settings resolve as: settings.py defaults <- the file's "settings" <- the install's file paths <- the preset
@@ -28,7 +28,7 @@ def work_dir(path=None):
 
 
 def mask(s):
-    """'mdl_abcd...wxyz' -> 'mdl_••••wxyz'-style: first 4 + •••• + last 4"""
+    """'whz_abcd...wxyz' -> 'whz_••••wxyz'-style: first 4 + •••• + last 4"""
     if not s:
         return ""
     if len(s) <= 8:
@@ -88,7 +88,7 @@ def migrate(raw):
 
 
 class Store:
-    """modelator.json's deployments / installs / api_keys / workspace, read fresh for every change (the legacy
+    """whizzfer.json's deployments / installs / api_keys / workspace, read fresh for every change (the legacy
     /api/config routes write the same file)"""
 
     def __init__(self, path=None):
@@ -120,9 +120,9 @@ class Store:
             return None
         wd = work_dir(self.path)
         os.makedirs(wd, exist_ok=True)
-        dst = os.path.join(wd, "modelator.json.bak")
+        dst = os.path.join(wd, "whizzfer.json.bak")
         if os.path.exists(dst):
-            dst = os.path.join(wd, f"modelator.json.{int(time.time())}.bak")
+            dst = os.path.join(wd, f"whizzfer.json.{int(time.time())}.bak")
         shutil.copy2(self.path, dst)
         return dst
 
@@ -321,7 +321,7 @@ class Store:
             if len(key) < 8 or len(key) > 200 or any(c.isspace() for c in key) or not key.isprintable():
                 raise ValueError("key: at least 8 printable characters, no spaces")
         else:
-            key = "mdl_" + secrets.token_urlsafe(21)
+            key = "whz_" + secrets.token_urlsafe(21)
 
         def fn(raw):
             if any(hmac.compare_digest(k["key"].encode(), key.encode()) for k in raw["api_keys"]):

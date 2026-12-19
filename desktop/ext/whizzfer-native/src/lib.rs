@@ -1,4 +1,4 @@
-//! Native desktop host integration (Windows & Linux) for the Modelator desktop application:
+//! Native desktop host integration (Windows & Linux) for the Whizzfer desktop application:
 //! - Locates & spawns the bundled Python UI/API server (`server/ui_server.py`) attached to a
 //!   Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows or a dedicated process
 //!   group + `PR_SET_PDEATHSIG(SIGTERM)` on Linux so all child processes (including CUDA engine
@@ -23,7 +23,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
-#[native_module("modelator-native")]
+#[native_module("whizzfer-native")]
 fn native(registry: &mut Registry) {
     registry.module::<ServerHost>();
 }
@@ -119,8 +119,8 @@ fn port_open(port: u32) -> bool {
 }
 
 fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
-    // 1. Explicit MODELATOR_ROOT override
-    if let Ok(env_root) = std::env::var("MODELATOR_ROOT") {
+    // 1. Explicit WHIZZFER_ROOT override
+    if let Ok(env_root) = std::env::var("WHIZZFER_ROOT") {
         let r = PathBuf::from(env_root);
         if let Some((py, bundled)) = find_python_in(&r) {
             if r.join("server").join("ui_server.py").exists() {
@@ -152,7 +152,10 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
     }
     // Common repo path fallback for dev runs
     #[cfg(windows)]
-    candidates.push(PathBuf::from(r"D:\Repos\modelator"));
+    {
+        candidates.push(PathBuf::from(r"D:\Repos\whizzfer"));
+        candidates.push(PathBuf::from(r"D:\Repos\modelator"));
+    }
 
     for root in candidates {
         if root.join("server").join("ui_server.py").exists() {
@@ -165,19 +168,19 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
 }
 
 fn resolve_config_path(root: &Path) -> PathBuf {
-    if let Ok(env_cfg) = std::env::var("MODELATOR_CONFIG") {
+    if let Ok(env_cfg) = std::env::var("WHIZZFER_CONFIG") {
         if !env_cfg.trim().is_empty() {
             return PathBuf::from(env_cfg);
         }
     }
-    let local = root.join("modelator.json");
+    let local = root.join("whizzfer.json");
     if !root.join(".installed").exists() {
         if local.exists() {
             if std::fs::OpenOptions::new().write(true).open(&local).is_ok() {
                 return local;
             }
         } else {
-            let probe = root.join(".modelator_write_probe");
+            let probe = root.join(".whizzfer_write_probe");
             if std::fs::write(&probe, b"").is_ok() {
                 let _ = std::fs::remove_file(&probe);
                 return local;
@@ -187,9 +190,9 @@ fn resolve_config_path(root: &Path) -> PathBuf {
     // Installed in a read-only location: store config in per-user app data dir
     #[cfg(windows)]
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        let dir = PathBuf::from(la).join("Modelator");
+        let dir = PathBuf::from(la).join("Whizzfer");
         let _ = std::fs::create_dir_all(&dir);
-        return dir.join("modelator.json");
+        return dir.join("whizzfer.json");
     }
     #[cfg(not(windows))]
     {
@@ -199,9 +202,9 @@ fn resolve_config_path(root: &Path) -> PathBuf {
             .map(PathBuf::from)
             .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")));
         if let Some(b) = base {
-            let dir = b.join("modelator");
+            let dir = b.join("whizzfer");
             let _ = std::fs::create_dir_all(&dir);
-            return dir.join("modelator.json");
+            return dir.join("whizzfer.json");
         }
     }
     local
@@ -215,7 +218,7 @@ fn find_python_in(root: &Path) -> Option<(PathBuf, bool)> {
         if portable.exists() {
             return Some((portable, true));
         }
-        if let Ok(env_py) = std::env::var("MODELATOR_PY") {
+        if let Ok(env_py) = std::env::var("WHIZZFER_PY") {
             let p = PathBuf::from(env_py);
             if p.is_file() {
                 return Some((p, false));
@@ -241,7 +244,7 @@ fn find_python_in(root: &Path) -> Option<(PathBuf, bool)> {
         if portable.exists() {
             return Some((portable, true));
         }
-        if let Ok(env_py) = std::env::var("MODELATOR_PY") {
+        if let Ok(env_py) = std::env::var("WHIZZFER_PY") {
             let p = PathBuf::from(env_py);
             if p.is_file() {
                 return Some((p, false));
@@ -336,12 +339,12 @@ pub struct ServerHost;
 
 #[module]
 impl ServerHost {
-    /// Starts the bundled Modelator server (or attaches if already listening on `ui_port`).
+    /// Starts the bundled Whizzfer server (or attaches if already listening on `ui_port`).
     /// Returns JSON `{ ok, url, port, external, bundled, pid, root, python, error }`.
     pub fn start_bundled_server(ui_port: u32) -> String {
-        // 0 = default: MODELATOR_UI_PORT (dev override, e.g. a fake-engine demo server) or 8093.
+        // 0 = default: WHIZZFER_UI_PORT (dev override, e.g. a fake-engine demo server) or 8093.
         let port = if ui_port == 0 {
-            std::env::var("MODELATOR_UI_PORT").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(8093)
+            std::env::var("WHIZZFER_UI_PORT").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(8093)
         } else {
             ui_port
         };
@@ -407,7 +410,7 @@ impl ServerHost {
             .arg("--no-load")
             .current_dir(&root)
             .env("PYTHONUNBUFFERED", "1")
-            .env("MODELATOR_CONFIG", &config_path)
+            .env("WHIZZFER_CONFIG", &config_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

@@ -1,4 +1,4 @@
-"""Sampling through a running modelator server: the same seed gives the same reply, with drafting and without, and a
+"""Sampling through a running whizzfer server: the same seed gives the same reply, with drafting and without, and a
 different seed gives another reply. Also a request at the server's defaults (no temperature: greedy) still works.
 
 usage: python -I samp_e2e.py http://127.0.0.1:8092

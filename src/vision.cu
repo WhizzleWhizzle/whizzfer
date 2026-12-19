@@ -502,7 +502,7 @@ VisionEncoder::VisionEncoder(const std::string& path, const std::vector<int>& de
         p.L[il] = {F(a[0]), F(a[1]), F(a[2]), F(a[3]), F(a[4]), F(a[5]), F(a[6]), F(a[7])};
     }
     if (verbose)
-        fprintf(stderr, "[modelator] vision encoder: %d layers on GPU %d, %s (%s)\n", p.n_layer, p.dev,
+        fprintf(stderr, "[whizzfer] vision encoder: %d layers on GPU %d, %s (%s)\n", p.n_layer, p.dev,
                 p.streamed ? "matrices streamed from pinned RAM, 0.12 GB on the GPU" : "0.9 GB resident", seen.c_str());
     VCK(cudaSetDevice(prev));
 }

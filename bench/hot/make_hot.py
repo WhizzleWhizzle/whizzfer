@@ -1,4 +1,4 @@
-"""Hot expert list from routing statistics (modelator --route-stats files: 40 lines x 256 counts, one file per prompt).
+"""Hot expert list from routing statistics (whizzfer --route-stats files: 40 lines x 256 counts, one file per prompt).
 
 Writes the routed experts of the 3070's layers (>= --split) ordered by use count, as "layer expert count" lines (the
 engine's --hot list), and reports how much of those layers' expert traffic a VRAM budget would move to the 5070 Ti:

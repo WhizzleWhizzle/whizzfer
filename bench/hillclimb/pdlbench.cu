@@ -7,7 +7,7 @@
 //   3  PDL, each block triggers at its start (before its wait: launches run ahead as far as SM slots allow),
 //   4  as 2, and each block issues its first batch of weight loads before the wait (weights do not depend on the
 //      previous kernel), so they overlap the previous kernel's tail,
-//   5  as 3 with the early first batch (closest to modelator's GPDL, with register loads instead of an L2 prefetch),
+//   5  as 3 with the early first batch (closest to whizzfer's GPDL, with register loads instead of an L2 prefetch),
 //   6  each block triggers right after its wait, with the early first batch (look-ahead bounded to one kernel),
 //   7-9 plain launches; each block, after issuing its own reads, prefetches into the L2 the first 8 / 16 / 32 KB of
 //      the next kernel's block ranges (block b covers next blocks b, b + grid, ..): the tail prefetches the next

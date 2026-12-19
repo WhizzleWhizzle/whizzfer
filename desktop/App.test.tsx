@@ -1,5 +1,5 @@
 import { expect, open, test } from "nsh/test";
-import { ServerHost } from "modelator-native";
+import { ServerHost } from "whizzfer-native";
 
 test("renders redesigned shell and navigates across all views", async () => {
   const app = await open("./App.tsx", {

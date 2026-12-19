@@ -1,4 +1,4 @@
-# modelator results
+# whizzfer results
 
 Measured on one PC: RTX 5070 Ti 16 GB + RTX 3070 8 GB, 64 GB RAM, Core i5-13500, Windows 11, CUDA 13.4, driver 617.
 Model: Qwen4-35B-A3B, Unsloth UD-IQ4_XS GGUF, with the Q8_0 n-gram embedding table. Dates: 2026-12-05 and 12-06.
@@ -19,13 +19,13 @@ Engines compared in one session (2026-12-05, afternoon), tokens per second:
 
 | Engine | prose | counting | prompt 1.2K | prompt 2K | prompt 4K | prompt 16K |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **modelator, MTP drafting** (1 draft a step) | **209** | 248 | 2,622 | 2,980 | 2,661 | 2,413 |
-| modelator, MTP drafting, 2 drafts a step | 198 | **269** | | | | |
-| modelator, no drafting | 171 | 170 | **2,836** | 3,082 | 2,733 | 2,410 |
+| **whizzfer, MTP drafting** (1 draft a step) | **209** | 248 | 2,622 | 2,980 | 2,661 | 2,413 |
+| whizzfer, MTP drafting, 2 drafts a step | 198 | **269** | | | | |
+| whizzfer, no drafting | 171 | 170 | **2,836** | 3,082 | 2,733 | 2,410 |
 | Strata, best setting (preset `qwen4-fast`, MTP on) | 159 | 205 | 1,918 | 2,273 | 2,719 | 4,556 |
 | llama.cpp b13002 (`-ngl 99 -fa on`) | 108 | 111 | 2,821 | **3,441** | **4,400** | **4,917** |
 
-modelator's drafting modes compared in a later session (2026-12-05, evening; the machine ran ~4% slower than in the
+whizzfer's drafting modes compared in a later session (2026-12-05, evening; the machine ran ~4% slower than in the
 table above), tokens per second:
 
 | Drafting mode | prose | counting | code | edit |
@@ -33,7 +33,7 @@ table above), tokens per second:
 | 1 draft a step (`draft1`) | 200.6 | 241.4 | 233.3 | 232.2 |
 | **up to 2 drafts by confidence (`confidence`, the default)** | 204.7 | **264.3** | **244.3** | **254.1** |
 
-- **Generation:** modelator is the fastest engine here: 209 tok/s on prose with drafting, 31% ahead of Strata's best
+- **Generation:** whizzfer is the fastest engine here: 209 tok/s on prose with drafting, 31% ahead of Strata's best
   (159, also drafting with the MTP head) and nearly twice llama.cpp (108). The default `confidence` mode adds 5-9% on
   code, edits and counting over 1 draft a step, and is the same on prose. Every drafting mode gives exactly the text of
   plain greedy decoding.
@@ -48,14 +48,14 @@ table above), tokens per second:
 ## Setup
 
 How each engine ran:
-- **modelator:** `modelator-ui.bat` or `start-modelator.bat` (API on port 8092), the settings in the tables.
+- **whizzfer:** `whizzfer-ui.bat` or `start-whizzfer.bat` (API on port 8092), the settings in the tables.
 - **Strata:** its own server on port 8090. The best setting was the preset `qwen4-fast`: Strata's split engine on the
   Unsloth GGUF, automatic layer split, `--set pipeline-windows=2`, MTP on.
 - **llama.cpp:** `llama-server` b13002 on port 8091 with the same GGUF and the Q8_0 n-gram table (`--ple`), kept on the
   CPU with `-ot per_layer_token_embd=CPU`.
 
 Memory as loaded at 32K context:
-- **modelator:** 5070 Ti 15.3 of 16 GB, 3070 5.7 of 8 GB, RAM ~23 GB (the 21.8 GB n-gram table plus embeddings). With
+- **whizzfer:** 5070 Ti 15.3 of 16 GB, 3070 5.7 of 8 GB, RAM ~23 GB (the 21.8 GB n-gram table plus embeddings). With
   the MTP head loaded (the default) the routed experts of layers 25-39 are on the 3070 (weights 12.7 GiB on the 5070 Ti,
   6.1 GiB on the 3070); without it, layers 27-39. The 3070 keeps ~2.5 GB unused: moving more layers there makes
   generation slower.
@@ -75,15 +75,15 @@ Strata's own packs run on a single-GPU engine (`strata-q4-lite.exe`); asked for 
 order, the 3070. Two-card splitting exists only in its general engine on the Unsloth GGUF. `--split-engine on`,
 `--draft-vocab en` and `STRATA_SM120_PERF=1` gave the same numbers as the preset, within noise.
 
-Where modelator's prompt-reading time goes, per 1,024-token chunk at 18K tokens (411 ms): waiting for the 3070's MoE
+Where whizzfer's prompt-reading time goes, per 1,024-token chunk at 18K tokens (411 ms): waiting for the 3070's MoE
 layers 22%, DeltaNet 19%, attention 17%, local MoE 11%, QSA block selection 9%, hyper-connections 9%.
 
 ## Correctness
 
 - **Against the NumPy reference** (`ref_impl/qwen4_ref.py`, fp32, the whole model), 249-token sequence: mean KL 0.146
   (decode path), 0.158 (prompt-reading path on tensor cores; 0.137 with the earlier dp4a path, identical for any chunk
-  size). On the same positions with top-20 support: llama.cpp 0.106, modelator 0.122. Top-1 agreement 210/249
-  (modelator) vs 206/249 (llama.cpp).
+  size). On the same positions with top-20 support: llama.cpp 0.106, whizzfer 0.122. Top-1 agreement 210/249
+  (whizzfer) vs 206/249 (llama.cpp).
 - **Batched vs decode kernels** (`--selftest`): ~1e-7 relative for the weight GEMMs, up to 8e-4 for the QKV GEMM and
   5e-3 for the MoE update, whose int8-quantized intermediates are rounded differently in the two paths.
 - **2,000-token prompt:** the same top-4 as llama.cpp, KL 0.0007 (token by token) / 0.0036 (chunked).
@@ -206,7 +206,7 @@ Options `kv8` (int8 attention cache), `pool16` (fp16 pooled index keys) and `pre
   the text slightly, so the drafts kept differ: 63% vs 56%); 206.3 with the split chosen for int8 (one more layer on
   the main GPU). Prompt reading at 18K: 2,408 vs 2,416 tok/s, the same.
 
-## How modelator uses the two GPUs
+## How whizzfer uses the two GPUs
 
 All dense weights (attention, DeltaNet, hyper-connections, shared experts, LM head, MTP head) and the routed experts of
 layers 0-24 live on the 5070 Ti; the routed experts of layers 25-39 on the 3070 (0-26 / 27-39 without the MTP head; the

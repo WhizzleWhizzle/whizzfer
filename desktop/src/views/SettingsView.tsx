@@ -1,6 +1,6 @@
 import { computed, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
-import { ServerHost } from "modelator-native";
+import { ServerHost } from "whizzfer-native";
 import { ApiClient, KeysResp, WorkspaceResp } from "../api";
 import { showToast } from "../components/Shared";
 import {
@@ -139,7 +139,7 @@ export function SettingsView(props: {
       ws.set(res);
       syncForms(res);
       restartNeeded.set(Boolean(res.restart_needed));
-      statusMsg.set(res.restart_needed ? "Saved. Restart Modelator to rebind ports or hosts." : "Network settings saved.");
+      statusMsg.set(res.restart_needed ? "Saved. Restart Whizzfer to rebind ports or hosts." : "Network settings saved.");
       showToast("Saved network settings");
       props.onRefreshOverview();
     } catch (e: any) {
@@ -358,7 +358,7 @@ export function SettingsView(props: {
                             <Input
                               value={newKeyCustom()}
                               onChange={(e) => newKeyCustom.set(e.value)}
-                              placeholder="Leave blank to generate mdl_…"
+                              placeholder="Leave blank to generate whz_…"
                               style={{
                                 height: 32,
                                 paddingHorizontal: 10,

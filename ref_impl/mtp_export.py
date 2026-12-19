@@ -1,4 +1,4 @@
-"""mtp_ref.py's saved results as text for modelator --mtp-check: one comma-separated line each for
+"""mtp_ref.py's saved results as text for whizzfer --mtp-check: one comma-separated line each for
 n_prompt, the tokens, the target's argmax per position, the MTP argmax per row (am_c) and the chained second draft (am_2).
 
 usage: python -I mtp_export.py mtp_ref.npz server/test_data/mtp_ref_ids.txt

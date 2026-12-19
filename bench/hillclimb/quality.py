@@ -1,5 +1,5 @@
 """Quality gate against the NumPy reference (ref_impl/qwen4_ref.py): mean / median KL(ref || engine) over the full
-vocabulary and top-1 agreement, per logits file (modelator.exe --tokens-file runs/q249.ids --logits-out FILE, decode path;
+vocabulary and top-1 agreement, per logits file (whizzfer.exe --tokens-file runs/q249.ids --logits-out FILE, decode path;
 add --chunked for the prompt path). The reference: runs/ref_long_small.npz (249 positions).
 
     python -I quality.py REF.npz LABEL=logits.bin [LABEL=logits.bin ...]

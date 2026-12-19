@@ -28,8 +28,8 @@
     <line x1="56" y1="256" x2="456" y2="256"/>
     <line x1="56" y1="384" x2="456" y2="384"/>
   </g>
-  <!-- Dual-GPU tensor M emblem -->
-  <path d="M 118 372 L 118 148 L 166 148 L 256 268 L 346 148 L 394 148 L 394 372 L 344 372 L 344 230 L 270 328 L 242 328 L 168 230 L 168 372 Z" fill="url(#platinum)"/>
+  <!-- Dual-GPU tensor W emblem -->
+  <path d="M 102 148 L 154 148 L 194 316 L 242 204 L 270 204 L 318 316 L 358 148 L 410 148 L 346 376 L 302 376 L 256 268 L 210 376 L 166 376 Z" fill="url(#platinum)"/>
   <!-- Speculative MTP pulse nodes -->
   <circle cx="143" cy="116" r="13" fill="url(#platinum)"/>
   <circle cx="256" cy="116" r="13" fill="url(#node)"/>

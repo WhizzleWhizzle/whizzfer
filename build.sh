@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build modelator (CLI) and libmodelator.so (shared library used by server/serve.py) on Linux.
+# Build whizzfer (CLI) and libwhizzfer.so (shared library used by server/serve.py) on Linux.
 # Usage: ./build.sh [release|debug] [exe|so|dll]
 # Options (environment variables):
 #   CUDA_PATH   CUDA toolkit root (auto-detected from nvcc in PATH, /usr/local/cuda, or $HOME/cuda)
@@ -83,13 +83,13 @@ done
 
 SHARED=("$OBJ/engine.o" "$OBJ/vision.o" "$OBJ/gguf.o" "$OBJ/sysutil.o")
 if [[ "$TARGET" != "so" && "$TARGET" != "dll" ]]; then
-  echo "linking $OUTDIR/modelator"
+  echo "linking $OUTDIR/whizzfer"
   # shellcheck disable=SC2086
-  nvcc $COMMON "$OBJ/main.o" "${SHARED[@]}" -o "$OUTDIR/modelator" -lcudart_static -ldl -lpthread -lrt
+  nvcc $COMMON "$OBJ/main.o" "${SHARED[@]}" -o "$OUTDIR/whizzfer" -lcudart_static -ldl -lpthread -lrt
 fi
 if [[ "$TARGET" != "exe" ]]; then
-  echo "linking $OUTDIR/libmodelator.so"
+  echo "linking $OUTDIR/libwhizzfer.so"
   # shellcheck disable=SC2086
-  nvcc $COMMON -shared "$OBJ/capi.o" "${SHARED[@]}" -o "$OUTDIR/libmodelator.so" -lcudart_static -ldl -lpthread -lrt
+  nvcc $COMMON -shared "$OBJ/capi.o" "${SHARED[@]}" -o "$OUTDIR/libwhizzfer.so" -lcudart_static -ldl -lpthread -lrt
 fi
 echo "built $OUTDIR"

@@ -16,12 +16,12 @@ if os.environ.get("LLAMA_CPP_GGUF_PY"):
 from gguf import GGUFReader  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 
-# model files: the paths in modelator.json (server/settings.py), unless MODELATOR_MODEL / MODELATOR_NGRAM are set
+# model files: the paths in whizzfer.json (server/settings.py), unless WHIZZFER_MODEL / WHIZZFER_NGRAM are set
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "server"))
 import settings as _cfg  # noqa: E402
 _v = _cfg.resolve()
-TRUNK = os.environ.get("MODELATOR_MODEL") or _cfg.abspath(_v["model"])
-ENGRAM = os.environ.get("MODELATOR_NGRAM") or _cfg.abspath(_v["ngram"])
+TRUNK = os.environ.get("WHIZZFER_MODEL") or _cfg.abspath(_v["model"])
+ENGRAM = os.environ.get("WHIZZFER_NGRAM") or _cfg.abspath(_v["ngram"])
 
 
 def rms_norm(x, eps):

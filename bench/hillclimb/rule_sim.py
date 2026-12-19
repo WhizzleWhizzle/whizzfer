@@ -1,4 +1,4 @@
-"""Draft-length rules replayed on per-pass dumps (MODELATOR_SPEC_DUMP, every pass computing and verifying 7 drafts).
+"""Draft-length rules replayed on per-pass dumps (WHIZZFER_SPEC_DUMP, every pass computing and verifying 7 drafts).
 
 Each dumped pass gives the accepted run a (0..7) and the chain confidences c[0..6] of its 7 drafts (c[j] = product of
 the draft head's top probability over rows 0..j). A rule (K most drafts, p_draft, p_verify; the engine's rule) computes

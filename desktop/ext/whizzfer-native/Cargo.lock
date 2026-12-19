@@ -718,18 +718,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "modelator-native"
-version = "0.1.0"
-dependencies = [
- "libc",
- "nsh-core",
- "rfd",
- "serde",
- "serde_json",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1490,6 +1478,18 @@ checksum = "d7d179596ff5ec0f6de4db64d54011bde6289cc49603d3a6e4ce3f329207ab88"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "whizzfer-native"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nsh-core",
+ "rfd",
+ "serde",
+ "serde_json",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -1,7 +1,7 @@
 # ref_impl: reference implementation and comparison scripts
 
-These scripts check modelator against an independent implementation. None of them are needed to run the engine.
-They read the model files named in `modelator.json` (or `MODELATOR_MODEL` / `MODELATOR_NGRAM`), run on the CPU,
+These scripts check whizzfer against an independent implementation. None of them are needed to run the engine.
+They read the model files named in `whizzfer.json` (or `WHIZZFER_MODEL` / `WHIZZFER_NGRAM`), run on the CPU,
 and need `pip install -r requirements-dev.txt` (numpy, gguf, requests; the Mistral 5 reference also uses
 mistral_common, ml_dtypes, numba and threadpoolctl).
 
@@ -11,7 +11,7 @@ mistral_common, ml_dtypes, numba and threadpoolctl).
 |---|---|
 | `qwen4_ref.py` | NumPy fp32 forward pass of the whole model (llama.cpp's `qwen4exp` graph), dense attention. The correctness oracle: logits for every position, plus intermediate tensors for layer-by-layer comparison. Slow (minutes for a few hundred tokens). |
 | `mtp_ref.py` | NumPy reference of the MTP draft head (`blk.40`) on a fixed conversation; saves its results with `--out mtp_ref.npz`. |
-| `mistral5_ref.py` | Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, text only), written from Mistral's vLLM code. Reads the consolidated safetensors from `--model-dir` or `MODELATOR_M5_DIR`; tokenizes and builds chat prompts with `mistral_common` (`--chat`, `--effort low/high/max`). Prompt perplexity (`--ppl`), greedy generation (`--gen`), teacher-forced MTP drafts (`--mtp`), split-prefill check, `--dump`. Applies the model's MXFP8 / MXFP4 / fp8-cache rounding by default (`--no-quant` turns it off). |
+| `mistral5_ref.py` | Mistral 5 Nano (`mistralai/NemoChonk-Nano-95B-A7B-Preview`, text only), written from Mistral's vLLM code. Reads the consolidated safetensors from `--model-dir` or `WHIZZFER_M5_DIR`; tokenizes and builds chat prompts with `mistral_common` (`--chat`, `--effort low/high/max`). Prompt perplexity (`--ppl`), greedy generation (`--gen`), teacher-forced MTP drafts (`--mtp`), split-prefill check, `--dump`. Applies the model's MXFP8 / MXFP4 / fp8-cache rounding by default (`--no-quant` turns it off). |
 | `mistral5_fast.py` | numba kernels for `mistral5_ref.py` (weights decoded on the fly; the NumPy path stays as the oracle behind `--no-fast`). `python mistral5_fast.py MODEL_DIR` tests them against NumPy. |
 
 ### Mistral 5 reference: speed and how far to trust it
@@ -22,7 +22,7 @@ experts. Reads from a cold cache come on top (not measured).
 The plain NumPy path takes about 2 s/token. The 48 GB of experts do not all fit in RAM beside everything else; they
 are read with parallel file reads, a 3.3 MB block per expert, and the OS file cache keeps what fits. About 6 GB of
 dense weights are read into RAM at start. The first run writes the fp8 codes of the MXFP8 weights to
-`MODEL_DIR/ref_cache` (1.3 GB) or `MODELATOR_M5_CACHE`.
+`MODEL_DIR/ref_cache` (1.3 GB) or `WHIZZFER_M5_CACHE`.
 
 With quantization off, the fast path matches the NumPy path to 1e-6 to 1e-5 (relative; checked at 22 and 200
 tokens, both kernel paths, every argmax equal), and prefilling in two parts
@@ -46,14 +46,14 @@ the same E8M0 rule as the fused norm), whether the expert kernel re-quantizes th
 Never executed yet: the indexer (sparse attention only starts past 2048 tokens), MTP drafts 2 and 3 (`--mtp` scores
 draft 1), and the vision encoder (not implemented). `--dump` saves tokens, final hidden states and logits only.
 
-## Comparing modelator with them
+## Comparing whizzfer with them
 
-| Script | Input from modelator | Compares |
+| Script | Input from whizzfer | Compares |
 |---|---|---|
-| `compare.py ref.npz logits.bin [layers.bin POS]` | `modelator.exe --logits-out logits.bin` (and `--dump-layers POS layers.bin`) | logits per position (KL, top-1) and the residual after every layer |
+| `compare.py ref.npz logits.bin [layers.bin POS]` | `whizzfer.exe --logits-out logits.bin` (and `--dump-layers POS layers.bin`) | logits per position (KL, top-1) and the residual after every layer |
 | `debug_layer.py LAYER POS taps.bin TOKENS` | `--dump-layers POS ... --debug-layer LAYER taps.bin` | one layer's intermediate values |
 | `check_moe.py LAYER taps.bin` | `--debug-layer LAYER taps.bin` | the MoE block recomputed in NumPy from the engine's own inputs |
-| `mtp_export.py mtp_ref.npz OUT.txt` | — | writes `mtp_ref.py`'s results as the token file for `modelator.exe --mtp-check` (shipped as `server/test_data/mtp_ref_ids.txt`) |
+| `mtp_export.py mtp_ref.npz OUT.txt` | — | writes `mtp_ref.py`'s results as the token file for `whizzfer.exe --mtp-check` (shipped as `server/test_data/mtp_ref_ids.txt`) |
 | `mtp_conf.py mtp_ref.npz` | — | how well the draft head's confidence predicts a correct draft (chose the confidence thresholds) |
 | `mtp_vocab.py mtp_ref.npz` | — | draft agreement when drafts score only the first N token ids (chose `draft_vocab`) |
 
@@ -62,8 +62,8 @@ draft 1), and the vision encoder (not implemented). `--dump` saves tokens, final
 | Script | Compares |
 |---|---|
 | `llama_oracle.py URL out.json` | collects llama.cpp's rendered chat prompts, token ids and a long greedy continuation (checks tokenization and the chat template) |
-| `vs_llama.py ref.npz logits.bin URL` | next-token distributions of the NumPy reference, modelator and llama.cpp |
-| `cmp_forced.py llama_forced.json logits.bin LABEL` | top-20 KL and top-1 agreement on teacher-forced positions after a long prompt (`modelator.exe --chunk-upto N --logits-out`) |
+| `vs_llama.py ref.npz logits.bin URL` | next-token distributions of the NumPy reference, whizzfer and llama.cpp |
+| `cmp_forced.py llama_forced.json logits.bin LABEL` | top-20 KL and top-1 agreement on teacher-forced positions after a long prompt (`whizzfer.exe --chunk-upto N --logits-out`) |
 | `cmp_long.py N final.bin gen.txt` | a long-prompt run (`--dump-final`, `--gen`) against `llama_long.json` |
 
 Results of these comparisons are in [../docs/RESULTS.md](../docs/RESULTS.md#correctness).

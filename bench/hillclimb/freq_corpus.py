@@ -1,5 +1,5 @@
 """Collect the model's own replies to a varied prompt set, for a frequency-ranked draft token list (draft_ids.py
---freq). Runs against a modelator server (server_e2e.ps1 -Client). The prompts avoid the bench fixtures' topics
+--freq). Runs against a whizzfer server (server_e2e.ps1 -Client). The prompts avoid the bench fixtures' topics
 (the Odyssey, LRU caches, B-trees / LSM trees) and the non-English test chats (the Odyssey; papermaking), so lists
 built from these replies are measured on unseen text.
 

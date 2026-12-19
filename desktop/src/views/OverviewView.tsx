@@ -56,7 +56,7 @@ function buildSnippet(lang: SnipLang, base: string, model: string, keyed: boolea
       "",
       "client = OpenAI(",
       `    base_url="${base}",`,
-      `    api_key=${keyed ? 'os.environ["MODELATOR_API_KEY"]' : '"none"'},`,
+      `    api_key=${keyed ? 'os.environ["WHIZZFER_API_KEY"]' : '"none"'},`,
       ")",
       "reply = client.chat.completions.create(",
       `    model="${m}",`,
@@ -70,7 +70,7 @@ function buildSnippet(lang: SnipLang, base: string, model: string, keyed: boolea
       "",
       "const client = new OpenAI({",
       `  baseURL: "${base}",`,
-      `  apiKey: ${keyed ? "process.env.MODELATOR_API_KEY" : '"none"'},`,
+      `  apiKey: ${keyed ? "process.env.WHIZZFER_API_KEY" : '"none"'},`,
       "});",
       "const reply = await client.chat.completions.create({",
       `  model: "${m}",`,
@@ -80,7 +80,7 @@ function buildSnippet(lang: SnipLang, base: string, model: string, keyed: boolea
   }
   return [
     `curl ${base}/chat/completions \\`,
-    ...(keyed ? ['  -H "Authorization: Bearer $MODELATOR_API_KEY" \\'] : []),
+    ...(keyed ? ['  -H "Authorization: Bearer $WHIZZFER_API_KEY" \\'] : []),
     '  -H "Content-Type: application/json" \\',
     "  -d '{",
     `    "model": "${m}",`,
@@ -164,7 +164,7 @@ export function OverviewView(props: {
 
   // One-line status under the page title: replaces the old idle banner.
   const statusLine = computed(() => {
-    if (!props.ov()) return "Connecting to the Modelator server…";
+    if (!props.ov()) return "Connecting to the Whizzfer server…";
     const n = deps().length;
     const serving = servingNames().length;
     const parts = [
@@ -245,7 +245,7 @@ export function OverviewView(props: {
       <Scroll style={{ flex: 1 }}>
         <View style={{ paddingHorizontal: 24, paddingTop: 8, paddingBottom: 24, gap: 16, maxWidth: 1220, width: "100%", alignSelf: "center" }}>
           <If when={Boolean(props.serverError())}>
-            <Banner tone="err" text={`The Modelator server is not answering (${props.serverError()}). Retrying…`} />
+            <Banner tone="err" text={`The Whizzfer server is not answering (${props.serverError()}). Retrying…`} />
           </If>
 
           {/* Live panel: always present so its place is familiar before anything runs */}

@@ -1,8 +1,8 @@
-"""Build a clean, relocatable portable Python 3.12 runtime for Modelator bundles (Windows & Linux).
+"""Build a clean, relocatable portable Python 3.12 runtime for Whizzfer bundles (Windows & Linux).
 
 Usage:
-    Windows: .venv\\Scripts\\python.exe server\\pack_portable_python.py dist\\ModelatorDesktop\\runtime\\python
-    Linux:   python3 server/pack_portable_python.py dist/ModelatorDesktop-Linux/runtime/python
+    Windows: .venv\\Scripts\\python.exe server\\pack_portable_python.py dist\\WhizzferDesktop\\runtime\\python
+    Linux:   python3 server/pack_portable_python.py dist/WhizzferDesktop-Linux/runtime/python
 """
 import argparse
 import glob
@@ -222,7 +222,7 @@ def _ensure_standalone_python_linux(py_version: str, cache_root: str) -> tuple[s
     triple = "aarch64-unknown-linux-gnu" if arch in ("aarch64", "arm64") else "x86_64-unknown-linux-gnu"
     api_url = "https://api.github.com/repos/astral-sh/python-build-standalone/releases/latest"
     print(f"Querying {api_url} for CPython {py_version} ({triple})...")
-    req = urllib.request.Request(api_url, headers={"User-Agent": "modelator-packager/1.0"})
+    req = urllib.request.Request(api_url, headers={"User-Agent": "whizzfer-packager/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         rel = json.loads(resp.read().decode("utf-8"))
     asset = None
@@ -243,7 +243,7 @@ def _ensure_standalone_python_linux(py_version: str, cache_root: str) -> tuple[s
     if not os.path.isfile(os.path.join(extract_dir, "python", "bin", "python3")):
         if not os.path.isfile(tar_path):
             print(f"Downloading {asset['name']}...")
-            dl_req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "modelator-packager/1.0"})
+            dl_req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": "whizzfer-packager/1.0"})
             with urllib.request.urlopen(dl_req, timeout=180) as r, open(tar_path, "wb") as f:
                 shutil.copyfileobj(r, f)
         if os.path.exists(extract_dir):
@@ -271,8 +271,8 @@ def build_linux_runtime(out_dir: str, req_file: str | None = None, py_version: s
         raise RuntimeError(f"requirements.txt not found at {req_file}")
 
     cache_root = os.environ.get(
-        "MODELATOR_STANDALONE_PY_CACHE",
-        os.path.join(os.path.expanduser("~"), ".cache", "modelator-standalone-py"),
+        "WHIZZFER_STANDALONE_PY_CACHE",
+        os.path.join(os.path.expanduser("~"), ".cache", "whizzfer-standalone-py"),
     )
     src_py, uv = _ensure_standalone_python_linux(py_version, cache_root)
     print(f"Using standalone CPython tree: {src_py}")
@@ -393,7 +393,7 @@ def build_runtime(out_dir: str, req_file: str | None = None, py_version: str = "
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("out_dir", help="Destination directory for portable runtime (e.g. dist/ModelatorDesktop/runtime/python)")
+    ap.add_argument("out_dir", help="Destination directory for portable runtime (e.g. dist/WhizzferDesktop/runtime/python)")
     ap.add_argument("--requirements", default=None, help="Path to requirements.txt (Linux only; default: repo requirements.txt)")
     ap.add_argument("--python-version", default="3.12", help="CPython minor version to package on Linux (default: 3.12)")
     args = ap.parse_args()

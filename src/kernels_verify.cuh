@@ -211,7 +211,7 @@ __global__ void __launch_bounds__(256) k_gemvq_v(Segs segs, int rows_total, Q8B 
 // (token t, item block i of 32 items, half h, lane l -> int4 t * K/16 + 64 i + 32 h + l) so that the 16-byte reads of a
 // warp are contiguous (the item-major layout puts lanes 32 bytes apart: two-way bank conflicts). Every row's sums are
 // the same operations in the same order as k_gemvq_v's (acc[q][t] += item i for i ascending, then warp_sum), so the
-// results are bit-identical. MODELATOR_GEMVX.
+// results are bit-identical. WHIZZFER_GEMVX.
 template <int K, int NT>
 DEVI void load_q8_lanes(const Q8B& in, int8_t* xq, float* xd, float* xs) {
     constexpr int P = K / 16;  // int4 pieces a token
@@ -303,7 +303,7 @@ __global__ void __launch_bounds__(256) k_gemvq_vx(Segs segs, int rows_total, Q8B
 
 // ---- hc mixing of verify passes with each weight item unpacked once (WI<T>) and dotted with the NT tokens: the
 // same work as k_hc_down_pfv / k_hc_up2_pfv (same tiles, same per-token operations in the same order, WI::dot =
-// dot_item bit for bit), without re-reading and re-unpacking the weight tile for every token. MODELATOR_HCPFW.
+// dot_item bit for bit), without re-reading and re-unpacking the weight tile for every token. WHIZZFER_HCPFW.
 // grid z > 1 (token groups, g_hcg): block z runs tokens z * NT .. z * NT + NT - 1 (rows of the NTV-token buffers)
 template <int T, int NT>
 __global__ void __launch_bounds__(256) k_hc_down_pfw(const uint8_t* W, int rows, int row_bytes, const float* res,
@@ -484,7 +484,7 @@ __global__ void __launch_bounds__(256) k_hc_up2_pfw(const uint8_t* W, int row_by
 // blocks of a warp): every value goes through the same operations in the same order (the xor butterflies 16 .. 1,
 // redux max, the same divisions), only the schedule changes (the per-token chains of shuffles and divisions ran one
 // after another, latency-bound), so the results are bit-identical (bench/hillclimb/hcbench.cu: 0 words differ, 1-8
-// tokens); the up kernel's block 0 also loads its tail sums before the token loop. MODELATOR_HCPFB.
+// tokens); the up kernel's block 0 also loads its tail sums before the token loop. WHIZZFER_HCPFB.
 // warp butterfly sums of N independent values (each exactly warp_sum's order)
 template <int N>
 DEVI void warp_sum_n(float* v) {
@@ -1379,7 +1379,7 @@ __global__ void __launch_bounds__(256) k_xwait_add(const unsigned int* flag, con
     }
 }
 
-// ============================================================================ LM head on both cards (MODELATOR_LMS)
+// ============================================================================ LM head on both cards (WHIZZFER_LMS)
 // The main card scores rows [0, r0) of the LM head; the second card scores rows [r0, n) at the same time and sends each
 // token's top LMS_K keys (value-ordered bits << 32 | ~index, as k_argmax). The main card sets its logits beyond r0 to
 // -inf except those keys' values: the argmax, and sampling with top_k <= LMS_K, see exactly what the full row gives.
@@ -1891,7 +1891,7 @@ __global__ void __launch_bounds__(256) k_sketch_fix_n(const uint8_t* W, int row_
     if (lane == 0 && bk) atomicMax(best + t, bk);
 }
 
-// MODELATOR_LMSK=probe, token t = blockIdx.x (best[t]: the exact head's argmax key, coarse: k_sketch_coarse_n's logits):
+// WHIZZFER_LMSK=probe, token t = blockIdx.x (best[t]: the exact head's argmax key, coarse: k_sketch_coarse_n's logits):
 // st[0] tokens; st[1 + min(63, gap / 0.25)] with gap = the coarse maximum - the argmax row's coarse logit; st[65 + b],
 // b the bucket of the argmax row's coarse rank (0: rank 0, b >= 1: ranks 2^(b-1) .. 2^b - 1, 19: >= 2^18); st[85 + i]
 // the rows within D[i] of the coarse maximum summed over tokens, st[92 + i] their maximum (D: 2 4 6 8 10 12 16)

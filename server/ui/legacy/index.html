@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>modelator</title>
+<title>whizzfer</title>
 <script>(function () { var q = new URLSearchParams(location.search).get("theme"), t = q || localStorage.getItem("mdl-theme"); if (t) document.documentElement.dataset.theme = t; })();</script>
 <style>
 /* ================================================================ tokens: a lab instrument (dark first) */
@@ -436,7 +436,7 @@ details.think .txt { color: var(--ink2); font-size: 14px; margin-top: 6px; }
 <body>
 <div class="app">
   <nav class="rail" id="rail">
-    <div class="logo" title="modelator"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+    <div class="logo" title="whizzfer"><svg viewBox="0 0 32 32" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="7" fill="none" stroke="currentColor" stroke-opacity=".25"/>
       <path d="M8 22V13M13 22V10M18 22V15M23 22V8" stroke="var(--live)" stroke-width="2.4" stroke-linecap="round"/></svg></div>
     <button class="nav" data-tab="chat" data-label="Chat" data-ic="chat"></button>
     <button class="nav" data-tab="settings" data-label="Settings" data-ic="sliders"></button>
@@ -450,7 +450,7 @@ details.think .txt { color: var(--ink2); font-size: 14px; margin-top: 6px; }
 
   <div class="main">
     <header class="topbar">
-      <div class="crumb"><span>modelator</span><b id="pageTitle">Chat</b></div>
+      <div class="crumb"><span>whizzfer</span><b id="pageTitle">Chat</b></div>
       <span class="grow"></span>
       <button class="btn ghost sm" id="newChat" data-ic="plus">New chat</button>
       <div class="gpumini" id="gpuMini"></div>
@@ -559,7 +559,7 @@ details.think .txt { color: var(--ink2); font-size: 14px; margin-top: 6px; }
 
       <!-- ============================================================ setup -->
       <section class="view gridbg" id="view-setup"><div class="page">
-        <div class="page-h"><h1>Setup</h1><p>PATHS SAVED TO <span id="cfgPath">modelator.json</span></p></div>
+        <div class="page-h"><h1>Setup</h1><p>PATHS SAVED TO <span id="cfgPath">whizzfer.json</span></p></div>
         <div class="grid2">
           <div class="panel"><div class="panel-h"><span class="lbl">This computer</span></div><div class="panel-b" id="checks"></div></div>
           <div class="panel"><div class="panel-h"><span class="lbl">GPUs</span></div><div class="panel-b"><div class="tablewrap"><table id="gpuTable"></table></div>
@@ -1225,7 +1225,7 @@ function consoleHtml(lines) {
     else if (l.startsWith("$ ")) c = "cmd";
     else if (/FAILED|^error|stopped by|not found|exit [1-9]/i.test(l)) c = "bad";
     else if (/passed|every tap identical|is ready|serving on/i.test(l)) c = "ok";
-    else if (l.startsWith("[modelator]") || l.startsWith("[tests]")) c = "dim";
+    else if (l.startsWith("[whizzfer]") || l.startsWith("[tests]")) c = "dim";
     return c ? `<span class="${c}">${esc(l)}</span>` : esc(l);
   }).join("\n");
 }
@@ -1419,7 +1419,7 @@ function lineChart(el, o) {
 // ---------------------------------------------------------------- setup
 const FILE_KEYS = ["model", "ngram", "mmproj", "tokenizer", "engine_dll", "engine_exe"];
 async function loadSetup() {
-  $("cfgPath").textContent = schema ? schema.config_path : "modelator.json";
+  $("cfgPath").textContent = schema ? schema.config_path : "whizzfer.json";
   if (!$("fileForm").innerHTML) $("fileForm").innerHTML = FILE_KEYS.map((k) => settingHtml(S(k))).join("");
   let r;
   try { r = await api("/api/setup"); } catch (e) { $("checks").innerHTML = `<div class="err">${esc(e.message)}</div>`; return; }
@@ -1585,7 +1585,7 @@ function renderEmpty() {
   const spec = [["35", "B", "total params"], ["3", "B", "active / tok"], ["40", "", "layers"], ["256", "", "experts"],
     [String((st && st.gpus && st.gpus.length) || 2), "", "GPUs"], [rdy && ev ? ctxShort(ev.ctx) : "–", "", "context"]];
   $("log2").innerHTML = `<div class="hero">
-    <div class="lbl">modelator · local inference · ${esc(gpus)}</div>
+    <div class="lbl">whizzfer · local inference · ${esc(gpus)}</div>
     <h1>Qwen4-35B-A3B</h1>
     <div class="sub">greedy decoding · MTP speculative decoding · bit-exact</div>
     <div class="specs">${spec.map(([v, u, l]) => `<div><b>${esc(v)}<small>${esc(u)}</small></b><span class="lbl">${esc(l)}</span></div>`).join("")}</div>
@@ -1782,7 +1782,7 @@ function cardSvg(x) {
   for (let gx = 0; gx <= W; gx += 24) g += `<line x1="${gx}" x2="${gx}" y1="0" y2="${H}" stroke="${C.grid}" stroke-width="1"/>`;
   for (let gy = 0; gy <= H; gy += 24) g += `<line x1="0" x2="${W}" y1="${gy}" y2="${gy}" stroke="${C.grid}" stroke-width="1"/>`;
   const lbl = (x0, y0, t, fill = C.ink3, anchor = "start") => `<text x="${x0}" y="${y0}" font-family="${mono}" font-size="13" letter-spacing="1.6" fill="${fill}" text-anchor="${anchor}">${e(t.toUpperCase())}</text>`;
-  g += lbl(56, 64, "modelator · run card") + lbl(W - 56, 64, x.date, C.ink3, "end");
+  g += lbl(56, 64, "whizzfer · run card") + lbl(W - 56, 64, x.date, C.ink3, "end");
   g += `<text x="56" y="112" font-family="${sans}" font-size="34" font-weight="700" fill="${C.ink}">Qwen4-35B-A3B <tspan fill="${C.ink3}" font-weight="500">on ${e(x.gpus)}</tspan></text>`;
   // main readout
   g += lbl(56, 178, "generation · greedy");
@@ -1826,7 +1826,7 @@ function cardSvg(x) {
   g += `<line x1="56" x2="${W - 56}" y1="604" y2="604" stroke="${C.line}"/>`;
   const v = x.verified.slice(0, 3).map((r) => `${r.name} ${r.val} ${r.sub.split(" ·")[0]}`).join("   ·   ");
   g += `<text x="56" y="630" font-family="${mono}" font-size="12.5" fill="${x.verified.length ? C.ok : C.ink3}">${e(v || "exactness not measured on this machine yet")}</text>`;
-  g += `<text x="56" y="652" font-family="${mono}" font-size="13" fill="${C.ink3}">${e(x.repo ? x.repo.replace(/^https:\/\//, "") : "modelator")}${x.commit ? " @ " + e(x.commit) : ""}</text>`;
+  g += `<text x="56" y="652" font-family="${mono}" font-size="13" fill="${C.ink3}">${e(x.repo ? x.repo.replace(/^https:\/\//, "") : "whizzfer")}${x.commit ? " @ " + e(x.commit) : ""}</text>`;
   g += `<text x="${W - 56}" y="652" font-family="${mono}" font-size="13" fill="${C.ink3}" text-anchor="end">${e(x.ctx ? fmt(x.ctx) + " ctx" : "")}${x.kv8 ? " · int8 kv" : ""}</text>`;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">${g}</svg>`;
 }
@@ -1835,9 +1835,9 @@ function cardMarkdown(x) {
     ["Prompt", `${fmt(x.prompt)} tokens · first token ${fmt(x.ttft, 0)} ms`], ["Hardware", x.gpus + (x.split != null ? ` (expert layers 0–${x.split - 1} / ${x.split}–39)` : "")],
     ["Context", `${fmt(x.ctx)}${x.kv8 ? " · int8 KV" : ""}`]];
   const ver = x.verified.map((r) => `| ${r.name} | ${r.val} ${r.sub} |`).join("\n");
-  return `**modelator** · Qwen4-35B-A3B\n\n| | |\n|---|---|\n` + rows.map(([k, v]) => `| ${k} | ${v} |`).join("\n") +
+  return `**whizzfer** · Qwen4-35B-A3B\n\n| | |\n|---|---|\n` + rows.map(([k, v]) => `| ${k} | ${v} |`).join("\n") +
     (ver ? `\n\n**Exactness (measured on this machine)**\n\n| Check | Result |\n|---|---|\n${ver}` : "") +
-    `\n\n${x.repo || "modelator"}${x.commit ? ` @ ${x.commit}` : ""}\n`;
+    `\n\n${x.repo || "whizzfer"}${x.commit ? ` @ ${x.commit}` : ""}\n`;
 }
 function openCard(m) {
   if (!m.final) return;
@@ -1858,7 +1858,7 @@ async function cardBlob() {
 $("cardPng").addEventListener("click", async () => {
   const b = await cardBlob(), a = document.createElement("a");
   a.href = URL.createObjectURL(b);
-  a.download = `modelator-run-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.png`;
+  a.download = `whizzfer-run-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.png`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 2000);
 });
@@ -1929,7 +1929,7 @@ async function init() {
   try {
     [schema, config] = await Promise.all([api("/api/schema"), api("/api/config")]);
   } catch (e) {
-    document.body.innerHTML = `<div class="page"><h1>modelator</h1><p class="err">The UI server did not answer: ${esc(e.message)}</p></div>`;
+    document.body.innerHTML = `<div class="page"><h1>whizzfer</h1><p class="err">The UI server did not answer: ${esc(e.message)}</p></div>`;
     return;
   }
   form = Object.assign({}, config.values);
@@ -1937,7 +1937,7 @@ async function init() {
   $("think").checked = !!form.thinking;
   renderSettings();
   renderEmpty();
-  if (config.error) toast("modelator.json could not be read: " + config.error, "err");
+  if (config.error) toast("whizzfer.json could not be read: " + config.error, "err");
   await poll();
   refreshSide();
   if (!location.hash && (!form.model || !form.ngram || !form.tokenizer)) location.hash = "setup";

@@ -29,9 +29,9 @@ function endpointUrls(ov) {
 function snippet(lang, base, model, keyed) {
   const S = (t) => `<span class="s">${esc(t)}</span>`, K = (t) => `<span class="k">${t}</span>`;
   const m = model || "my-deployment";
-  if (lang === "py") return `${K("from")} openai ${K("import")} OpenAI\n\nclient = OpenAI(\n    base_url=${S(`"${base}"`)},\n    api_key=${keyed ? `os.environ[${S('"MODELATOR_API_KEY"')}]` : S('"none"')},\n)\nreply = client.chat.completions.create(\n    model=${S(`"${m}"`)},\n    messages=[{${S('"role"')}: ${S('"user"')}, ${S('"content"')}: ${S('"Hello"')}}],\n)`;
-  if (lang === "js") return `${K("import")} OpenAI ${K("from")} ${S('"openai"')};\n\n${K("const")} client = ${K("new")} OpenAI({\n  baseURL: ${S(`"${base}"`)},\n  apiKey: ${keyed ? "process.env.MODELATOR_API_KEY" : S('"none"')},\n});\n${K("const")} reply = ${K("await")} client.chat.completions.create({\n  model: ${S(`"${m}"`)},\n  messages: [{ role: ${S('"user"')}, content: ${S('"Hello"')} }],\n});`;
-  return `curl ${esc(base)}/chat/completions \\\n${keyed ? `  -H ${S('"Authorization: Bearer $MODELATOR_API_KEY"')} \\\n` : ""}  -H ${S('"Content-Type: application/json"')} \\\n  -d ${S(`'{\n    "model": "${m}",\n    "messages": [{"role": "user", "content": "Hello"}]\n  }'`)}`;
+  if (lang === "py") return `${K("from")} openai ${K("import")} OpenAI\n\nclient = OpenAI(\n    base_url=${S(`"${base}"`)},\n    api_key=${keyed ? `os.environ[${S('"WHIZZFER_API_KEY"')}]` : S('"none"')},\n)\nreply = client.chat.completions.create(\n    model=${S(`"${m}"`)},\n    messages=[{${S('"role"')}: ${S('"user"')}, ${S('"content"')}: ${S('"Hello"')}}],\n)`;
+  if (lang === "js") return `${K("import")} OpenAI ${K("from")} ${S('"openai"')};\n\n${K("const")} client = ${K("new")} OpenAI({\n  baseURL: ${S(`"${base}"`)},\n  apiKey: ${keyed ? "process.env.WHIZZFER_API_KEY" : S('"none"')},\n});\n${K("const")} reply = ${K("await")} client.chat.completions.create({\n  model: ${S(`"${m}"`)},\n  messages: [{ role: ${S('"user"')}, content: ${S('"Hello"')} }],\n});`;
+  return `curl ${esc(base)}/chat/completions \\\n${keyed ? `  -H ${S('"Authorization: Bearer $WHIZZFER_API_KEY"')} \\\n` : ""}  -H ${S('"Content-Type: application/json"')} \\\n  -d ${S(`'{\n    "model": "${m}",\n    "messages": [{"role": "user", "content": "Hello"}]\n  }'`)}`;
 }
 
 export function mount(root) {

@@ -10,5 +10,5 @@ set REQ=requirements.txt
 if "%1"=="dev" set REQ=requirements-dev.txt
 .venv\Scripts\python.exe -m pip install --upgrade pip >nul
 .venv\Scripts\python.exe -m pip install -r %REQ% || exit /b 1
-echo Done. Start the UI with modelator-ui.bat
+echo Done. Start the UI with whizzfer-ui.bat
 endlocal

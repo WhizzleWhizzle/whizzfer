@@ -1,5 +1,5 @@
 @echo off
-REM Build modelator.exe (CLI, used by the tests) and modelator.dll (used by the server).
+REM Build whizzfer.exe (CLI, used by the tests) and whizzfer.dll (used by the server).
 REM Usage: build.bat [release|debug] [exe|dll]
 REM Needs: the CUDA toolkit (12.8 or newer; CUDA_PATH points at it, as its installer sets) and the Visual Studio 2022
 REM C++ build tools (found with vswhere; or run this from a "x64 Native Tools" prompt).
@@ -49,7 +49,7 @@ for %%f in (%SRCS%) do (
   nvcc %COMMON% !SC! --threads 0 -c %%f -o %OBJ%\%%~nf.obj || exit /b 1
 )
 set SHARED=%OBJ%\engine.obj %OBJ%\vision.obj %OBJ%\gguf.obj %OBJ%\sysutil.obj
-if not "%2"=="dll" nvcc %COMMON% %OBJ%\main.obj %SHARED% -o %OUTDIR%\modelator.exe -lcudart_static || exit /b 1
-if not "%2"=="exe" nvcc %COMMON% -shared %OBJ%\capi.obj %SHARED% -o %OUTDIR%\modelator.dll -lcudart_static || exit /b 1
+if not "%2"=="dll" nvcc %COMMON% %OBJ%\main.obj %SHARED% -o %OUTDIR%\whizzfer.exe -lcudart_static || exit /b 1
+if not "%2"=="exe" nvcc %COMMON% -shared %OBJ%\capi.obj %SHARED% -o %OUTDIR%\whizzfer.dll -lcudart_static || exit /b 1
 echo built %OUTDIR%
 endlocal

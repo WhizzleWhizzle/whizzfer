@@ -383,7 +383,7 @@ struct Engine::Impl {
         }
 
         // ---------------- states and buffers on dev0
-        if (const char* env_d = getenv("MODELATOR_M5_DENSE")) {
+        if (const char* env_d = getenv("WHIZZFER_M5_DENSE")) {
             if (env_d[0] && env_d[0] != '0') o.dense_attn = 1;
         }
         maxch = o.quant ? DSA_CH : (o.max_ctx + ACH - 1) / ACH;
