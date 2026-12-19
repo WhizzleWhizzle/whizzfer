@@ -125,8 +125,8 @@ SETTINGS = [
 
     # ---- m5 (Mistral 5 Nano)
     S("m5_ctx", "Mistral 5 context length", "m5", "int", 32768,
-      "Context window for Mistral 5 Nano (up to 102,400 tokens; dense MQA attention across 8 attention layers, "
-      "~22.5 KB/token; GPU 0 hot experts automatically resize to make room).", lo=256, hi=102400, step=1024, unit="tokens"),
+      "Context window for Mistral 5 Nano (up to 131,072 tokens; FP8 KV cache + native DSA top-2048 sparse attention "
+      "across 8 attention layers, ~6.2 KB/token; GPU 0 hot experts automatically resize to make room).", lo=256, hi=131072, step=1024, unit="tokens"),
     S("m5_threads", "Mistral 5 CPU threads", "m5", "int", 14,
       "AVX-VNNI CPU worker threads for cold experts and sparse down projections (14 = 6 P-cores + 8 E-cores).", lo=1, hi=64, step=1),
     S("m5_pf_cpu_mb", "Prefill CPU offload budget", "m5", "int", 360,
@@ -147,8 +147,8 @@ SETTINGS = [
 
     # ---- context
     S("ctx", "Context length", "context", "int", 32768,
-      "Most tokens a conversation may hold (prompt + reply). Memory grows with it: about 27 KB per token on the "
-      "main GPU with the defaults, 16 KB with the int8 cache, fp16 pooled keys and 512-token prompt chunks. The "
+      "Most tokens a conversation may hold (prompt + reply). Memory grows with it: about 24 KB per token on the "
+      "main GPU with the defaults, 14 KB with the int8 cache, fp16 pooled keys and 512-token prompt chunks. The "
       "model supports 1M; what fits "
       "depends on your GPUs (the engine refuses settings that do not fit and says which options to try).",
       cli="--ctx", lo=2048, hi=1048576, step=1024, unit="tokens"),
@@ -291,9 +291,12 @@ PRESETS = {
     "default": {"label": "Default", "desc": "32K context, fp16 caches, up to 6 drafts by confidence. The tested setup.",
                 "values": {"ctx": 32768, "prefill_chunk": 1024, "kv8": False, "pool16": False,
                                                 "mtp": True, "drafts": 6, "p_draft": 0.95, "p_verify": 0.6}},
-    "long100k": {"label": "Long context (~100K, experimental)",
+    "long100k": {"label": "Long context (~100K)",
                  "desc": "102,400 tokens: int8 attention cache, fp16 index keys, 512-token prompt chunks, text-only (leaves out vision mmproj so 100K fits in 16+8 GB VRAM). Drafting stays on.",
                  "values": {"ctx": 102400, "prefill_chunk": 512, "kv8": True, "pool16": True, "mtp": True, "mmproj": ""}},
+    "long128k": {"label": "Long context (128K)",
+                 "desc": "131,072 tokens: int8 attention cache, fp16 index keys, 512-token prompt chunks, text-only (fits 24L/16L split in 16+8 GB VRAM with full MTP drafting).",
+                 "values": {"ctx": 131072, "prefill_chunk": 512, "kv8": True, "pool16": True, "mtp": True, "mmproj": ""}},
     "no_drafting": {"label": "No MTP head (most layers on the main GPU)",
                     "desc": "Leaves the draft head out: ~0.8 GB more room on the main GPU, plain decoding only.",
                     "values": {"mtp": False, "drafts": 0}},

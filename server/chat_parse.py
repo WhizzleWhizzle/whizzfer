@@ -2,6 +2,7 @@
 (Qwen4 XML <tool_call><function=...><parameter=...> and Mistral v15 [TOOL_CALLS]name[ARGS]{...}),
 stop sequences, and OpenAI Chat Completions request normalization.
 """
+import hashlib
 import json
 import re
 import uuid
@@ -642,3 +643,146 @@ class ChatStreamParser:
         if self.tool_calls and raw_finish != "length":
             return "tool_calls"
         return raw_finish
+
+
+# ------------------------------------------------------------------ multi-turn prefix alignment & cache helpers
+def canon_text(content):
+    """Flatten OpenAI message content (str | list[dict] | None) into plain text for canonical fingerprinting."""
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
+                parts.append(str(p.get("text", "")))
+            elif isinstance(p, str):
+                parts.append(p)
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
+def canon_tool_calls(raw_tcs):
+    """Canonical tuple of (name, sorted_json_args) ignoring JSON whitespace differences."""
+    if not isinstance(raw_tcs, list) or not raw_tcs:
+        return ()
+    out = []
+    for tc in raw_tcs:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "")
+        if not name:
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        try:
+            canon_args = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        except TypeError:
+            canon_args = str(args)
+        out.append((name, canon_args))
+    return tuple(out)
+
+
+def asst_sig(msg):
+    """Canonical assistant reply signature ignoring reasoning_content and outer whitespace."""
+    if not isinstance(msg, dict):
+        return ("", ())
+    return (canon_text(msg.get("content")).strip(), canon_tool_calls(msg.get("tool_calls")))
+
+
+def msgs_prefix_fp(msgs, tools, effort):
+    """SHA-1 fingerprint of (effort, tools, messages) ignoring assistant reasoning_content & JSON whitespace."""
+    h = hashlib.sha1()
+    h.update(str(effort or "").encode("utf-8"))
+    if tools:
+        try:
+            h.update(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        except TypeError:
+            h.update(repr(tools).encode("utf-8"))
+    for m in msgs or ():
+        if not isinstance(m, dict):
+            continue
+        role = (m.get("role") or "user").lower()
+        txt = canon_text(m.get("content"))
+        if role == "assistant":
+            txt = txt.strip()
+        row = (role, txt, canon_tool_calls(m.get("tool_calls")), str(m.get("tool_call_id") or ""))
+        h.update(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def make_turn_record(msgs, tools, effort, prompt_ids, out_ids, end_tok_id, content, tool_calls):
+    """Build an immutable continuation record for an engine session's turn ring."""
+    return {
+        "n_msgs": len(msgs),
+        "n_end_after": prompt_ids.count(int(end_tok_id)) + 1,
+        "prev_fp": msgs_prefix_fp(msgs, tools, effort),
+        "asst_sig": ((content or "").strip(), canon_tool_calls(tool_calls)),
+        "full_ids_with_end": list(prompt_ids) + list(out_ids) + [int(end_tok_id)],
+    }
+
+
+def splice_turn_continuation(turn_lists, raw_ids, msgs, tools, effort, end_tok_id, max_ctx):
+    """Search candidate sessions' turn rings (newest first) for an exact continuation of a prior turn.
+
+    When an OpenAI client strips reasoning_content or reformats tool-call JSON whitespace, splicing
+    the exact prior generated tokens before the new tail preserves 100% KV/SSM prefix cache hits.
+    """
+    end_id = int(end_tok_id)
+    for turns in turn_lists:
+        if not turns:
+            continue
+        for lt in reversed(turns):
+            n0 = lt["n_msgs"]
+            if len(msgs) <= n0 + 1:
+                continue
+            m_asst = msgs[n0]
+            if not isinstance(m_asst, dict) or (m_asst.get("role") or "").lower() != "assistant":
+                continue
+            if asst_sig(m_asst) != lt["asst_sig"]:
+                continue
+            if msgs_prefix_fp(msgs[:n0], tools, effort) != lt["prev_fp"]:
+                continue
+            target_end = lt["n_end_after"]
+            seen = 0
+            end_idx = -1
+            for i, tid in enumerate(raw_ids):
+                if tid == end_id:
+                    seen += 1
+                    if seen == target_end:
+                        end_idx = i
+                        break
+            if end_idx < 0 or end_idx + 1 >= len(raw_ids):
+                continue
+            spliced = lt["full_ids_with_end"] + raw_ids[end_idx + 1:]
+            if len(spliced) < max_ctx - 64:
+                return spliced
+    return raw_ids
+
+
+_VOLATILE_SYS_RE = re.compile(
+    r"(?:^|\n)\s*(?:Current date and time|Current date|Current time|Today's date|Current timestamp|Date|Time)\s*:",
+    re.IGNORECASE,
+)
+
+
+def stable_system_prefix_messages(msgs):
+    """Return a copy of the leading system/developer messages truncated right before any volatile
+    timestamp line (e.g. pi's 'Current date and time: ...'), or None if no truncation applies."""
+    lead = []
+    for m in msgs or ():
+        if not isinstance(m, dict) or (m.get("role") or "").lower() not in ("system", "developer"):
+            break
+        lead.append(m)
+    if not lead:
+        return None
+    last = lead[-1]
+    txt = canon_text(last.get("content"))
+    mo = _VOLATILE_SYS_RE.search(txt)
+    if not mo or mo.start() < 128:
+        return None
+    trimmed = dict(last, content=txt[:mo.start()])
+    return lead[:-1] + [trimmed]

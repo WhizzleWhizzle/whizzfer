@@ -194,6 +194,7 @@ class Model:
         self.seq = []             # tokens fed so far
         self.seq_images = []      # Img.key() of the images among them (their tokens are all IMAGE_PAD)
         self.ckpts = []           # [(ckpt_id, pos, pinned)] along self.seq, ascending by pos
+        self.ckpt_pending = {}    # ckpt_id -> greedy next token at that prompt boundary (for instant exact retry)
         self.max_ckpts = 16       # ~1 GiB host RAM budget (16 x ~64 MiB recurrent-state checkpoints)
         self.ckpt_stride = 2048   # periodic checkpoint interval during long prefills
         self.inflight = False     # a launched step not yet waited for
@@ -213,6 +214,8 @@ class Model:
         except (TypeError, ValueError):
             _gb = 10.0
         self.session_budget_bytes = max(0, int(_gb * (1024 ** 3)))
+        self.prefix_budget_bytes = min(1 << 30, self.session_budget_bytes // 4)
+        self.prefix_cache = {}       # sha1(prefix_ids) -> {"slot", "seq", "bytes", "last_used"}
         self.sess_table = {}         # session id -> dict (resident on GPU + parked in RAM)
         self.resident_id = None      # session id currently resident on GPU, or None
         self.resp_sessions = {}      # Responses API response_id -> session id
@@ -223,7 +226,7 @@ class Model:
         if self.has_sess:
             return int(self.lib.mdl_sess_bytes(self.h, 0))
         n = len(self.seq)
-        per_tok = 26752 - (9626 if self.v.get("kv8") else 0) - (666 if self.v.get("pool16") else 0)
+        per_tok = 24192 - (9626 if self.v.get("kv8") else 0) - (666 if self.v.get("pool16") else 0)
         return per_tok * n + (67403776 if self.mtp else 0)
 
     def _sync_resident_locked(self):
@@ -268,10 +271,14 @@ class Model:
                 self.resident_id = None
             return
         kv_b = int(self.lib.mdl_sess_bytes(self.h, slot))
+        # Mirror C++ Engine::sess_save's 3-checkpoint preservation (earliest + 2 most recent <= pos)
+        valid_ck = sorted((c for c in self.ckpts if c[1] <= len(self.seq)), key=lambda x: x[1])
+        kept_ck = valid_ck if len(valid_ck) <= 3 else [valid_ck[0], valid_ck[-2], valid_ck[-1]]
         with self.stats_lock:
             cur["slot"] = slot
             cur["seq"] = list(self.seq)
             cur["seq_images"] = list(self.seq_images)
+            cur["ckpts"] = list(kept_ck)
             cur["n_tokens"] = len(self.seq)
             cur["kv_bytes"] = kv_b
             cur["where"] = "ram"
@@ -629,20 +636,24 @@ class Model:
         self.pending = r
         return r
 
-    def save_ckpt(self, pinned=False):
+    def save_ckpt(self, pinned=False, pending_tok=None):
         """snapshots the recurrent state at len(self.seq) for fast prefix rollback; evicts interior ones past max_ckpts"""
         if not self.has_ckpt or not self.seq:
-            return
+            return None
         pos = len(self.seq)
         for i, (cid, p, pin) in enumerate(self.ckpts):
             if p == pos:
                 if pinned and not pin:
                     self.ckpts[i] = (cid, p, True)
-                return
+                if pending_tok is not None:
+                    self.ckpt_pending[cid] = pending_tok
+                return cid
         cid = self.lib.mdl_ckpt_save(self.h)
         if cid <= 0:
-            return
+            return None
         self.ckpts.append((cid, pos, pinned))
+        if pending_tok is not None:
+            self.ckpt_pending[cid] = pending_tok
         self.ckpts.sort(key=lambda x: x[1])
         while len(self.ckpts) > self.max_ckpts:
             # keep pinned system-prefix checkpoints and the 2 most recent turn checkpoints; thin the tightest gap
@@ -657,16 +668,68 @@ class Model:
             if best_i is None:
                 best_i = 0
             drop_id, _, _ = self.ckpts.pop(best_i)
+            self.ckpt_pending.pop(drop_id, None)
             self.lib.mdl_ckpt_drop(self.h, drop_id)
+        return cid
 
-    def _feed_with_ckpts(self, prompt, images, base, sys_end=0):
-        """prefills prompt[base:] in segments, saving checkpoints at sys_end, periodic strides, and end of prompt"""
+    def _save_prefix_snapshot_locked(self, seq_prefix):
+        """Save a reusable system/tools prefix snapshot in RAM for cross-session warm starts."""
+        if not self.has_sess or self.prefix_budget_bytes <= 0 or len(seq_prefix) < 64 or len(seq_prefix) > 16384:
+            return
+        key = hashlib.sha1(",".join(map(str, seq_prefix)).encode()).hexdigest()
+        if key in self.prefix_cache:
+            self.prefix_cache[key]["last_used"] = time.time()
+            return
+        slot = int(self.lib.mdl_sess_save(self.h, 0))
+        if slot <= 0:
+            return
+        nb = int(self.lib.mdl_sess_bytes(self.h, slot))
+        if nb <= 0 or nb > self.prefix_budget_bytes:
+            self.lib.mdl_sess_drop(self.h, slot)
+            return
+        self.prefix_cache[key] = {"slot": slot, "seq": list(seq_prefix), "bytes": nb, "last_used": time.time()}
+        while len(self.prefix_cache) > 4 or sum(e["bytes"] for e in self.prefix_cache.values()) > self.prefix_budget_bytes:
+            vict_k = min((k for k in self.prefix_cache if k != key), key=lambda k: self.prefix_cache[k]["last_used"], default=None)
+            if vict_k is None:
+                break
+            ve = self.prefix_cache.pop(vict_k)
+            self.lib.mdl_sess_drop(self.h, ve["slot"])
+
+    def _try_load_prefix_snapshot_locked(self, prompt, images):
+        """For a brand-new session, load the longest matching cached system/tools prefix from RAM."""
+        if not self.has_sess or images or not self.prefix_cache:
+            return 0
+        best = None
+        for e in self.prefix_cache.values():
+            pseq = e["seq"]
+            pn = len(pseq)
+            if pn < len(prompt) and prompt[:pn] == pseq:
+                if best is None or pn > len(best["seq"]):
+                    best = e
+        if best is None:
+            return 0
+        rpos = int(self.lib.mdl_sess_load(self.h, best["slot"]))
+        if rpos != len(best["seq"]):
+            return 0
+        best["last_used"] = time.time()
+        self.seq = list(best["seq"])
+        self.seq_images = []
+        self.ckpts = []
+        if self.has_ckpt:
+            self.lib.mdl_ckpt_clear(self.h)
+            self.save_ckpt(pinned=True)
+        return rpos
+
+    def _feed_with_ckpts(self, prompt, images, base, sys_end=0, stable_sys_end=0):
+        """prefills prompt[base:] in segments, saving checkpoints at stable_sys_end/sys_end, periodic strides, and end of prompt"""
         total = len(prompt)
         if not self.has_ckpt:
             new = [im for im in images if im.start >= base]
             return self.prefill_mm(prompt[base:], new, base) if new else self.prefill(prompt[base:])
         cuts = set()
-        if base < sys_end < total:
+        if base < stable_sys_end < total:
+            cuts.add(stable_sys_end)
+        if base < sys_end < total and (not stable_sys_end or sys_end - stable_sys_end >= 32):
             cuts.add(sys_end)
         p = ((base // self.ckpt_stride) + 1) * self.ckpt_stride
         while p < total:
@@ -681,9 +744,12 @@ class Model:
             nxt = self.prefill_mm(prompt[cur:end], seg_imgs, cur) if seg_imgs else self.prefill(prompt[cur:end])
             cur = end
             if end < total:
-                self.save_ckpt(pinned=(end == sys_end))
+                is_sys = (end == sys_end or end == stable_sys_end)
+                self.save_ckpt(pinned=is_sys)
+                if is_sys and base == 0 and not images:
+                    self._save_prefix_snapshot_locked(prompt[:end])
             elif total >= 16:
-                self.save_ckpt(pinned=False)
+                self.save_ckpt(pinned=False, pending_tok=(nxt if self.sampling[0] == 0.0 else None))
         return nxt
 
     @staticmethod
@@ -732,17 +798,19 @@ class Model:
                 if best_ext is None or cand > best_ext:
                     best_ext = cand
                 continue
-            # Priority 2: resident session with a saved checkpoint past the system prompt
-            if is_gpu and self.has_ckpt and self.ckpts:
-                if any(sys_end < cpos <= m and cpos < len(prompt) for _, cpos, _ in self.ckpts):
+            # Priority 2: resident or parked session with a saved checkpoint past the system prompt
+            ckpts = self.ckpts if is_gpu else (s.get("ckpts") or ())
+            if self.has_ckpt and ckpts:
+                if any(sys_end < cpos <= m and (cpos < len(prompt) or (cpos == len(prompt) and cid in self.ckpt_pending))
+                       for cid, cpos, _ in ckpts):
                     cand = (m, is_gpu, la, s["id"])
                     if best_cont is None or cand > best_cont:
                         best_cont = cand
                     continue
-            # Priority 3: follow-up/edit matching the full first user prompt (beyond shared system prompt)
+            # Priority 3: follow-up/edit/exact-retry matching the full first user prompt (beyond shared system prompt)
             fp = int(s.get("first_prompt_len") or 0)
             floor = max(sys_end + 4, 8)
-            if (fp > floor and m >= fp - 4) or (m == n and len(prompt) == n):
+            if (fp > floor and m >= fp - 4) or (m == len(prompt) and m > floor):
                 cand = (m, is_gpu, la, s["id"])
                 if best_cont is None or cand > best_cont:
                     best_cont = cand
@@ -779,6 +847,7 @@ class Model:
                 if rpos == len(ts["seq"]):
                     self.seq = list(ts["seq"])
                     self.seq_images = list(ts["seq_images"])
+                    self.ckpts = list(ts.get("ckpts") or [])
                     with self.stats_lock:
                         ts["slot"] = None
                         ts["where"] = "gpu"
@@ -786,7 +855,7 @@ class Model:
                         if preview and not ts.get("preview"):
                             ts["preview"] = preview
                         self.resident_id = target_id
-                    print(f"[session] restored {target_id} ({rpos} tok) in {dt_ms:.1f} ms",
+                    print(f"[session] restored {target_id} ({rpos} tok, {len(self.ckpts)} ckpts) in {dt_ms:.1f} ms",
                           file=sys.stderr, flush=True)
                     loaded = True
             if not loaded:
@@ -822,7 +891,31 @@ class Model:
             self.resident_id = sid
         return sid
 
-    def start(self, prompt, images=(), endpoint="", sys_end=0, session_id=None, preview=""):
+    def align_prefix_tokens(self, raw_ids, msgs, tools, effort, end_tok_id, session_id=None):
+        """Preserve exact prior token prefix across multi-turn continuations even when OpenAI clients
+        strip reasoning_content or reformat tool-call JSON whitespace."""
+        with self.stats_lock:
+            turn_lists = []
+            if session_id and session_id in self.sess_table:
+                turn_lists.append(self.sess_table[session_id].get("turns"))
+            if self.resident_id and self.resident_id in self.sess_table and self.resident_id != session_id:
+                turn_lists.append(self.sess_table[self.resident_id].get("turns"))
+            for sid, s in self.sess_table.items():
+                if sid not in (session_id, self.resident_id):
+                    turn_lists.append(s.get("turns"))
+        return cparse.splice_turn_continuation(turn_lists, raw_ids, msgs, tools, effort, end_tok_id, self.ctx)
+
+    def record_turn_continuation(self, sid, msgs, tools, effort, prompt_ids, out_ids, end_tok_id, content, tool_calls):
+        if not sid:
+            return
+        lt = cparse.make_turn_record(msgs, tools, effort, prompt_ids, out_ids, end_tok_id, content, tool_calls)
+        with self.stats_lock:
+            s = self.sess_table.get(sid)
+            if s is not None:
+                turns = s.setdefault("turns", collections.deque(maxlen=8))
+                turns.append(lt)
+
+    def start(self, prompt, images=(), endpoint="", sys_end=0, stable_sys_end=0, session_id=None, preview=""):
         """routes to the matching session (swapping from RAM if parked), then feeds the prompt (with images);
         returns (next token, reused tokens, matched prefix tokens, previous cached length, session_id)."""
         if self.inflight:  # a previous request ended (client gone) between launch and wait
@@ -834,10 +927,27 @@ class Model:
             if self.active is not None:
                 self.active["session_id"] = sid
         n = len(self.seq)
+        # Brand-new session: check shared system/tools prefix cache before starting from token 0
+        if n == 0 and not images:
+            pre = self._try_load_prefix_snapshot_locked(prompt, images)
+            if pre > 0:
+                nxt = self._feed_with_ckpts(prompt, images, pre, sys_end, stable_sys_end)
+                return nxt, pre, pre, 0, sid
         matched = self._prefix_match(prompt, images) if n else 0
         if n and len(prompt) > n and matched == n:
-            return self._feed_with_ckpts(prompt, images, n, sys_end), n, n, n, sid
+            return self._feed_with_ckpts(prompt, images, n, sys_end, stable_sys_end), n, n, n, sid
         if self.has_ckpt and matched > 0 and self.ckpts:
+            # Exact-same-prompt greedy retry: restore prompt-end checkpoint directly in ~1 ms!
+            if matched == len(prompt) and self.sampling[0] == 0.0:
+                for cid, cpos, _ in reversed(self.ckpts):
+                    if cpos == len(prompt) and cid in self.ckpt_pending:
+                        rpos = self.lib.mdl_ckpt_restore(self.h, cid)
+                        if rpos == cpos:
+                            self.seq = self.seq[:cpos]
+                            self.seq_images = [im for im in self.seq_images if im[0] < cpos]
+                            self.ckpts = [(i, p, pin) for i, p, pin in self.ckpts if p <= cpos]
+                            self.pending = self.ckpt_pending[cid]
+                            return self.pending, cpos, matched, n, sid
             best = None
             for cid, cpos, _ in self.ckpts:
                 if cpos <= matched and cpos < len(prompt):
@@ -853,7 +963,7 @@ class Model:
                     print(f"[cache] rollback{tag}: reused {cpos}/{len(prompt)} tok "
                           f"(matched {matched}/{n} cached) -> prefill {len(prompt) - cpos}",
                           file=sys.stderr, flush=True)
-                    return self._feed_with_ckpts(prompt, images, cpos, sys_end), cpos, matched, n, sid
+                    return self._feed_with_ckpts(prompt, images, cpos, sys_end, stable_sys_end), cpos, matched, n, sid
         if n:
             tag = f" ({endpoint})" if endpoint else ""
             if matched == n and len(prompt) == n:
@@ -867,7 +977,10 @@ class Model:
         self.ckpts = []
         if self.resident_id in self.sess_table:
             self.sess_table[self.resident_id]["first_prompt_len"] = len(prompt)
-        return self._feed_with_ckpts(prompt, images, 0, sys_end), 0, matched, n, sid
+        pre = self._try_load_prefix_snapshot_locked(prompt, images) if not images else 0
+        if pre > 0:
+            return self._feed_with_ckpts(prompt, images, pre, sys_end, stable_sys_end), pre, max(matched, pre), n, sid
+        return self._feed_with_ckpts(prompt, images, 0, sys_end, stable_sys_end), 0, matched, n, sid
 
 
 class Chat:
@@ -1052,6 +1165,30 @@ class Chat:
             return len(p_ids)
         return 0
 
+    def stable_sys_prefix_len(self, body, full_ids):
+        """Token length of the leading system/tools prefix before any volatile timestamp line (0 if none)."""
+        msgs = cparse.normalize_qwen4_messages(body.get("messages") or [])
+        trimmed = cparse.stable_system_prefix_messages(msgs)
+        if not trimmed:
+            return 0
+        kw = dict(body.get("chat_template_kwargs") or {})
+        if "reasoning_effort" in body and "reasoning_effort" not in kw:
+            kw["reasoning_effort"] = body["reasoning_effort"]
+        if kw.get("reasoning_effort") is not None:
+            kw["reasoning_effort"] = cparse.normalize_qwen4_effort(kw["reasoning_effort"])
+        if kw.get("enable_thinking") is False and kw.get("reasoning_effort") not in (None, "off"):
+            kw.pop("reasoning_effort")
+        try:
+            p_ids = self._render_and_encode(trimmed, body.get("tools"), False, kw)
+        except Exception:
+            return 0
+        # Drop trailing <|im_end|>\n appended by template since the real system prompt continues after the timestamp
+        m = 0
+        lim = min(len(p_ids), len(full_ids) - 1)
+        while m < lim and p_ids[m] == full_ids[m]:
+            m += 1
+        return m if m >= 64 else 0
+
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -1208,6 +1345,13 @@ def make_handler(model, chat, port, defaults):
             if images and not model.vision:
                 return self._err(400, "this server was loaded without the vision encoder: images need the setting "
                                       "mmproj (the model's mmproj GGUF)")
+            req_sid = _req_session_id(self.headers, body, resp=resp, model=model)
+            im_end_id = chat.tok.token_to_id("<|im_end|>")
+            effort_key = cparse.normalize_qwen4_effort(
+                body.get("reasoning_effort") or (body.get("chat_template_kwargs") or {}).get("reasoning_effort") or ""
+            ) or ""
+            if not images and not resp and im_end_id is not None:
+                ids = model.align_prefix_tokens(ids, body.get("messages") or [], body.get("tools"), effort_key, im_end_id, session_id=req_sid)
             max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or defaults["max_tokens"])
             avail = model.ctx - len(ids) - 1
             if avail <= 0:
@@ -1240,7 +1384,7 @@ def make_handler(model, chat, port, defaults):
             thinking = chat.tok.decode(ids[-3:], skip_special_tokens=False).endswith("<think>")
             endpoint = "/v1/responses" if resp else "/v1/chat/completions"
             sys_end = chat.sys_prefix_len(body, ids) if model.has_ckpt else 0
-            req_sid = _req_session_id(self.headers, body, resp=resp, model=model)
+            stable_sys_end = chat.stable_sys_prefix_len(body, ids) if (model.has_ckpt and not images) else 0
             preview = _preview_of(body)
             with model.lock, model.run_guard():
                 try:
@@ -1251,7 +1395,8 @@ def make_handler(model, chat, port, defaults):
                 t0 = time.perf_counter()
                 try:
                     nxt, reused, matched, prev_n, active_sid = model.start(
-                        ids, images, endpoint=endpoint, sys_end=sys_end, session_id=req_sid, preview=preview
+                        ids, images, endpoint=endpoint, sys_end=sys_end, stable_sys_end=stable_sys_end,
+                        session_id=req_sid, preview=preview
                     )
                 except RuntimeError as e:
                     model.seq, model.seq_images, model.ckpts = [], [], []
@@ -1510,6 +1655,12 @@ def make_handler(model, chat, port, defaults):
                                   completion_tokens=len(out), finish=final_finish, stream=stream,
                                   position=len(model.seq), p_draft=model.p_draft, p_verify=model.p_verify,
                                   pass_hist=pass_hist, rates=rates), raw_spec=raw_spec)
+                if (parser is not None and not images and not resp and im_end_id is not None
+                        and final_finish in ("stop", "tool_calls") and not parser.stopped and active_sid):
+                    model.record_turn_continuation(
+                        active_sid, body.get("messages") or [], body.get("tools"), effort_key,
+                        ids, out, im_end_id, parser.content, parser.tool_calls,
+                    )
                 if resp:
                     if thinking:
                         n_reason = out.index(think_end) + 1 if think_end in out else len(out)

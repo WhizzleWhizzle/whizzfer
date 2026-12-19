@@ -181,75 +181,29 @@ class M5Chat:
         except ValueError:
             return 0
 
+    def stable_sys_prefix_len(self, messages, full_ids, effort="low", tools=None, sys_end=0):
+        """Token length of the stable leading system/tools prefix before any volatile timestamp line
+        (e.g. pi's 'Current date and time: ...'), or 0 if none applies."""
+        trimmed = cparse.stable_system_prefix_messages(messages)
+        if not trimmed:
+            return 0
+        try:
+            probe = self.encode_messages(trimmed + [{"role": "user", "content": "X"}], effort=effort, tools=tools)
+        except Exception:
+            return 0
+        m = min(len(full_ids), len(probe))
+        k = 0
+        while k < m and full_ids[k] == probe[k]:
+            k += 1
+        cap = sys_end if sys_end > 0 else len(full_ids)
+        if 64 <= k < cap and k < len(full_ids) - 4:
+            return k
+        return 0
+
     def decode(self, ids):
         if not ids:
             return ""
         return self.inner.decode(list(ids), special_token_policy=self.SpecialTokenPolicy.KEEP)
-
-
-def _canon_text(content):
-    if isinstance(content, list):
-        parts = []
-        for p in content:
-            if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
-                parts.append(str(p.get("text", "")))
-            elif isinstance(p, str):
-                parts.append(p)
-        return "\n".join(parts)
-    return "" if content is None else str(content)
-
-
-def _canon_tcs(raw_tcs):
-    if not isinstance(raw_tcs, list) or not raw_tcs:
-        return ()
-    out = []
-    for tc in raw_tcs:
-        if not isinstance(tc, dict):
-            continue
-        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-        name = str(fn.get("name") or "")
-        if not name:
-            continue
-        args = fn.get("arguments")
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                pass
-        try:
-            canon_args = json.dumps(args, sort_keys=True, ensure_ascii=False)
-        except TypeError:
-            canon_args = str(args)
-        out.append((name, canon_args))
-    return tuple(out)
-
-
-def _asst_sig(msg):
-    if not isinstance(msg, dict):
-        return ("", ())
-    return (_canon_text(msg.get("content")).strip(), _canon_tcs(msg.get("tool_calls")))
-
-
-def _msgs_prefix_fp(msgs, tools, effort):
-    """Canonical fingerprint of messages/tools/effort ignoring assistant reasoning_content and JSON spacing."""
-    h = hashlib.sha1()
-    h.update(str(effort or "low").encode("utf-8"))
-    if tools:
-        try:
-            h.update(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode("utf-8"))
-        except TypeError:
-            h.update(repr(tools).encode("utf-8"))
-    for m in msgs:
-        if not isinstance(m, dict):
-            continue
-        role = (m.get("role") or "user").lower()
-        txt = _canon_text(m.get("content"))
-        if role == "assistant":
-            txt = txt.strip()
-        row = (role, txt, _canon_tcs(m.get("tool_calls")), str(m.get("tool_call_id") or ""))
-        h.update(json.dumps(row, ensure_ascii=False).encode("utf-8"))
-        h.update(b"\x00")
-    return h.hexdigest()
 
 
 class M5Model:
@@ -298,6 +252,16 @@ class M5Model:
             L.m5_sess_clear.argtypes = [ctypes.c_void_p]
             L.m5_sess_bytes.restype = ctypes.c_longlong
             L.m5_sess_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self.has_ckpt = hasattr(L, "m5_ckpt_save") and hasattr(L, "m5_ckpt_restore")
+        if self.has_ckpt:
+            L.m5_ckpt_save.restype = ctypes.c_int
+            L.m5_ckpt_save.argtypes = [ctypes.c_void_p]
+            L.m5_ckpt_restore.restype = ctypes.c_int
+            L.m5_ckpt_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.m5_ckpt_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.m5_ckpt_clear.argtypes = [ctypes.c_void_p]
+            L.m5_cur_tok.restype = ctypes.c_int
+            L.m5_cur_tok.argtypes = [ctypes.c_void_p]
 
         hot_file = cfg.abspath(v["m5_hot_file"])
         draft_file = cfg.abspath(v["m5_draft_file"])
@@ -342,6 +306,11 @@ class M5Model:
         except (TypeError, ValueError):
             _gb = 10.0
         self.session_budget_bytes = max(0, int(_gb * (1024 ** 3)))
+        self.prefix_budget_bytes = min(1 << 30, self.session_budget_bytes // 4)
+        self.prefix_cache = {}   # sha1(prefix_ids) -> {"slot", "seq", "bytes", "last_used"}
+        self.ckpts = []          # [(ckpt_id, pos, pinned)] along resident sequence, ascending by pos
+        self.max_ckpts = 10      # ~317 MiB RAM budget (10 x ~31.7 MiB GDP checkpoints)
+        self.ckpt_stride = 4096  # periodic checkpoint interval during long prefills
         self.sess_table = {}     # str id -> session dict
         self.resident_id = None  # str id currently resident on GPU, or None
 
@@ -360,7 +329,7 @@ class M5Model:
         if self.has_sess:
             return int(self.lib.m5_sess_bytes(self.h, 0))
         p = int(self.lib.m5_pos(self.h)) if pos is None else int(pos)
-        return 23040 * p + 31703040 if p > 0 else 0
+        return 6313 * p + 31703040 if p > 0 else 0
 
     def _sync_resident_locked(self):
         """sync resident session's exact committed token history & bytes; call with self.lock held"""
@@ -409,9 +378,13 @@ class M5Model:
                 self.resident_id = None
             return
         kv_b = int(self.lib.m5_sess_bytes(self.h, slot))
+        # Mirror C++ m5_sess_save's 3-checkpoint preservation (earliest + 2 most recent <= pos)
+        valid_ck = sorted((c for c in self.ckpts if c[1] <= len(hist)), key=lambda x: x[1])
+        kept_ck = valid_ck if len(valid_ck) <= 3 else [valid_ck[0], valid_ck[-2], valid_ck[-1]]
         with self.state_lock:
             cur["slot"] = slot
             cur["seq"] = hist
+            cur["ckpts"] = list(kept_ck)
             cur["n_tokens"] = len(hist)
             cur["kv_bytes"] = kv_b
             cur["where"] = "ram"
@@ -467,6 +440,9 @@ class M5Model:
                 if self.has_sess and s.get("slot"):
                     self.lib.m5_sess_drop(self.h, s["slot"])
                 self.lib.m5_reset(self.h)
+                if self.has_ckpt:
+                    self.lib.m5_ckpt_clear(self.h)
+                self.ckpts = []
                 with self.state_lock:
                     self.sess_table.pop(sid, None)
                     if self.resident_id == sid:
@@ -488,6 +464,127 @@ class M5Model:
             return base
         return base[:9] + uuid.uuid4().hex[:3]
 
+    def save_ckpt(self, pinned=False):
+        """Snapshot GDP recurrent state at current m5_pos for fast prefix rollback / exact retry."""
+        if not self.has_ckpt:
+            return None
+        pos = int(self.lib.m5_pos(self.h))
+        if pos <= 0:
+            return None
+        for i, (cid, p, pin) in enumerate(self.ckpts):
+            if p == pos:
+                if pinned and not pin:
+                    self.ckpts[i] = (cid, p, True)
+                return cid
+        cid = int(self.lib.m5_ckpt_save(self.h))
+        if cid <= 0:
+            return None
+        self.ckpts.append((cid, pos, pinned))
+        self.ckpts.sort(key=lambda x: x[1])
+        while len(self.ckpts) > self.max_ckpts:
+            best_i, best_gap = None, 1 << 60
+            for i in range(len(self.ckpts) - 2):
+                if self.ckpts[i][2]:
+                    continue
+                lo = self.ckpts[i - 1][1] if i > 0 else 0
+                hi = self.ckpts[i + 1][1]
+                if hi - lo < best_gap:
+                    best_gap, best_i = hi - lo, i
+            if best_i is None:
+                best_i = 0
+            drop_id, _, _ = self.ckpts.pop(best_i)
+            self.lib.m5_ckpt_drop(self.h, drop_id)
+        return cid
+
+    def _save_prefix_snapshot_locked(self, seq_prefix):
+        """Save a reusable system/tools prefix snapshot in RAM for cross-session warm starts."""
+        if not self.has_sess or self.prefix_budget_bytes <= 0 or len(seq_prefix) < 64 or len(seq_prefix) > 16384:
+            return
+        key = hashlib.sha1(",".join(map(str, seq_prefix)).encode()).hexdigest()
+        if key in self.prefix_cache:
+            self.prefix_cache[key]["last_used"] = time.time()
+            return
+        slot = int(self.lib.m5_sess_save(self.h, 0))
+        if slot <= 0:
+            return
+        nb = int(self.lib.m5_sess_bytes(self.h, slot))
+        if nb <= 0 or nb > self.prefix_budget_bytes:
+            self.lib.m5_sess_drop(self.h, slot)
+            return
+        self.prefix_cache[key] = {"slot": slot, "seq": list(seq_prefix), "bytes": nb, "last_used": time.time()}
+        while len(self.prefix_cache) > 4 or sum(e["bytes"] for e in self.prefix_cache.values()) > self.prefix_budget_bytes:
+            vict_k = min((k for k in self.prefix_cache if k != key), key=lambda k: self.prefix_cache[k]["last_used"], default=None)
+            if vict_k is None:
+                break
+            ve = self.prefix_cache.pop(vict_k)
+            self.lib.m5_sess_drop(self.h, ve["slot"])
+
+    def _try_load_prefix_snapshot_locked(self, ids):
+        """For a brand-new session, load the longest matching cached system/tools prefix from RAM."""
+        if not self.has_sess or not self.prefix_cache:
+            return 0
+        best = None
+        for e in self.prefix_cache.values():
+            pseq = e["seq"]
+            pn = len(pseq)
+            if pn < len(ids) and ids[:pn] == pseq:
+                if best is None or pn > len(best["seq"]):
+                    best = e
+        if best is None:
+            return 0
+        rpos = int(self.lib.m5_sess_load(self.h, best["slot"]))
+        if rpos != len(best["seq"]):
+            return 0
+        best["last_used"] = time.time()
+        self.ckpts = []
+        if self.has_ckpt:
+            self.lib.m5_ckpt_clear(self.h)
+            self.save_ckpt(pinned=True)
+        return rpos
+
+    def _feed_with_ckpts(self, ids, base, sys_end=0, stable_sys_end=0):
+        """Prefill/extend ids[base:] in segments, saving GDP checkpoints at system prefix, periodic strides, and prompt end."""
+        total = len(ids)
+        if not self.has_ckpt:
+            seg = ids[base:]
+            arr = (ctypes.c_int * len(seg))(*seg)
+            fn = self.lib.m5_prefill if base == 0 else self.lib.m5_extend
+            first = int(fn(self.h, arr, len(seg)))
+            if first < 0:
+                raise RuntimeError(self.lib.m5_last_error().decode("utf-8", "replace"))
+            return first
+        cuts = set()
+        if base < stable_sys_end < total:
+            cuts.add(stable_sys_end)
+        if base < sys_end < total and (not stable_sys_end or sys_end - stable_sys_end >= 32):
+            cuts.add(sys_end)
+        p = ((base // self.ckpt_stride) + 1) * self.ckpt_stride
+        while p < total:
+            if (not sys_end or abs(p - sys_end) >= 256) and total - p >= 256:
+                cuts.add(p)
+            p += self.ckpt_stride
+        safe_cuts = sorted(cuts) + [total]
+        cur, first = base, -1
+        for end in safe_cuts:
+            seg = ids[cur:end]
+            arr = (ctypes.c_int * len(seg))(*seg)
+            if cur == 0:
+                self.ckpts = []
+                first = int(self.lib.m5_prefill(self.h, arr, len(seg)))
+            else:
+                first = int(self.lib.m5_extend(self.h, arr, len(seg)))
+            if first < 0:
+                raise RuntimeError(self.lib.m5_last_error().decode("utf-8", "replace"))
+            cur = end
+            if end < total:
+                is_sys = (end == sys_end or end == stable_sys_end)
+                self.save_ckpt(pinned=is_sys)
+                if is_sys and base == 0:
+                    self._save_prefix_snapshot_locked(ids[:end])
+            elif total >= 16:
+                self.save_ckpt(pinned=False)
+        return first
+
     def _pick_session(self, ids, sys_end=0, session_id=None):
         if session_id:
             return session_id
@@ -508,9 +605,16 @@ class M5Model:
                 if best_ext is None or cand > best_ext:
                     best_ext = cand
                 continue
+            ckpts = self.ckpts if is_gpu else (s.get("ckpts") or ())
+            if self.has_ckpt and ckpts:
+                if any(sys_end < cpos <= m and cpos <= len(ids) for _, cpos, _ in ckpts):
+                    cand = (m, is_gpu, la, s["id"])
+                    if best_cont is None or cand > best_cont:
+                        best_cont = cand
+                    continue
             fp = int(s.get("first_prompt_len") or 0)
             floor = max(sys_end + 4, 8)
-            if (fp > floor and m >= fp - 4) or (m == n and len(ids) == n):
+            if (fp > floor and m >= fp - 4) or (m == len(ids) and m > floor):
                 cand = (m, is_gpu, la, s["id"])
                 if best_cont is None or cand > best_cont:
                     best_cont = cand
@@ -524,62 +628,28 @@ class M5Model:
         """Preserve exact prior token prefix across multi-turn continuations even when OpenAI clients
         strip reasoning_content or reformat tool-call JSON spacing. Enables 100% m5_extend KV+SSM hits."""
         with self.state_lock:
-            cands = []
+            turn_lists = []
             if session_id and session_id in self.sess_table:
-                cands.append(self.sess_table[session_id].get("last_turn"))
+                turn_lists.append(self.sess_table[session_id].get("turns"))
             if self.resident_id and self.resident_id in self.sess_table and self.resident_id != session_id:
-                cands.append(self.sess_table[self.resident_id].get("last_turn"))
+                turn_lists.append(self.sess_table[self.resident_id].get("turns"))
             for sid, s in self.sess_table.items():
                 if sid not in (session_id, self.resident_id):
-                    cands.append(s.get("last_turn"))
-        for lt in cands:
-            if not lt:
-                continue
-            n0 = lt["n_msgs"]
-            if len(msgs) <= n0 + 1:
-                continue
-            m_asst = msgs[n0]
-            if not isinstance(m_asst, dict) or (m_asst.get("role") or "").lower() != "assistant":
-                continue
-            if _asst_sig(m_asst) != lt["asst_sig"]:
-                continue
-            if _msgs_prefix_fp(msgs[:n0], tools, effort) != lt["prev_fp"]:
-                continue
-            target_eos = lt["n_asst_after"]
-            seen = 0
-            eos_idx = -1
-            for i, tid in enumerate(raw_ids):
-                if tid == eos_id:
-                    seen += 1
-                    if seen == target_eos:
-                        eos_idx = i
-                        break
-            if eos_idx < 0 or eos_idx + 1 >= len(raw_ids):
-                continue
-            spliced = lt["full_ids_with_eos"] + raw_ids[eos_idx + 1:]
-            if len(spliced) < self.ctx - 64:
-                return spliced
-        return raw_ids
+                    turn_lists.append(s.get("turns"))
+        return cparse.splice_turn_continuation(turn_lists, raw_ids, msgs, tools, effort, eos_id, self.ctx)
 
     def record_turn_continuation(self, sid, msgs, tools, effort, prompt_ids, out_ids, eos_id, content, tool_calls):
         if not sid:
             return
-        lt = {
-            "n_msgs": len(msgs),
-            "n_asst_after": sum(
-                1 for m in msgs if isinstance(m, dict) and (m.get("role") or "").lower() == "assistant"
-            ) + 1,
-            "prev_fp": _msgs_prefix_fp(msgs, tools, effort),
-            "asst_sig": ((content or "").strip(), _canon_tcs(tool_calls)),
-            "full_ids_with_eos": list(prompt_ids) + list(out_ids) + [int(eos_id)],
-        }
+        lt = cparse.make_turn_record(msgs, tools, effort, prompt_ids, out_ids, eos_id, content, tool_calls)
         with self.state_lock:
             s = self.sess_table.get(sid)
             if s is not None:
-                s["last_turn"] = lt
+                turns = s.setdefault("turns", collections.deque(maxlen=8))
+                turns.append(lt)
 
-    def start_prompt(self, ids, sys_end=0, session_id=None, preview=""):
-        """routes to matching/pinned session (swapping from RAM if parked), then extends or prefills ids.
+    def start_prompt(self, ids, sys_end=0, stable_sys_end=0, session_id=None, preview=""):
+        """routes to matching/pinned session (swapping from RAM if parked), then extends, rolls back, or prefills ids.
         Returns (first_tok, reused, matched, prev_n, active_sid)."""
         self._sync_resident_locked()
         target_id = self._pick_session(ids, sys_end=sys_end, session_id=session_id)
@@ -587,6 +657,9 @@ class M5Model:
         if target_id is None or target_id != self.resident_id or target_id not in self.sess_table:
             if self.resident_id and int(self.lib.m5_pos(self.h)) > 0:
                 self._park_resident_locked(exclude_id=target_id)
+            self.ckpts = []
+            if self.has_ckpt:
+                self.lib.m5_ckpt_clear(self.h)
             if target_id is not None and target_id in self.sess_table:
                 ts = self.sess_table[target_id]
                 slot = ts.get("slot")
@@ -597,6 +670,7 @@ class M5Model:
                     dt_ms = (time.perf_counter() - t0) * 1e3
                     self.lib.m5_sess_drop(self.h, slot)
                     if rpos == len(ts["seq"]):
+                        self.ckpts = list(ts.get("ckpts") or [])
                         with self.state_lock:
                             ts["slot"] = None
                             ts["where"] = "gpu"
@@ -604,7 +678,7 @@ class M5Model:
                             if preview and not ts.get("preview"):
                                 ts["preview"] = preview
                             self.resident_id = target_id
-                        print(f"[m5 session] restored {target_id} ({rpos} tok) in {dt_ms:.1f} ms",
+                        print(f"[m5 session] restored {target_id} ({rpos} tok, {len(self.ckpts)} ckpts) in {dt_ms:.1f} ms",
                               file=sys.stderr, flush=True)
                         loaded = True
                 if not loaded:
@@ -612,6 +686,7 @@ class M5Model:
                     with self.state_lock:
                         ts["slot"] = None
                         ts["seq"] = []
+                        ts["ckpts"] = []
                         ts["n_tokens"] = 0
                         ts["kv_bytes"] = 0
                         ts["where"] = "gpu"
@@ -624,7 +699,7 @@ class M5Model:
                 sid = target_id or self._new_session_id(ids)
                 entry = {
                     "id": sid, "pinned": bool(session_id), "slot": None,
-                    "seq": [], "first_prompt_len": len(ids),
+                    "seq": [], "ckpts": [], "first_prompt_len": len(ids),
                     "preview": preview or "", "requests": 0, "last_active": time.time(),
                     "decode_tps": None, "prefill_tps": None, "kv_bytes": 0,
                     "n_tokens": 0, "where": "gpu",
@@ -644,24 +719,49 @@ class M5Model:
                 self.active["session_id"] = active_sid
         cur_seq = self._engine_history() if self.has_sess else []
         prev_n = len(cur_seq)
+        # Brand-new session: try shared system/tools prefix snapshot before prefilling from 0
+        if prev_n == 0:
+            pre = self._try_load_prefix_snapshot_locked(ids)
+            if pre > 0:
+                first = self._feed_with_ckpts(ids, pre, sys_end=sys_end, stable_sys_end=stable_sys_end)
+                return first, pre, pre, 0, active_sid
         matched = self._common_prefix(ids, cur_seq) if prev_n else 0
         if self.has_sess and prev_n > 0 and matched == prev_n and len(ids) > prev_n:
-            suffix = ids[prev_n:]
-            arr = (ctypes.c_int * len(suffix))(*suffix)
-            first = int(self.lib.m5_extend(self.h, arr, len(suffix)))
-            if first < 0:
-                err = self.lib.m5_last_error().decode("utf-8", "replace")
-                raise RuntimeError(err)
+            first = self._feed_with_ckpts(ids, prev_n, sys_end=sys_end, stable_sys_end=stable_sys_end)
             return first, prev_n, matched, prev_n, active_sid
+        if self.has_ckpt and matched > 0 and self.ckpts:
+            # Exact-same-prompt retry: restore prompt-end GDP checkpoint directly in ~1 ms!
+            if matched == len(ids):
+                for cid, cpos, _ in reversed(self.ckpts):
+                    if cpos == len(ids):
+                        rpos = int(self.lib.m5_ckpt_restore(self.h, cid))
+                        if rpos == cpos:
+                            self.ckpts = [(i, p, pin) for i, p, pin in self.ckpts if p <= cpos]
+                            first = int(self.lib.m5_cur_tok(self.h))
+                            if first >= 0:
+                                return first, cpos, matched, prev_n, active_sid
+            best = None
+            for cid, cpos, _ in self.ckpts:
+                if cpos <= matched and cpos < len(ids):
+                    best = (cid, cpos)
+            if best is not None:
+                cid, cpos = best
+                rpos = int(self.lib.m5_ckpt_restore(self.h, cid))
+                if rpos == cpos:
+                    self.ckpts = [(i, p, pin) for i, p, pin in self.ckpts if p <= cpos]
+                    print(f"[m5 cache] rollback: reused {cpos}/{len(ids)} tok "
+                          f"(matched {matched}/{prev_n} cached) -> extend {len(ids) - cpos}",
+                          file=sys.stderr, flush=True)
+                    first = self._feed_with_ckpts(ids, cpos, sys_end=sys_end, stable_sys_end=stable_sys_end)
+                    return first, cpos, matched, prev_n, active_sid
 
-        arr = (ctypes.c_int * len(ids))(*ids)
-        first = int(self.lib.m5_prefill(self.h, arr, len(ids)))
-        if first < 0:
-            err = self.lib.m5_last_error().decode("utf-8", "replace")
-            raise RuntimeError(err)
+        self.lib.m5_reset(self.h)
+        self.ckpts = []
         if active_sid in self.sess_table:
             self.sess_table[active_sid]["first_prompt_len"] = len(ids)
-        return first, 0, matched, prev_n, active_sid
+        pre = self._try_load_prefix_snapshot_locked(ids)
+        first = self._feed_with_ckpts(ids, pre, sys_end=sys_end, stable_sys_end=stable_sys_end)
+        return first, pre, matched, prev_n, active_sid
 
     def sessions(self, pos, act, last):
         """all cached conversations (resident on GPU + parked in RAM); call with self.state_lock held"""
@@ -673,7 +773,7 @@ class M5Model:
                 continue
             kv_b = int(s.get("kv_bytes") or 0)
             if is_gpu and n > 0 and kv_b <= 0:
-                kv_b = 23040 * n + 31703040
+                kv_b = 6313 * n + 31703040
             out.append({
                 "id": s["id"],
                 "n_tokens": n,
@@ -801,13 +901,13 @@ class M5Model:
             totals = dict(self.totals)
         return {
             "engine": "ready", "model": MODEL_ID, "backend": "m5",
-            "ctx": self.ctx, "position": pos,
+            "ctx": self.ctx, "position": pos, "checkpoints": len(self.ckpts),
             "loaded_s": round(self.loaded_s, 2),
             "mtp": self.has_mtp, "spec": self.max_drafts, "mode": self.mode or "custom",
             "drafts": self.max_drafts, "p_draft": self.draft_thresh, "p_verify": self.draft_joint,
             "m5_draft1_thresh": self.draft1_thresh, "m5_effort": self.effort,
             "active": act, "last": last, "sessions": sessions, "totals": totals,
-            "engine_features": {"multi_session": self.has_sess},
+            "engine_features": {"multi_session": self.has_sess, "prefix_rollback": self.has_ckpt},
         }
 
     def stats_dict(self):
@@ -968,6 +1068,7 @@ def make_handler(model, chat, port, defaults):
             created = int(time.time())
             preview = _preview_of(msgs)
             sys_end = chat.sys_prefix_len(msgs, ids, effort=effort)
+            stable_sys_end = chat.stable_sys_prefix_len(msgs, ids, effort=effort, tools=body.get("tools"), sys_end=sys_end) if model.has_ckpt else 0
             parser = cparse.ChatStreamParser("m5", in_think=False, tools=body.get("tools"), stop=body.get("stop"))
 
             with model.lock, model.run_guard():
@@ -975,7 +1076,7 @@ def make_handler(model, chat, port, defaults):
                 t0 = time.perf_counter()
                 try:
                     first, reused, matched, prev_n, active_sid = model.start_prompt(
-                        ids, sys_end=sys_end, session_id=req_sid, preview=preview
+                        ids, sys_end=sys_end, stable_sys_end=stable_sys_end, session_id=req_sid, preview=preview
                     )
                 except RuntimeError as e:
                     return self._err(500, str(e), "server_error")
@@ -1089,6 +1190,7 @@ def make_handler(model, chat, port, defaults):
                         c_prop = ctypes.c_int(0)
                         c_acc = ctypes.c_int(0)
                         c_eos = ctypes.c_int(0)
+                        last_gen_ckpt = 0
 
                         while len(out) < max_tokens and not parser.stopped:
                             rem = max_tokens - len(out)
@@ -1107,6 +1209,9 @@ def make_handler(model, chat, port, defaults):
                                 pass_of.append(tot_passes)
                             emit_delta()
                             tick_live()
+                            if model.has_ckpt and len(out) - last_gen_ckpt >= 2048:
+                                model.save_ckpt(pinned=False)
+                                last_gen_ckpt = len(out)
                             if parser.stopped:
                                 finish = "stop"
                                 break

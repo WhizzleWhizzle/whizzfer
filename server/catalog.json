@@ -30,8 +30,8 @@
               "install": {"model": "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
                           "ngram": "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", "tokenizer": "tokenizer"},
               "check": {"model": "gguf", "ngram": "gguf", "tokenizer": "dir:tokenizer.json,chat_template.jinja"},
-              "memory": {"gpus": 2, "weights_mb": 19200, "second_gpu_weights_mb": 5700, "main_fixed_mb": 1000,
-                         "second_fixed_mb": 300, "kv_bytes_per_token": 26752, "kv_fixed_bytes": 67403776,
+              "memory": {"gpus": 2, "weights_mb": 19200, "second_gpu_weights_mb": 6400, "main_fixed_mb": 900,
+                         "second_fixed_mb": 300, "kv_bytes_per_token": 24192, "kv_fixed_bytes": 67403776,
                          "ram_mb": 23500},
               "default_deployment": {"name": "qwen4-35b", "settings": {}},
               "addons": ["vision"]
@@ -53,7 +53,7 @@
       "models": [
         {
           "id": "mistral5-nano", "label": "Mistral 5 Nano (95B-A7B)", "publisher": "Mistral AI", "license": "See the model card",
-          "modalities": ["text"], "params": "95B MoE (7B active)", "context_max": 102400,
+          "modalities": ["text"], "params": "95B MoE (7B active)", "context_max": 131072,
           "description": "Original safetensors read directly (MXFP4 experts, MXFP8 dense); hot experts on both GPUs, the rest in pinned RAM computed by the CPU.",
           "variants": [
             {
@@ -64,7 +64,7 @@
               "install": {"m5_model": "."},
               "check": {"m5_model": "dir:consolidated.safetensors.index.json,tekken.json"},
               "memory": {"gpus": 2, "weights_mb": 21400, "second_gpu_weights_mb": 6900, "main_fixed_mb": 600,
-                         "second_fixed_mb": 300, "kv_bytes_per_token": 23040, "kv_fixed_bytes": 33187020,
+                         "second_fixed_mb": 300, "kv_bytes_per_token": 6320, "kv_fixed_bytes": 33187020,
                          "ram_mb": 42000},
               "default_deployment": {"name": "mistral5-nano", "settings": {}},
               "addons": []
