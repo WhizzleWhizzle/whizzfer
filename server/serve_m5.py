@@ -13,6 +13,7 @@ Endpoints (local only):
 import argparse
 import collections
 import ctypes
+import hashlib
 import json
 import os
 import sys
@@ -25,7 +26,8 @@ from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import settings as cfg  # noqa: E402
-from httpguard import local_request_ok  # noqa: E402
+import chat_parse as cparse  # noqa: E402
+from httpguard import local_request_ok, read_body  # noqa: E402
 
 MODEL_ID = "mistral5-nano"
 
@@ -54,38 +56,200 @@ class M5Chat:
         self.eos_id = int(self.inner.eos_id)
         self.bos_id = int(self.inner.bos_id)
 
-    def encode_messages(self, messages, effort="low"):
+    def encode_messages(self, messages, effort="low", tools=None):
         from mistral_common.protocol.instruct.request import ChatCompletionRequest
-        from mistral_common.protocol.instruct.messages import SystemMessage, UserMessage, AssistantMessage
+        from mistral_common.protocol.instruct.messages import (
+            SystemMessage, UserMessage, AssistantMessage, ToolMessage, ThinkChunk, TextChunk,
+        )
+        from mistral_common.protocol.instruct.tool_calls import Tool, Function, ToolCall, FunctionCall
+
+        m_tools = None
+        if tools:
+            m_tools = []
+            for t in tools:
+                if not isinstance(t, dict):
+                    continue
+                fn = t.get("function") if isinstance(t.get("function"), dict) else t
+                name = fn.get("name")
+                if not name:
+                    continue
+                params = fn.get("parameters")
+                if not isinstance(params, dict):
+                    params = {"type": "object", "properties": {}}
+                f_kw = {"name": str(name), "description": str(fn.get("description") or ""), "parameters": params}
+                if "strict" in fn and fn["strict"] is not None:
+                    f_kw["strict"] = bool(fn["strict"])
+                m_tools.append(Tool(function=Function(**f_kw)))
+            if not m_tools:
+                m_tools = None
+
         out = []
-        for m in messages:
+        seen_non_system = False
+        for idx_m, m in enumerate(messages):
             role = (m.get("role") or "user").lower()
             content = m.get("content")
             if isinstance(content, list):
                 parts = []
                 for p in content:
-                    if isinstance(p, dict) and p.get("type") in ("text", "input_text"):
+                    if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
                         parts.append(str(p.get("text", "")))
                     elif isinstance(p, str):
                         parts.append(p)
                 content = "\n".join(parts)
             else:
                 content = "" if content is None else str(content)
-            if role == "system":
-                out.append(SystemMessage(content=content))
+            if role in ("system", "developer"):
+                if not seen_non_system:
+                    out.append(SystemMessage(content=content))
+                else:
+                    # mistral_common rejects SystemMessage after non-system turns; fold into UserMessage.
+                    out.append(UserMessage(content=content))
+            elif role == "tool":
+                seen_non_system = True
+                tid = str(m.get("tool_call_id") or "")
+                tname = m.get("name")
+                t_kw = {"content": content, "tool_call_id": tid}
+                if tname:
+                    t_kw["name"] = str(tname)
+                out.append(ToolMessage(**t_kw))
             elif role == "assistant":
-                out.append(AssistantMessage(content=content))
+                seen_non_system = True
+                is_prefix = (idx_m == len(messages) - 1)
+                tcs = None
+                raw_tcs = m.get("tool_calls")
+                if isinstance(raw_tcs, list) and raw_tcs:
+                    tcs = []
+                    for ti, tc in enumerate(raw_tcs):
+                        if not isinstance(tc, dict):
+                            continue
+                        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                        fname = str(fn.get("name") or "")
+                        if not fname:
+                            continue
+                        fargs = fn.get("arguments")
+                        if not isinstance(fargs, str):
+                            fargs = json.dumps(fargs if fargs is not None else {}, ensure_ascii=False)
+                        tcs.append(ToolCall(
+                            id=str(tc.get("id") or f"call_{ti}"),
+                            function=FunctionCall(name=fname, arguments=fargs),
+                        ))
+                    if not tcs:
+                        tcs = None
+                rc = m.get("reasoning_content")
+                if rc is None and isinstance(m.get("reasoning"), str):
+                    rc = m.get("reasoning")
+                if isinstance(rc, str) and rc:
+                    chunks = [ThinkChunk(thinking=rc)]
+                    if content:
+                        chunks.append(TextChunk(text=content))
+                    out.append(AssistantMessage(content=chunks, tool_calls=tcs, prefix=is_prefix))
+                elif content.startswith("[THINK]") and "[/THINK]" in content:
+                    think_txt, rest = content[len("[THINK]"):].split("[/THINK]", 1)
+                    chunks = [ThinkChunk(thinking=think_txt)]
+                    if rest:
+                        chunks.append(TextChunk(text=rest))
+                    out.append(AssistantMessage(content=chunks, tool_calls=tcs, prefix=is_prefix))
+                elif content.startswith("[THINK]"):
+                    out.append(AssistantMessage(
+                        content=[ThinkChunk(thinking=content[len("[THINK]"):], closed=False)],
+                        tool_calls=tcs,
+                        prefix=is_prefix,
+                    ))
+                else:
+                    out.append(AssistantMessage(
+                        content=(content if content else (None if tcs else "")),
+                        tool_calls=tcs,
+                        prefix=is_prefix,
+                    ))
             else:
+                seen_non_system = True
                 out.append(UserMessage(content=content))
         if not out:
             out = [UserMessage(content="")]
-        req = ChatCompletionRequest(messages=out, reasoning_effort=effort or "low")
+        req = ChatCompletionRequest(messages=out, tools=m_tools, reasoning_effort=effort or "low")
         return list(self.tok.encode_chat_completion(req).tokens)
+
+    def sys_prefix_len(self, messages, full_ids, effort="low"):
+        """token length of the leading model-settings + system prefix (before the first user turn)"""
+        k = 0
+        while k < len(messages) and isinstance(messages[k], dict) and (messages[k].get("role") or "").lower() in ("system", "developer"):
+            k += 1
+        # Token 3 is [INST], which opens the first user message after [MODEL_SETTINGS]...[/MODEL_SETTINGS] (+ system)
+        try:
+            idx = full_ids.index(3)
+            return idx + 1  # include [INST] so shared system prompt doesn't cross-match two different user turns
+        except ValueError:
+            return 0
 
     def decode(self, ids):
         if not ids:
             return ""
         return self.inner.decode(list(ids), special_token_policy=self.SpecialTokenPolicy.KEEP)
+
+
+def _canon_text(content):
+    if isinstance(content, list):
+        parts = []
+        for p in content:
+            if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"):
+                parts.append(str(p.get("text", "")))
+            elif isinstance(p, str):
+                parts.append(p)
+        return "\n".join(parts)
+    return "" if content is None else str(content)
+
+
+def _canon_tcs(raw_tcs):
+    if not isinstance(raw_tcs, list) or not raw_tcs:
+        return ()
+    out = []
+    for tc in raw_tcs:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+        name = str(fn.get("name") or "")
+        if not name:
+            continue
+        args = fn.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        try:
+            canon_args = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        except TypeError:
+            canon_args = str(args)
+        out.append((name, canon_args))
+    return tuple(out)
+
+
+def _asst_sig(msg):
+    if not isinstance(msg, dict):
+        return ("", ())
+    return (_canon_text(msg.get("content")).strip(), _canon_tcs(msg.get("tool_calls")))
+
+
+def _msgs_prefix_fp(msgs, tools, effort):
+    """Canonical fingerprint of messages/tools/effort ignoring assistant reasoning_content and JSON spacing."""
+    h = hashlib.sha1()
+    h.update(str(effort or "low").encode("utf-8"))
+    if tools:
+        try:
+            h.update(json.dumps(tools, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+        except TypeError:
+            h.update(repr(tools).encode("utf-8"))
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = (m.get("role") or "user").lower()
+        txt = _canon_text(m.get("content"))
+        if role == "assistant":
+            txt = txt.strip()
+        row = (role, txt, _canon_tcs(m.get("tool_calls")), str(m.get("tool_call_id") or ""))
+        h.update(json.dumps(row, ensure_ascii=False).encode("utf-8"))
+        h.update(b"\x00")
+    return h.hexdigest()
 
 
 class M5Model:
@@ -120,6 +284,20 @@ class M5Model:
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
             ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
         ]
+        self.has_sess = hasattr(L, "m5_sess_save") and hasattr(L, "m5_extend")
+        if self.has_sess:
+            L.m5_history.restype = ctypes.c_int
+            L.m5_history.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.m5_extend.restype = ctypes.c_int
+            L.m5_extend.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+            L.m5_sess_save.restype = ctypes.c_int
+            L.m5_sess_save.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.m5_sess_load.restype = ctypes.c_int
+            L.m5_sess_load.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.m5_sess_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.m5_sess_clear.argtypes = [ctypes.c_void_p]
+            L.m5_sess_bytes.restype = ctypes.c_longlong
+            L.m5_sess_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
 
         hot_file = cfg.abspath(v["m5_hot_file"])
         draft_file = cfg.abspath(v["m5_draft_file"])
@@ -159,6 +337,358 @@ class M5Model:
         self.history = collections.deque(maxlen=200)
         self.totals = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
                        "reused_tokens": 0, "draft_proposed": 0, "draft_accepted": 0, "verify_passes": 0}
+        try:
+            _gb = float(os.environ.get("MODELATOR_SESSION_CACHE_GB") or v.get("session_cache_gb") or 10)
+        except (TypeError, ValueError):
+            _gb = 10.0
+        self.session_budget_bytes = max(0, int(_gb * (1024 ** 3)))
+        self.sess_table = {}     # str id -> session dict
+        self.resident_id = None  # str id currently resident on GPU, or None
+
+    def _engine_history(self):
+        """exact token sequence resident in engine [0, pos); call with self.lock held"""
+        if not self.has_sess:
+            return []
+        n = int(self.lib.m5_history(self.h, None, 0))
+        if n <= 0:
+            return []
+        buf = (ctypes.c_int * n)()
+        self.lib.m5_history(self.h, buf, n)
+        return list(buf[:n])
+
+    def _live_kv_bytes(self, pos=None):
+        if self.has_sess:
+            return int(self.lib.m5_sess_bytes(self.h, 0))
+        p = int(self.lib.m5_pos(self.h)) if pos is None else int(pos)
+        return 23040 * p + 31703040 if p > 0 else 0
+
+    def _sync_resident_locked(self):
+        """sync resident session's exact committed token history & bytes; call with self.lock held"""
+        rid = self.resident_id
+        if not rid:
+            return
+        hist = self._engine_history() if self.has_sess else None
+        pos = len(hist) if hist is not None else int(self.lib.m5_pos(self.h))
+        kv_b = self._live_kv_bytes(pos) if pos > 0 else 0
+        with self.state_lock:
+            s = self.sess_table.get(rid)
+            if not s:
+                self.resident_id = None
+                return
+            if pos <= 0:
+                self.sess_table.pop(rid, None)
+                self.resident_id = None
+                return
+            if hist is not None:
+                s["seq"] = hist
+            s["n_tokens"] = pos
+            s["kv_bytes"] = kv_b
+            s["where"] = "gpu"
+
+    def _park_resident_locked(self, exclude_id=None):
+        """save the current GPU session to host RAM and enforce LRU cache budget; call with self.lock held"""
+        rid = self.resident_id
+        if not rid or rid not in self.sess_table:
+            self.resident_id = None
+            return
+        pos = int(self.lib.m5_pos(self.h))
+        if pos <= 0 or not self.has_sess:
+            with self.state_lock:
+                self.sess_table.pop(rid, None)
+                self.resident_id = None
+            return
+        cur = self.sess_table[rid]
+        hist = self._engine_history()
+        t0 = time.perf_counter()
+        slot = int(self.lib.m5_sess_save(self.h, cur.get("slot") or 0))
+        dt_ms = (time.perf_counter() - t0) * 1e3
+        if slot <= 0:
+            print(f"[m5 session] park failed for {rid}; dropping", file=sys.stderr, flush=True)
+            with self.state_lock:
+                self.sess_table.pop(rid, None)
+                self.resident_id = None
+            return
+        kv_b = int(self.lib.m5_sess_bytes(self.h, slot))
+        with self.state_lock:
+            cur["slot"] = slot
+            cur["seq"] = hist
+            cur["n_tokens"] = len(hist)
+            cur["kv_bytes"] = kv_b
+            cur["where"] = "ram"
+            self.resident_id = None
+        print(f"[m5 session] parked {rid} ({len(hist)} tok, {kv_b / (1024 * 1024):.1f} MiB) in {dt_ms:.1f} ms",
+              file=sys.stderr, flush=True)
+        self._enforce_budget_locked(exclude_id=exclude_id)
+
+    def _enforce_budget_locked(self, exclude_id=None):
+        while True:
+            with self.state_lock:
+                parked = [s for s in self.sess_table.values() if s["where"] == "ram"]
+                total = sum(s["kv_bytes"] for s in parked)
+                if total <= self.session_budget_bytes:
+                    return
+                cands = [s for s in parked if s["id"] != exclude_id]
+                if not cands:
+                    return
+                victim = min(cands, key=lambda x: x["last_active"])
+                vid, vslot, vbytes = victim["id"], victim.get("slot"), victim["kv_bytes"]
+                self.sess_table.pop(vid, None)
+            if self.has_sess and vslot:
+                self.lib.m5_sess_drop(self.h, vslot)
+            print(f"[m5 session] budget-evicted {vid} ({vbytes / (1024 * 1024):.1f} MiB)", file=sys.stderr, flush=True)
+
+    def evict_sessions(self, sid=None, idle=False):
+        with self.lock:
+            evicted = []
+            freed = 0
+            if idle:
+                with self.state_lock:
+                    targets = [s for s in self.sess_table.values() if s["where"] == "ram"]
+                for s in targets:
+                    if self.has_sess and s.get("slot"):
+                        self.lib.m5_sess_drop(self.h, s["slot"])
+                    with self.state_lock:
+                        self.sess_table.pop(s["id"], None)
+                    evicted.append(s["id"])
+                    freed += int(s.get("kv_bytes") or 0)
+                return {"evicted": evicted, "freed_bytes": freed}
+            if sid:
+                with self.state_lock:
+                    s = self.sess_table.get(sid)
+                if not s:
+                    return {"evicted": [], "freed_bytes": 0}
+                freed = int(s.get("kv_bytes") or 0)
+                if s["where"] == "ram":
+                    if self.has_sess and s.get("slot"):
+                        self.lib.m5_sess_drop(self.h, s["slot"])
+                    with self.state_lock:
+                        self.sess_table.pop(sid, None)
+                    return {"evicted": [sid], "freed_bytes": freed}
+                if self.has_sess and s.get("slot"):
+                    self.lib.m5_sess_drop(self.h, s["slot"])
+                self.lib.m5_reset(self.h)
+                with self.state_lock:
+                    self.sess_table.pop(sid, None)
+                    if self.resident_id == sid:
+                        self.resident_id = None
+                return {"evicted": [sid], "freed_bytes": freed}
+            return {"evicted": [], "freed_bytes": 0}
+
+    @staticmethod
+    def _common_prefix(a, b):
+        m = min(len(a), len(b))
+        k = 0
+        while k < m and a[k] == b[k]:
+            k += 1
+        return k
+
+    def _new_session_id(self, ids):
+        base = "s_" + hashlib.sha1(",".join(map(str, ids[:256])).encode()).hexdigest()[:10]
+        if base not in self.sess_table:
+            return base
+        return base[:9] + uuid.uuid4().hex[:3]
+
+    def _pick_session(self, ids, sys_end=0, session_id=None):
+        if session_id:
+            return session_id
+        best_ext = None
+        best_cont = None
+        for s in self.sess_table.values():
+            seq = s.get("seq") or []
+            n = len(seq)
+            if not n:
+                continue
+            m = self._common_prefix(ids, seq)
+            if m <= 0:
+                continue
+            is_gpu = 1 if s["id"] == self.resident_id else 0
+            la = s.get("last_active") or 0.0
+            if m == n and len(ids) > n:
+                cand = (m, is_gpu, la, s["id"])
+                if best_ext is None or cand > best_ext:
+                    best_ext = cand
+                continue
+            fp = int(s.get("first_prompt_len") or 0)
+            floor = max(sys_end + 4, 8)
+            if (fp > floor and m >= fp - 4) or (m == n and len(ids) == n):
+                cand = (m, is_gpu, la, s["id"])
+                if best_cont is None or cand > best_cont:
+                    best_cont = cand
+        if best_ext is not None:
+            return best_ext[3]
+        if best_cont is not None:
+            return best_cont[3]
+        return None
+
+    def align_prefix_tokens(self, raw_ids, msgs, tools, effort, eos_id, session_id=None):
+        """Preserve exact prior token prefix across multi-turn continuations even when OpenAI clients
+        strip reasoning_content or reformat tool-call JSON spacing. Enables 100% m5_extend KV+SSM hits."""
+        with self.state_lock:
+            cands = []
+            if session_id and session_id in self.sess_table:
+                cands.append(self.sess_table[session_id].get("last_turn"))
+            if self.resident_id and self.resident_id in self.sess_table and self.resident_id != session_id:
+                cands.append(self.sess_table[self.resident_id].get("last_turn"))
+            for sid, s in self.sess_table.items():
+                if sid not in (session_id, self.resident_id):
+                    cands.append(s.get("last_turn"))
+        for lt in cands:
+            if not lt:
+                continue
+            n0 = lt["n_msgs"]
+            if len(msgs) <= n0 + 1:
+                continue
+            m_asst = msgs[n0]
+            if not isinstance(m_asst, dict) or (m_asst.get("role") or "").lower() != "assistant":
+                continue
+            if _asst_sig(m_asst) != lt["asst_sig"]:
+                continue
+            if _msgs_prefix_fp(msgs[:n0], tools, effort) != lt["prev_fp"]:
+                continue
+            target_eos = lt["n_asst_after"]
+            seen = 0
+            eos_idx = -1
+            for i, tid in enumerate(raw_ids):
+                if tid == eos_id:
+                    seen += 1
+                    if seen == target_eos:
+                        eos_idx = i
+                        break
+            if eos_idx < 0 or eos_idx + 1 >= len(raw_ids):
+                continue
+            spliced = lt["full_ids_with_eos"] + raw_ids[eos_idx + 1:]
+            if len(spliced) < self.ctx - 64:
+                return spliced
+        return raw_ids
+
+    def record_turn_continuation(self, sid, msgs, tools, effort, prompt_ids, out_ids, eos_id, content, tool_calls):
+        if not sid:
+            return
+        lt = {
+            "n_msgs": len(msgs),
+            "n_asst_after": sum(
+                1 for m in msgs if isinstance(m, dict) and (m.get("role") or "").lower() == "assistant"
+            ) + 1,
+            "prev_fp": _msgs_prefix_fp(msgs, tools, effort),
+            "asst_sig": ((content or "").strip(), _canon_tcs(tool_calls)),
+            "full_ids_with_eos": list(prompt_ids) + list(out_ids) + [int(eos_id)],
+        }
+        with self.state_lock:
+            s = self.sess_table.get(sid)
+            if s is not None:
+                s["last_turn"] = lt
+
+    def start_prompt(self, ids, sys_end=0, session_id=None, preview=""):
+        """routes to matching/pinned session (swapping from RAM if parked), then extends or prefills ids.
+        Returns (first_tok, reused, matched, prev_n, active_sid)."""
+        self._sync_resident_locked()
+        target_id = self._pick_session(ids, sys_end=sys_end, session_id=session_id)
+
+        if target_id is None or target_id != self.resident_id or target_id not in self.sess_table:
+            if self.resident_id and int(self.lib.m5_pos(self.h)) > 0:
+                self._park_resident_locked(exclude_id=target_id)
+            if target_id is not None and target_id in self.sess_table:
+                ts = self.sess_table[target_id]
+                slot = ts.get("slot")
+                loaded = False
+                if self.has_sess and slot:
+                    t0 = time.perf_counter()
+                    rpos = int(self.lib.m5_sess_load(self.h, slot))
+                    dt_ms = (time.perf_counter() - t0) * 1e3
+                    self.lib.m5_sess_drop(self.h, slot)
+                    if rpos == len(ts["seq"]):
+                        with self.state_lock:
+                            ts["slot"] = None
+                            ts["where"] = "gpu"
+                            ts["last_active"] = time.time()
+                            if preview and not ts.get("preview"):
+                                ts["preview"] = preview
+                            self.resident_id = target_id
+                        print(f"[m5 session] restored {target_id} ({rpos} tok) in {dt_ms:.1f} ms",
+                              file=sys.stderr, flush=True)
+                        loaded = True
+                if not loaded:
+                    self.lib.m5_reset(self.h)
+                    with self.state_lock:
+                        ts["slot"] = None
+                        ts["seq"] = []
+                        ts["n_tokens"] = 0
+                        ts["kv_bytes"] = 0
+                        ts["where"] = "gpu"
+                        ts["first_prompt_len"] = len(ids)
+                        if preview and not ts.get("preview"):
+                            ts["preview"] = preview
+                        self.resident_id = target_id
+            else:
+                self.lib.m5_reset(self.h)
+                sid = target_id or self._new_session_id(ids)
+                entry = {
+                    "id": sid, "pinned": bool(session_id), "slot": None,
+                    "seq": [], "first_prompt_len": len(ids),
+                    "preview": preview or "", "requests": 0, "last_active": time.time(),
+                    "decode_tps": None, "prefill_tps": None, "kv_bytes": 0,
+                    "n_tokens": 0, "where": "gpu",
+                }
+                with self.state_lock:
+                    self.sess_table[sid] = entry
+                    self.resident_id = sid
+        else:
+            s = self.sess_table[target_id]
+            if preview and not s.get("preview"):
+                with self.state_lock:
+                    s["preview"] = preview
+
+        active_sid = self.resident_id
+        with self.state_lock:
+            if self.active:
+                self.active["session_id"] = active_sid
+        cur_seq = self._engine_history() if self.has_sess else []
+        prev_n = len(cur_seq)
+        matched = self._common_prefix(ids, cur_seq) if prev_n else 0
+        if self.has_sess and prev_n > 0 and matched == prev_n and len(ids) > prev_n:
+            suffix = ids[prev_n:]
+            arr = (ctypes.c_int * len(suffix))(*suffix)
+            first = int(self.lib.m5_extend(self.h, arr, len(suffix)))
+            if first < 0:
+                err = self.lib.m5_last_error().decode("utf-8", "replace")
+                raise RuntimeError(err)
+            return first, prev_n, matched, prev_n, active_sid
+
+        arr = (ctypes.c_int * len(ids))(*ids)
+        first = int(self.lib.m5_prefill(self.h, arr, len(ids)))
+        if first < 0:
+            err = self.lib.m5_last_error().decode("utf-8", "replace")
+            raise RuntimeError(err)
+        if active_sid in self.sess_table:
+            self.sess_table[active_sid]["first_prompt_len"] = len(ids)
+        return first, 0, matched, prev_n, active_sid
+
+    def sessions(self, pos, act, last):
+        """all cached conversations (resident on GPU + parked in RAM); call with self.state_lock held"""
+        out = []
+        for s in self.sess_table.values():
+            is_gpu = (s["id"] == self.resident_id and s["where"] == "gpu")
+            n = pos if is_gpu else int(s.get("n_tokens") or len(s.get("seq") or ()))
+            if n <= 0 and not (is_gpu and act):
+                continue
+            kv_b = int(s.get("kv_bytes") or 0)
+            if is_gpu and n > 0 and kv_b <= 0:
+                kv_b = 23040 * n + 31703040
+            out.append({
+                "id": s["id"],
+                "n_tokens": n,
+                "ctx": self.ctx,
+                "kv_bytes": kv_b,
+                "where": "gpu" if is_gpu else "ram",
+                "state": ("generating" if act else "ready") if is_gpu else "parked",
+                "decode_tps": ((act or {}).get("tok_s") if is_gpu else None) or s.get("decode_tps"),
+                "prefill_tps": s.get("prefill_tps"),
+                "requests": int(s.get("requests") or 0),
+                "last_active": time.time() if (is_gpu and act) else s.get("last_active"),
+                "preview": s.get("preview") or "",
+            })
+        out.sort(key=lambda x: (0 if x["where"] == "gpu" else 1, -(x.get("last_active") or 0)))
+        return out
 
     def _mode_of(self):
         for name, m in M5_DRAFT_MODES.items():
@@ -199,6 +729,8 @@ class M5Model:
         try:
             yield
         finally:
+            if self.resident_id:
+                self._sync_resident_locked()
             with self.state_lock:
                 self.active = None
 
@@ -211,10 +743,11 @@ class M5Model:
                 "pass_hist": {}, "drafting": None,
             }
 
-    def update_prefill(self, prefill_ms):
+    def update_prefill(self, prefill_ms, reused=0, matched=0, prev_n=0):
         with self.state_lock:
             if self.active:
-                self.active.update(phase="decode", prefill_ms=round(prefill_ms, 1))
+                self.active.update(phase="decode", prefill_ms=round(prefill_ms, 1),
+                                   reused_tokens=reused, matched_tokens=matched, prev_seq_tokens=prev_n)
 
     def update_progress(self, n_tok, avg, rates, pass_hist, prop, acc, passes):
         with self.state_lock:
@@ -232,28 +765,49 @@ class M5Model:
                 )
 
     def record(self, rec):
+        hist = self._engine_history() if self.has_sess else None
+        pos = len(hist) if hist is not None else int(self.lib.m5_pos(self.h))
+        kv_b = self._live_kv_bytes(pos) if pos > 0 else 0
         with self.state_lock:
             self.history.append(rec)
             self.totals["requests"] += 1
             self.totals["prompt_tokens"] += rec["prompt_tokens"]
+            self.totals["reused_tokens"] += rec.get("reused_tokens", 0)
             self.totals["completion_tokens"] += rec["completion_tokens"]
             dr = rec.get("drafting") or {}
             self.totals["draft_proposed"] += dr.get("proposed", 0)
             self.totals["draft_accepted"] += dr.get("accepted", 0)
             self.totals["verify_passes"] += dr.get("passes", 0)
+            s = self.sess_table.get(self.resident_id) if self.resident_id else None
+            if s is not None:
+                if hist is not None:
+                    s["seq"] = hist
+                s["n_tokens"] = pos
+                s["kv_bytes"] = kv_b
+                s["where"] = "gpu"
+                s["requests"] = int(s.get("requests") or 0) + 1
+                s["last_active"] = rec["t"]
+                if rec.get("completion_tokens", 0) > 0 and rec.get("predicted_per_second"):
+                    s["decode_tps"] = rec["predicted_per_second"]
+                if rec.get("prompt_tokens", 0) > rec.get("reused_tokens", 0) and rec.get("prompt_per_second"):
+                    s["prefill_tps"] = rec["prompt_per_second"]
 
     def status_dict(self):
+        pos = int(self.lib.m5_pos(self.h))
         with self.state_lock:
             act = dict(self.active) if self.active else None
             last = dict(self.history[-1]) if self.history else None
+            sessions = self.sessions(pos, act, last)
+            totals = dict(self.totals)
         return {
             "engine": "ready", "model": MODEL_ID, "backend": "m5",
-            "ctx": self.ctx, "position": int(self.lib.m5_pos(self.h)),
+            "ctx": self.ctx, "position": pos,
             "loaded_s": round(self.loaded_s, 2),
             "mtp": self.has_mtp, "spec": self.max_drafts, "mode": self.mode or "custom",
             "drafts": self.max_drafts, "p_draft": self.draft_thresh, "p_verify": self.draft_joint,
             "m5_draft1_thresh": self.draft1_thresh, "m5_effort": self.effort,
-            "active": act, "last": last,
+            "active": act, "last": last, "sessions": sessions, "totals": totals,
+            "engine_features": {"multi_session": self.has_sess},
         }
 
     def stats_dict(self):
@@ -275,6 +829,28 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def _preview_of(msgs):
+    for role_pref in ("user", None):
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = (m.get("role") or "").lower()
+            if role_pref and role != role_pref:
+                continue
+            if not role_pref and role in ("system", "developer"):
+                continue
+            c = m.get("content")
+            if isinstance(c, list):
+                txt = " ".join(str(p.get("text", "")) for p in c
+                               if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+            else:
+                txt = "" if c is None else str(c)
+            txt = " ".join(txt.split()).strip()
+            if txt:
+                return txt[:120] + ("…" if len(txt) > 120 else "")
+    return ""
+
+
 def make_handler(model, chat, port, defaults):
     hosts = cfg.allowed_hosts(defaults)
 
@@ -284,25 +860,26 @@ def make_handler(model, chat, port, defaults):
         def log_message(self, *a):
             pass
 
-        def _send(self, code, body, ctype="application/json"):
+        def _send(self, code, body, ctype="application/json", extra_headers=None):
             self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, code, obj):
-            self._send(code, json.dumps(obj).encode("utf-8"))
+        def _json(self, code, obj, extra_headers=None):
+            self._send(code, json.dumps(obj).encode("utf-8"), extra_headers=extra_headers)
 
         def _err(self, code, msg, typ="invalid_request_error"):
             self._json(code, {"error": {"message": msg, "type": typ}})
 
         def _body(self):
-            n = int(self.headers.get("Content-Length", 0))
-            return self.rfile.read(n) if n else b""
+            return read_body(self)
 
         def _guard(self):
             bad = local_request_ok(self, port, hosts)
@@ -339,6 +916,9 @@ def make_handler(model, chat, port, defaults):
             except ValueError:
                 return self._err(400, "invalid JSON")
             p = urlparse(self.path).path
+            if p == "/api/sessions/evict":
+                res = model.evict_sessions(sid=body.get("id") or None, idle=bool(body.get("idle")))
+                return self._json(200, res)
             if p in ("/api/settings", "/api/mode"):
                 mode = body.get("mode")
                 if mode is not None:
@@ -362,13 +942,19 @@ def make_handler(model, chat, port, defaults):
             msgs = body.get("messages")
             if not isinstance(msgs, list) or not msgs:
                 return self._err(400, "messages must be a non-empty list")
-            effort = body.get("reasoning_effort") or model.effort or "low"
-            if effort not in ("low", "high", "max"):
-                effort = "low"
+            kw_tpl = body.get("chat_template_kwargs") or {}
+            effort = cparse.normalize_m5_effort(
+                body.get("reasoning_effort") or kw_tpl.get("reasoning_effort") or model.effort or "low",
+                enable_thinking=kw_tpl.get("enable_thinking"),
+            ) or "low"
             try:
-                ids = chat.encode_messages(msgs, effort=effort)
+                ids = chat.encode_messages(msgs, effort=effort, tools=body.get("tools"))
             except Exception as e:
                 return self._err(400, f"tokenization failed: {e}")
+
+            raw_sid = self.headers.get("X-Session-Id") or body.get("x_session") or body.get("session_id")
+            req_sid = raw_sid.strip()[:64] if isinstance(raw_sid, str) and raw_sid.strip() else None
+            ids = model.align_prefix_tokens(ids, msgs, body.get("tools"), effort, chat.eos_id, session_id=req_sid)
 
             max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or defaults["max_tokens"])
             avail = model.ctx - len(ids) - 1
@@ -379,23 +965,30 @@ def make_handler(model, chat, port, defaults):
             stream = bool(body.get("stream"))
             want_spans = stream and bool(body.get("x_spans"))
             cid = "chatcmpl-" + uuid.uuid4().hex[:12]
+            created = int(time.time())
+            preview = _preview_of(msgs)
+            sys_end = chat.sys_prefix_len(msgs, ids, effort=effort)
+            parser = cparse.ChatStreamParser("m5", in_think=False, tools=body.get("tools"), stop=body.get("stop"))
 
             with model.lock, model.run_guard():
                 model.begin_request("/v1/chat/completions", len(ids))
                 t0 = time.perf_counter()
-                arr = (ctypes.c_int * len(ids))(*ids)
-                first = int(model.lib.m5_prefill(model.h, arr, len(ids)))
-                if first < 0:
-                    err = model.lib.m5_last_error().decode("utf-8", "replace")
-                    return self._err(500, err, "server_error")
+                try:
+                    first, reused, matched, prev_n, active_sid = model.start_prompt(
+                        ids, sys_end=sys_end, session_id=req_sid, preview=preview
+                    )
+                except RuntimeError as e:
+                    return self._err(500, str(e), "server_error")
                 t1 = time.perf_counter()
-                model.update_prefill((t1 - t0) * 1e3)
+                model.update_prefill((t1 - t0) * 1e3, reused=reused, matched=matched, prev_n=prev_n)
 
                 if stream:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Transfer-Encoding", "chunked")
+                    if active_sid:
+                        self.send_header("X-Session-Id", active_sid)
                     self.end_headers()
 
                 def send(obj):
@@ -412,18 +1005,37 @@ def make_handler(model, chat, port, defaults):
                 emitted_n = 0
                 finish = "length"
 
-                def emit_delta():
-                    nonlocal prev_decoded, emitted_n
-                    if not stream or len(out) <= emitted_n:
+                def send_parsed_events(events, sp=None):
+                    if not stream:
                         return
-                    cur_text = chat.decode(out)
-                    if len(cur_text) > len(prev_decoded) and not cur_text.endswith("\ufffd"):
-                        piece = cur_text[len(prev_decoded):]
+                    used_sp = False
+                    for ev in events:
+                        if ev["kind"] == "reasoning":
+                            delta = {"reasoning_content": ev["text"]}
+                        elif ev["kind"] == "content":
+                            delta = {"content": ev["text"]}
+                        elif ev["kind"] == "tool_call":
+                            delta = {"tool_calls": [ev["tool_call"]]}
+                        else:
+                            continue
                         chunk = {
-                            "id": cid, "object": "chat.completion.chunk", "model": MODEL_ID,
-                            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                             "n_tokens": len(out),
                         }
+                        if sp is not None and not used_sp and ev["kind"] in ("reasoning", "content"):
+                            chunk["x_spans"] = sp
+                            used_sp = True
+                        send(chunk)
+
+                def emit_delta(force=False):
+                    nonlocal prev_decoded, emitted_n
+                    if (not stream and not parser.stops) or len(out) <= emitted_n:
+                        return
+                    cur_text = chat.decode(out)
+                    if len(cur_text) > len(prev_decoded) and (force or not cur_text.endswith("\ufffd")):
+                        piece = cur_text[len(prev_decoded):]
+                        sp = None
                         if want_spans:
                             spans = []
                             p_prev = prev_decoded
@@ -437,10 +1049,11 @@ def make_handler(model, chat, port, defaults):
                                 p_prev = s_cur
                             if "".join(s[0] for s in spans) != piece:
                                 spans = [[piece, origin[-1], pass_of[-1]]]
-                            chunk["x_spans"] = spans
+                            sp = spans
                         prev_decoded = cur_text
                         emitted_n = len(out)
-                        send(chunk)
+                        events = parser.feed(piece)
+                        send_parsed_events(events, sp=sp)
 
                 def tick_live():
                     nonlocal last_pub
@@ -477,7 +1090,7 @@ def make_handler(model, chat, port, defaults):
                         c_acc = ctypes.c_int(0)
                         c_eos = ctypes.c_int(0)
 
-                        while len(out) < max_tokens:
+                        while len(out) < max_tokens and not parser.stopped:
                             rem = max_tokens - len(out)
                             got = int(model.lib.m5_decode_step(
                                 model.h, min(4, rem), buf_toks, buf_dr,
@@ -494,25 +1107,41 @@ def make_handler(model, chat, port, defaults):
                                 pass_of.append(tot_passes)
                             emit_delta()
                             tick_live()
+                            if parser.stopped:
+                                finish = "stop"
+                                break
                             if c_eos.value or got == 0:
                                 finish = "stop" if c_eos.value else "length"
                                 break
+                        emit_delta(force=True)
                 except OSError:
                     # Client disconnected (Stop button)
                     return
 
                 t2 = time.perf_counter()
+                text = chat.decode(out)
+                if not stream and not parser.stops:
+                    parser.feed(text)
+                tail_events = parser.finish()
+                if stream and tail_events:
+                    try:
+                        send_parsed_events(tail_events)
+                    except OSError:
+                        return
+                final_finish = parser.finish_reason(finish)
+
                 drafting = {
                     "proposed": tot_prop, "accepted": tot_acc, "passes": tot_passes,
                     "accept_rate": (tot_acc / tot_prop) if tot_prop else None,
                     "tokens_per_pass": ((tot_acc + tot_passes) / tot_passes) if tot_passes else None,
                 } if tot_passes else None
+                new_prompt = max(0, len(ids) - reused)
                 usage = {"prompt_tokens": len(ids), "completion_tokens": len(out),
-                         "total_tokens": len(ids) + len(out), "prompt_tokens_details": {"cached_tokens": 0}}
+                         "total_tokens": len(ids) + len(out), "prompt_tokens_details": {"cached_tokens": reused}}
                 timings = {
                     "prompt_ms": (t1 - t0) * 1e3,
                     "predicted_ms": (t2 - t1) * 1e3,
-                    "prompt_per_second": len(ids) / max(t1 - t0, 1e-9),
+                    "prompt_per_second": new_prompt / max(t1 - t0, 1e-9),
                     "predicted_per_second": len(out) / max(t2 - t1, 1e-9),
                     "mode": model.mode or "custom",
                     "spec": model.max_drafts,
@@ -521,42 +1150,53 @@ def make_handler(model, chat, port, defaults):
                 }
                 model.record(dict(
                     timings, t=time.time(), endpoint="/v1/chat/completions",
-                    prompt_tokens=len(ids), reused_tokens=0, matched_tokens=0, prev_seq_tokens=0,
-                    completion_tokens=len(out), finish=finish, stream=stream,
+                    prompt_tokens=len(ids), reused_tokens=reused, matched_tokens=matched, prev_seq_tokens=prev_n,
+                    completion_tokens=len(out), finish=final_finish, stream=stream,
                     position=int(model.lib.m5_pos(model.h)),
                     p_draft=model.draft_thresh, p_verify=model.draft_joint,
                     pass_hist=pass_hist, rates=rates,
                 ))
-                text = chat.decode(out)
+                if final_finish in ("stop", "tool_calls") and not parser.stopped and active_sid:
+                    model.record_turn_continuation(
+                        active_sid, msgs, body.get("tools"), effort, ids, out, chat.eos_id,
+                        parser.content, parser.tool_calls,
+                    )
                 if stream:
                     last = {
-                        "id": cid, "object": "chat.completion.chunk", "model": MODEL_ID,
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                        "id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish}],
                         "usage": usage, "timings": timings,
                     }
                     if want_spans:
                         last["x_origins"] = {k: origin.count(k) for k in ("m", "d", "p")}
-                    send(last)
-                    send(b"[DONE]")
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
+                    try:
+                        send(last)
+                        send(b"[DONE]")
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
                 else:
                     self._json(200, {
-                        "id": cid, "object": "chat.completion", "model": MODEL_ID,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                                     "finish_reason": finish}],
+                        "id": cid, "object": "chat.completion", "created": created, "model": MODEL_ID,
+                        "choices": [{"index": 0, "message": parser.openai_message(),
+                                     "finish_reason": final_finish}],
                         "usage": usage, "timings": timings,
-                    })
+                    }, extra_headers={"X-Session-Id": active_sid} if active_sid else None)
 
     return H
 
 
 def main():
+    global MODEL_ID
     ap = argparse.ArgumentParser(description="modelator Mistral 5 Nano server (OpenAI-compatible, local only)")
     ap.add_argument("--config", default=None)
     ap.add_argument("--settings-file", default=None)
     ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--model-id", default=None, help=f"model name in /v1/models and replies (default {MODEL_ID})")
     a = ap.parse_args()
+    if a.model_id:
+        MODEL_ID = a.model_id
     over = {}
     if a.settings_file:
         with open(a.settings_file, encoding="utf-8") as f:

@@ -95,7 +95,18 @@ class _NoCrossOriginAuthRedirect(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
-_OPENER = urllib.request.build_opener(_NoCrossOriginAuthRedirect())
+def _build_https_handler():
+    import ssl
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx.load_verify_locations(cafile=certifi.where())
+    except Exception:
+        pass
+    return urllib.request.HTTPSHandler(context=ctx)
+
+
+_OPENER = urllib.request.build_opener(_NoCrossOriginAuthRedirect(), _build_https_handler())
 
 
 def _hf_headers(token=None, extra=None):
@@ -238,8 +249,11 @@ class DownloadManager:
                 for k, j in self.jobs.items()
             }
 
-    def start(self, model_id, dest_dir, include_vision=True, hf_token="", tokenizer_only=False):
-        if model_id not in CATALOG_META:
+    def start(self, model_id, dest_dir, include_vision=True, hf_token="", tokenizer_only=False, manifest=None,
+              meta=None):
+        """model_id: 'qwen4' / 'm5', or any job id with manifest = a function returning the file list (catalog
+        variants); meta: further fields shown in the job"""
+        if manifest is None and model_id not in CATALOG_META:
             raise ValueError(f"unknown model_id: {model_id}")
         dest_dir = os.path.abspath(os.path.expanduser(dest_dir))
         if not dest_dir:
@@ -266,7 +280,9 @@ class DownloadManager:
                 "files_total": 0,
                 "error": None,
                 "_cancel": cancel,
+                "_manifest": manifest,
             }
+            job.update(meta or {})
             self.jobs[model_id] = job
         t = threading.Thread(
             target=self._run,
@@ -290,7 +306,10 @@ class DownloadManager:
 
     def _run(self, model_id, dest_dir, include_vision, hf_token, tokenizer_only, cancel):
         try:
-            manifest = resolve_manifest(model_id, include_vision=include_vision, token=hf_token, tokenizer_only=tokenizer_only)
+            with self.lock:
+                mf = self.jobs[model_id].get("_manifest")
+            manifest = mf() if mf else resolve_manifest(model_id, include_vision=include_vision, token=hf_token,
+                                                        tokenizer_only=tokenizer_only)
             total = sum(f["size"] for f in manifest)
             already = 0
             for f in manifest:

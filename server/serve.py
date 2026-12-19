@@ -19,7 +19,7 @@ samples of the model's distribution, the same with and without drafting; the see
 The engine keeps the state of the previous request and reuses it when the new prompt extends the whole previous
 sequence (the recurrent state cannot be rolled back yet).
 """
-import argparse, collections, ctypes, json, os, sys, threading, time, uuid
+import argparse, collections, ctypes, hashlib, json, os, re, sys, threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jinja2
@@ -27,9 +27,10 @@ from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import settings as cfg  # noqa: E402
+import chat_parse as cparse  # noqa: E402
 import vision_prep  # noqa: E402
 import responses_api as rapi  # noqa: E402
-from httpguard import local_request_ok  # noqa: E402
+from httpguard import local_request_ok, read_body  # noqa: E402
 
 MODEL_ID = "qwen4-35b-a3b"
 JSON_TAIL = 16  # JSON mode: tokens the model may still write after its object closes (see json_stop)
@@ -85,6 +86,7 @@ class Model:
         self.has_v3 = hasattr(L, "mdl_spec_set")    # switch drafting while running
         self.has_v4 = hasattr(L, "mdl_create4")     # int8 cache, fp16 pooled keys, prefill chunk size
         self.has_ckpt = hasattr(L, "mdl_ckpt_save")  # prefix-cache rollback checkpoints (API 9)
+        self.has_sess = hasattr(L, "mdl_sess_save")  # multi-session KV/state store (API 10)
         if self.has_v3:
             L.mdl_spec_set.restype = ctypes.c_int
             L.mdl_spec_set.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float]
@@ -96,6 +98,15 @@ class Model:
             L.mdl_ckpt_restore.argtypes = [ctypes.c_void_p, ctypes.c_int]
             L.mdl_ckpt_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
             L.mdl_ckpt_clear.argtypes = [ctypes.c_void_p]
+        if self.has_sess:
+            L.mdl_sess_save.restype = ctypes.c_int
+            L.mdl_sess_save.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.mdl_sess_load.restype = ctypes.c_int
+            L.mdl_sess_load.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.mdl_sess_drop.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            L.mdl_sess_clear.argtypes = [ctypes.c_void_p]
+            L.mdl_sess_bytes.restype = ctypes.c_longlong
+            L.mdl_sess_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int]
         drafts = v["drafts"] if v["mtp"] else 0
         # with the MTP head loaded the engine always has drafting set up (at least 1 draft); "no drafting" is then
         # plain decoding in this server, switchable back on without a reload
@@ -129,7 +140,16 @@ class Model:
                 kv["mmproj"] = mp
             self.h = L.mdl_create_kv("".join(f"{k}={val}\n" for k, val in kv.items()).encode())
             if not self.h:
-                raise RuntimeError((L.mdl_last_error() or b"the engine failed to load").decode("utf-8", "replace"))
+                err_msg = (L.mdl_last_error() or b"the engine failed to load").decode("utf-8", "replace")
+                if "mmproj" in kv and "vision:" in err_msg and "GPU memory" in err_msg:
+                    print(f"[vision] {err_msg} -- retrying text-only without vision encoder", file=sys.stderr, flush=True)
+                    kv.pop("mmproj", None)
+                    v = dict(v, mmproj="")
+                    self.h = L.mdl_create_kv("".join(f"{k}={val}\n" for k, val in kv.items()).encode())
+                    if not self.h:
+                        raise RuntimeError((L.mdl_last_error() or b"the engine failed to load").decode("utf-8", "replace"))
+                else:
+                    raise RuntimeError(err_msg)
         elif v["gpu0"] != 0 or v["gpu1"] != 1 or not v["spec_cond"]:
             raise RuntimeError("choosing the GPUs or turning off conditional draft skipping needs a newer engine "
                                "build (rebuild with build.bat)")
@@ -188,6 +208,176 @@ class Model:
         self.active = None           # live state of the currently running request (any endpoint), or None
         self.started = time.time()
         self.loaded_s = None
+        try:
+            _gb = float(os.environ.get("MODELATOR_SESSION_CACHE_GB") or v.get("session_cache_gb") or 10)
+        except (TypeError, ValueError):
+            _gb = 10.0
+        self.session_budget_bytes = max(0, int(_gb * (1024 ** 3)))
+        self.sess_table = {}         # session id -> dict (resident on GPU + parked in RAM)
+        self.resident_id = None      # session id currently resident on GPU, or None
+        self.resp_sessions = {}      # Responses API response_id -> session id
+
+    def _live_kv_bytes(self):
+        if not self.seq:
+            return 0
+        if self.has_sess:
+            return int(self.lib.mdl_sess_bytes(self.h, 0))
+        n = len(self.seq)
+        per_tok = 26752 - (9626 if self.v.get("kv8") else 0) - (666 if self.v.get("pool16") else 0)
+        return per_tok * n + (67403776 if self.mtp else 0)
+
+    def _sync_resident_locked(self):
+        """sync resident session's seq & live size into sess_table; call with self.lock held"""
+        rid = self.resident_id
+        if not rid:
+            return
+        with self.stats_lock:
+            s = self.sess_table.get(rid)
+            if not s:
+                self.resident_id = None
+                return
+            if not self.seq:
+                self.sess_table.pop(rid, None)
+                self.resident_id = None
+                return
+            s["seq"] = list(self.seq)
+            s["seq_images"] = list(self.seq_images)
+            s["n_tokens"] = len(self.seq)
+            s["kv_bytes"] = self._live_kv_bytes()
+            s["where"] = "gpu"
+
+    def _park_resident_locked(self, exclude_id=None):
+        """save the current GPU session to host RAM and enforce LRU cache budget; call with self.lock held"""
+        rid = self.resident_id
+        if not rid or rid not in self.sess_table:
+            self.resident_id = None
+            return
+        if not self.seq or not self.has_sess:
+            with self.stats_lock:
+                self.sess_table.pop(rid, None)
+                self.resident_id = None
+            return
+        cur = self.sess_table[rid]
+        t0 = time.perf_counter()
+        slot = int(self.lib.mdl_sess_save(self.h, cur.get("slot") or 0))
+        dt_ms = (time.perf_counter() - t0) * 1e3
+        if slot <= 0:
+            print(f"[session] park failed for {rid}; dropping", file=sys.stderr, flush=True)
+            with self.stats_lock:
+                self.sess_table.pop(rid, None)
+                self.resident_id = None
+            return
+        kv_b = int(self.lib.mdl_sess_bytes(self.h, slot))
+        with self.stats_lock:
+            cur["slot"] = slot
+            cur["seq"] = list(self.seq)
+            cur["seq_images"] = list(self.seq_images)
+            cur["n_tokens"] = len(self.seq)
+            cur["kv_bytes"] = kv_b
+            cur["where"] = "ram"
+            self.resident_id = None
+        print(f"[session] parked {rid} ({len(self.seq)} tok, {kv_b / (1024 * 1024):.1f} MiB) in {dt_ms:.1f} ms",
+              file=sys.stderr, flush=True)
+        self._enforce_budget_locked(exclude_id=exclude_id)
+
+    def _enforce_budget_locked(self, exclude_id=None):
+        """evict LRU parked sessions until parked RAM fits within session_budget_bytes; call with self.lock held"""
+        while True:
+            with self.stats_lock:
+                parked = [s for s in self.sess_table.values() if s["where"] == "ram"]
+                total = sum(s["kv_bytes"] for s in parked)
+                if total <= self.session_budget_bytes:
+                    return
+                cands = [s for s in parked if s["id"] != exclude_id]
+                if not cands:
+                    return
+                victim = min(cands, key=lambda x: x["last_active"])
+                vid, vslot, vbytes = victim["id"], victim.get("slot"), victim["kv_bytes"]
+                self.sess_table.pop(vid, None)
+            if self.has_sess and vslot:
+                self.lib.mdl_sess_drop(self.h, vslot)
+            print(f"[session] budget-evicted {vid} ({vbytes / (1024 * 1024):.1f} MiB)", file=sys.stderr, flush=True)
+
+    def evict_sessions(self, sid=None, idle=False):
+        """evict one session (by id) or all parked sessions (idle=True); waits for any active request"""
+        with self.lock:
+            if self.inflight:
+                self.wait()
+            evicted = []
+            freed = 0
+            if idle:
+                with self.stats_lock:
+                    targets = [s for s in self.sess_table.values() if s["where"] == "ram"]
+                for s in targets:
+                    if self.has_sess and s.get("slot"):
+                        self.lib.mdl_sess_drop(self.h, s["slot"])
+                    with self.stats_lock:
+                        self.sess_table.pop(s["id"], None)
+                    evicted.append(s["id"])
+                    freed += int(s.get("kv_bytes") or 0)
+                return {"evicted": evicted, "freed_bytes": freed}
+            if sid:
+                with self.stats_lock:
+                    s = self.sess_table.get(sid)
+                if not s:
+                    return {"evicted": [], "freed_bytes": 0}
+                freed = int(s.get("kv_bytes") or 0)
+                if s["where"] == "ram":
+                    if self.has_sess and s.get("slot"):
+                        self.lib.mdl_sess_drop(self.h, s["slot"])
+                    with self.stats_lock:
+                        self.sess_table.pop(sid, None)
+                    return {"evicted": [sid], "freed_bytes": freed}
+                # resident on GPU and idle (we hold self.lock)
+                if self.has_sess and s.get("slot"):
+                    self.lib.mdl_sess_drop(self.h, s["slot"])
+                self.lib.mdl_reset(self.h)
+                if self.has_ckpt:
+                    self.lib.mdl_ckpt_clear(self.h)
+                self.seq = []
+                self.seq_images = []
+                self.ckpts = []
+                with self.stats_lock:
+                    self.sess_table.pop(sid, None)
+                    if self.resident_id == sid:
+                        self.resident_id = None
+                return {"evicted": [sid], "freed_bytes": freed}
+            return {"evicted": [], "freed_bytes": 0}
+
+    def sessions(self):
+        """all cached conversations (resident on GPU + parked in RAM); call with self.stats_lock held"""
+        act = self.active
+        out = []
+        for s in self.sess_table.values():
+            is_gpu = (s["id"] == self.resident_id and s["where"] == "gpu")
+            n = len(self.seq) if is_gpu else int(s.get("n_tokens") or len(s.get("seq") or ()))
+            if n <= 0 and not (is_gpu and act):
+                continue
+            kv_b = int(s.get("kv_bytes") or 0)
+            if is_gpu and n > 0 and kv_b <= 0:
+                per_tok = 26752 - (9626 if self.v.get("kv8") else 0) - (666 if self.v.get("pool16") else 0)
+                kv_b = per_tok * n + (67403776 if self.mtp else 0)
+            out.append({
+                "id": s["id"],
+                "n_tokens": n,
+                "ctx": self.ctx,
+                "kv_bytes": kv_b,
+                "where": "gpu" if is_gpu else "ram",
+                "state": ("generating" if act else "ready") if is_gpu else "parked",
+                "decode_tps": ((act or {}).get("predicted_per_second") if is_gpu else None) or s.get("decode_tps"),
+                "prefill_tps": s.get("prefill_tps"),
+                "requests": int(s.get("requests") or 0),
+                "last_active": time.time() if (is_gpu and act) else s.get("last_active"),
+                "preview": s.get("preview") or "",
+            })
+        out.sort(key=lambda x: (0 if x["where"] == "gpu" else 1, -(x.get("last_active") or 0)))
+        return out
+
+    def _new_session_id(self, prompt):
+        base = "s_" + hashlib.sha1(",".join(map(str, prompt[:256])).encode()).hexdigest()[:10]
+        if base not in self.sess_table:
+            return base
+        return base[:9] + uuid.uuid4().hex[:3]
 
     def feed(self, toks):
         arr = (ctypes.c_int * len(toks))(*toks)
@@ -296,6 +486,8 @@ class Model:
                 self.active["raw_spec"] = raw_spec
 
     def end_request(self):
+        if self.resident_id and self.seq:
+            self._sync_resident_locked()
         with self.stats_lock:
             self.active = None
 
@@ -328,19 +520,35 @@ class Model:
             active = (dict(self.active, rates=list(self.active["rates"]), pass_hist=dict(self.active["pass_hist"]))
                       if self.active is not None else None)
             session = self._session_snapshot()
+            sessions = self.sessions()
         return {"loaded": True, "mode": self.mode, "spec": self.spec, "drafts": self.spec, "p_draft": self.p_draft,
                 "p_verify": self.p_verify, "ctx": self.ctx, "mtp": self.mtp, "can_switch": self.mtp and self.has_v3,
                 "position": len(self.seq), "checkpoints": len(self.ckpts),
                 "modes": {k: m["label"] for k, m in cfg.DRAFT_MODES.items()},
                 "last": last, "active": active, "session": session, "loaded_s": self.loaded_s,
-                "uptime_s": time.time() - self.started,
+                "uptime_s": time.time() - self.started, "sessions": sessions,
                 "engine_features": {"switch_drafting": self.has_v3, "long_context_options": self.has_v4,
-                                    "vision": self.vision, "prefix_rollback": self.has_ckpt}}
+                                    "vision": self.vision, "prefix_rollback": self.has_ckpt,
+                                    "multi_session": self.has_sess}}
 
     def record(self, rec, raw_spec=None):
+        live_b = self._live_kv_bytes()
         with self.stats_lock:
             self.last = rec
             self.history.append(rec)
+            s = self.sess_table.get(self.resident_id) if self.resident_id else None
+            if s is not None:
+                s["seq"] = list(self.seq)
+                s["seq_images"] = list(self.seq_images)
+                s["n_tokens"] = len(self.seq)
+                s["kv_bytes"] = live_b
+                s["where"] = "gpu"
+                s["requests"] = int(s.get("requests") or 0) + 1
+                s["last_active"] = rec["t"]
+                if rec.get("completion_tokens", 0) > 0 and rec.get("predicted_per_second"):
+                    s["decode_tps"] = rec["predicted_per_second"]
+                if rec.get("prompt_tokens", 0) > rec.get("reused_tokens", 0) and rec.get("prompt_per_second"):
+                    s["prefill_tps"] = rec["prompt_per_second"]
             t = self.totals
             t["requests"] += 1
             t["prompt_tokens"] += rec["prompt_tokens"]
@@ -478,14 +686,15 @@ class Model:
                 self.save_ckpt(pinned=False)
         return nxt
 
-    def _prefix_match(self, prompt, images):
-        """length of the common prefix between prompt and self.seq, clamped before any differing or straddling image"""
-        m = min(len(prompt), len(self.seq))
+    @staticmethod
+    def _match_seq(prompt, images, seq, seq_images):
+        """length of the common prefix between (prompt, images) and (seq, seq_images), clamped before differing/straddling images"""
+        m = min(len(prompt), len(seq))
         k = 0
-        while k < m and prompt[k] == self.seq[k]:
+        while k < m and prompt[k] == seq[k]:
             k += 1
         p_imgs = [im.key() for im in images if im.start < k]
-        s_imgs = [im for im in self.seq_images if im[0] < k]
+        s_imgs = [im for im in seq_images if im[0] < k]
         for i in range(max(len(p_imgs), len(s_imgs))):
             a = p_imgs[i] if i < len(p_imgs) else None
             b = s_imgs[i] if i < len(s_imgs) else None
@@ -497,16 +706,137 @@ class Model:
                 break
         return k
 
-    def start(self, prompt, images=(), endpoint="", sys_end=0):
-        """feeds the prompt (with its images, if any); returns (next token, reused tokens, matched prefix tokens,
-        previous cached length). Reuses the live state directly when extending the full previous sequence, or rolls
-        back to the deepest saved checkpoint within the matching prefix when diverging."""
+    def _prefix_match(self, prompt, images):
+        return self._match_seq(prompt, images, self.seq, self.seq_images)
+
+    def _pick_session(self, prompt, images, sys_end=0, session_id=None):
+        """choose existing session id to route to, or None for a brand-new conversation"""
+        if session_id:
+            return session_id
+        best_ext = None   # (matched, is_gpu, last_active, id)
+        best_cont = None  # (matched, is_gpu, last_active, id)
+        for s in self.sess_table.values():
+            seq = self.seq if s["id"] == self.resident_id else s["seq"]
+            simgs = self.seq_images if s["id"] == self.resident_id else s["seq_images"]
+            n = len(seq)
+            if not n:
+                continue
+            m = self._match_seq(prompt, images, seq, simgs)
+            if m <= 0:
+                continue
+            is_gpu = 1 if s["id"] == self.resident_id else 0
+            la = s.get("last_active") or 0.0
+            # Priority 1: exact extension of the entire cached sequence
+            if m == n and len(prompt) > n:
+                cand = (m, is_gpu, la, s["id"])
+                if best_ext is None or cand > best_ext:
+                    best_ext = cand
+                continue
+            # Priority 2: resident session with a saved checkpoint past the system prompt
+            if is_gpu and self.has_ckpt and self.ckpts:
+                if any(sys_end < cpos <= m and cpos < len(prompt) for _, cpos, _ in self.ckpts):
+                    cand = (m, is_gpu, la, s["id"])
+                    if best_cont is None or cand > best_cont:
+                        best_cont = cand
+                    continue
+            # Priority 3: follow-up/edit matching the full first user prompt (beyond shared system prompt)
+            fp = int(s.get("first_prompt_len") or 0)
+            floor = max(sys_end + 4, 8)
+            if (fp > floor and m >= fp - 4) or (m == n and len(prompt) == n):
+                cand = (m, is_gpu, la, s["id"])
+                if best_cont is None or cand > best_cont:
+                    best_cont = cand
+        if best_ext is not None:
+            return best_ext[3]
+        if best_cont is not None:
+            return best_cont[3]
+        return None
+
+    def _activate_session_locked(self, target_id, prompt, session_id=None, preview=""):
+        """ensure target_id (or a newly minted session if None) is resident on GPU; returns active session id"""
+        if target_id is not None and target_id == self.resident_id and target_id in self.sess_table:
+            s = self.sess_table[target_id]
+            if preview and not s.get("preview"):
+                with self.stats_lock:
+                    s["preview"] = preview
+            return target_id
+        # Switch away from current GPU session: park it in host RAM
+        if self.resident_id and len(self.seq) > 0:
+            self._park_resident_locked(exclude_id=target_id)
+        # Resident checkpoints belong to the old GPU sequence; clear before load or reset
+        self.ckpts = []
+        if self.has_ckpt:
+            self.lib.mdl_ckpt_clear(self.h)
+        if target_id is not None and target_id in self.sess_table:
+            ts = self.sess_table[target_id]
+            slot = ts.get("slot")
+            loaded = False
+            if self.has_sess and slot:
+                t0 = time.perf_counter()
+                rpos = int(self.lib.mdl_sess_load(self.h, slot))
+                dt_ms = (time.perf_counter() - t0) * 1e3
+                self.lib.mdl_sess_drop(self.h, slot)
+                if rpos == len(ts["seq"]):
+                    self.seq = list(ts["seq"])
+                    self.seq_images = list(ts["seq_images"])
+                    with self.stats_lock:
+                        ts["slot"] = None
+                        ts["where"] = "gpu"
+                        ts["last_active"] = time.time()
+                        if preview and not ts.get("preview"):
+                            ts["preview"] = preview
+                        self.resident_id = target_id
+                    print(f"[session] restored {target_id} ({rpos} tok) in {dt_ms:.1f} ms",
+                          file=sys.stderr, flush=True)
+                    loaded = True
+            if not loaded:
+                self.lib.mdl_reset(self.h)
+                self.seq = []
+                self.seq_images = []
+                with self.stats_lock:
+                    ts["slot"] = None
+                    ts["seq"] = []
+                    ts["seq_images"] = []
+                    ts["n_tokens"] = 0
+                    ts["kv_bytes"] = 0
+                    ts["where"] = "gpu"
+                    ts["first_prompt_len"] = len(prompt)
+                    if preview and not ts.get("preview"):
+                        ts["preview"] = preview
+                    self.resident_id = target_id
+            return target_id
+        # Brand-new session
+        self.lib.mdl_reset(self.h)
+        self.seq = []
+        self.seq_images = []
+        sid = target_id or self._new_session_id(prompt)
+        entry = {
+            "id": sid, "pinned": bool(session_id), "slot": None,
+            "seq": [], "seq_images": [], "first_prompt_len": len(prompt),
+            "preview": preview or "", "requests": 0, "last_active": time.time(),
+            "decode_tps": None, "prefill_tps": None, "kv_bytes": 0,
+            "n_tokens": 0, "where": "gpu",
+        }
+        with self.stats_lock:
+            self.sess_table[sid] = entry
+            self.resident_id = sid
+        return sid
+
+    def start(self, prompt, images=(), endpoint="", sys_end=0, session_id=None, preview=""):
+        """routes to the matching session (swapping from RAM if parked), then feeds the prompt (with images);
+        returns (next token, reused tokens, matched prefix tokens, previous cached length, session_id)."""
         if self.inflight:  # a previous request ended (client gone) between launch and wait
             self.wait()
+        self._sync_resident_locked()
+        target_id = self._pick_session(prompt, images, sys_end=sys_end, session_id=session_id)
+        sid = self._activate_session_locked(target_id, prompt, session_id=session_id, preview=preview)
+        with self.stats_lock:
+            if self.active is not None:
+                self.active["session_id"] = sid
         n = len(self.seq)
         matched = self._prefix_match(prompt, images) if n else 0
         if n and len(prompt) > n and matched == n:
-            return self._feed_with_ckpts(prompt, images, n, sys_end), n, n, n
+            return self._feed_with_ckpts(prompt, images, n, sys_end), n, n, n, sid
         if self.has_ckpt and matched > 0 and self.ckpts:
             best = None
             for cid, cpos, _ in self.ckpts:
@@ -523,7 +853,7 @@ class Model:
                     print(f"[cache] rollback{tag}: reused {cpos}/{len(prompt)} tok "
                           f"(matched {matched}/{n} cached) -> prefill {len(prompt) - cpos}",
                           file=sys.stderr, flush=True)
-                    return self._feed_with_ckpts(prompt, images, cpos, sys_end), cpos, matched, n
+                    return self._feed_with_ckpts(prompt, images, cpos, sys_end), cpos, matched, n, sid
         if n:
             tag = f" ({endpoint})" if endpoint else ""
             if matched == n and len(prompt) == n:
@@ -535,7 +865,9 @@ class Model:
         self.seq = []
         self.seq_images = []
         self.ckpts = []
-        return self._feed_with_ckpts(prompt, images, 0, sys_end), 0, matched, n
+        if self.resident_id in self.sess_table:
+            self.sess_table[self.resident_id]["first_prompt_len"] = len(prompt)
+        return self._feed_with_ckpts(prompt, images, 0, sys_end), 0, matched, n, sid
 
 
 class Chat:
@@ -545,7 +877,20 @@ class Chat:
             if not os.path.exists(p):
                 raise RuntimeError(f"tokenizer file not found: {p} (set 'tokenizer' to the folder holding "
                                    f"tokenizer.json and chat_template.jinja)")
-        self.tok = Tokenizer.from_file(tj)
+        _tok = Tokenizer.from_file(tj)
+        self.tok = _tok.compile() if hasattr(_tok, "compile") else _tok
+        added = [v.content for v in _tok.get_added_tokens_decoder().values() if getattr(v, "content", "")]
+        if added:
+            added.sort(key=len, reverse=True)
+            self._spec_re = re.compile("|".join(re.escape(s) for s in added))
+            self._lit_ids = {
+                s: (self.tok.encode(s[:1], add_special_tokens=False).ids +
+                    self.tok.encode(s[1:], add_special_tokens=False).ids)
+                for s in added
+            }
+        else:
+            self._spec_re = None
+            self._lit_ids = {}
         env = jinja2.Environment(loader=jinja2.FileSystemLoader(tok_dir), trim_blocks=False, lstrip_blocks=False,
                                  extensions=["jinja2.ext.loopcontrols"])
 
@@ -553,7 +898,8 @@ class Chat:
             raise ValueError(msg)
         env.globals["raise_exception"] = raise_exception
         env.filters["tojson"] = lambda v, **k: json.dumps(v, ensure_ascii=False)
-        src = open(tpl, encoding="utf-8").read()
+        with open(tpl, encoding="utf-8") as f:
+            src = f.read()
         # jinja2 has no {% generation %} block: strip the markers
         src = src.replace("{%- generation -%}", "").replace("{%- endgeneration -%}", "")
         self.tpl = env.from_string(src)
@@ -597,18 +943,90 @@ class Chat:
             raise vision_prep.ImageError(f"{len(images)} images, but the chat template placed {k}")
         return out, images
 
+    def _escape_msg_specials(self, msgs):
+        """Replace literal special tokens (e.g. <|image_pad|>, <|im_end|>) inside message data with unique sentinels
+        so chat_template.jinja emits real control tokens while user/tool code text is tokenized as literal text."""
+        if self._spec_re is None:
+            return msgs, None, None
+        tag = "\ue000MDLSPEC"
+        saved = []
+
+        def esc_str(s):
+            if not isinstance(s, str) or "<" not in s:
+                return s
+            return self._spec_re.sub(lambda m: (saved.append(m.group(0)) or f"{tag}{len(saved) - 1}\ue001"), s)
+
+        def esc_val(v):
+            if isinstance(v, str):
+                return esc_str(v)
+            if isinstance(v, list):
+                return [esc_val(x) for x in v]
+            if isinstance(v, dict):
+                return {k: esc_val(val) for k, val in v.items()}
+            return v
+
+        out = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                out.append(m)
+                continue
+            nm = dict(m)
+            c = nm.get("content")
+            if isinstance(c, str):
+                nm["content"] = esc_str(c)
+            elif isinstance(c, list):
+                nm["content"] = [
+                    (dict(p, text=esc_str(p.get("text", ""))) if isinstance(p, dict) and p.get("type") == "text" else p)
+                    for p in c
+                ]
+            if isinstance(nm.get("reasoning_content"), str):
+                nm["reasoning_content"] = esc_str(nm["reasoning_content"])
+            if isinstance(nm.get("reasoning"), str):
+                nm["reasoning"] = esc_str(nm["reasoning"])
+            if isinstance(nm.get("tool_calls"), list):
+                ntcs = []
+                for tc in nm["tool_calls"]:
+                    if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
+                        fn = dict(tc["function"])
+                        fn["arguments"] = esc_val(fn.get("arguments"))
+                        ntcs.append(dict(tc, function=fn))
+                    else:
+                        ntcs.append(tc)
+                nm["tool_calls"] = ntcs
+            out.append(nm)
+        return out, (tag if saved else None), (saved if saved else None)
+
+    def _render_and_encode(self, msgs, tools, add_generation_prompt, kw):
+        esc_msgs, tag, saved = self._escape_msg_specials(msgs)
+        text = self.tpl.render(messages=esc_msgs, tools=tools, add_generation_prompt=add_generation_prompt, **kw)
+        if not saved:
+            return self.tok.encode(text, add_special_tokens=False).ids
+        ids = []
+        parts = re.split(re.escape(tag) + r"(\d+)\ue001", text)
+        for i, part in enumerate(parts):
+            if not part:
+                continue
+            if i % 2 == 0:
+                ids.extend(self.tok.encode(part, add_special_tokens=False).ids)
+            else:
+                orig = saved[int(part)]
+                ids.extend(self._lit_ids[orig])
+        return ids
+
     def prompt_ids(self, body):
         kw = dict(body.get("chat_template_kwargs") or {})
         if "reasoning_effort" in body and "reasoning_effort" not in kw:
             kw["reasoning_effort"] = body["reasoning_effort"]
+        if kw.get("reasoning_effort") is not None:
+            kw["reasoning_effort"] = cparse.normalize_qwen4_effort(kw["reasoning_effort"])
         if kw.get("enable_thinking") is False and kw.get("reasoning_effort") not in (None, "off"):
             kw.pop("reasoning_effort")
-        text = self.tpl.render(messages=body["messages"], tools=body.get("tools"), add_generation_prompt=True, **kw)
-        return self.tok.encode(text, add_special_tokens=False).ids
+        msgs = cparse.normalize_qwen4_messages(body["messages"])
+        return self._render_and_encode(msgs, body.get("tools"), True, kw)
 
     def sys_prefix_len(self, body, full_ids):
         """token length of the leading system/developer/tools prefix for pinning a prefix-cache checkpoint (0 if none)"""
-        msgs = body.get("messages") or []
+        msgs = cparse.normalize_qwen4_messages(body.get("messages") or [])
         k = 0
         while k < len(msgs) and isinstance(msgs[k], dict) and msgs[k].get("role") in ("system", "developer"):
             k += 1
@@ -622,11 +1040,12 @@ class Chat:
         kw = dict(body.get("chat_template_kwargs") or {})
         if "reasoning_effort" in body and "reasoning_effort" not in kw:
             kw["reasoning_effort"] = body["reasoning_effort"]
+        if kw.get("reasoning_effort") is not None:
+            kw["reasoning_effort"] = cparse.normalize_qwen4_effort(kw["reasoning_effort"])
         if kw.get("enable_thinking") is False and kw.get("reasoning_effort") not in (None, "off"):
             kw.pop("reasoning_effort")
         try:
-            text = self.tpl.render(messages=msgs[:k], tools=body.get("tools"), add_generation_prompt=False, **kw)
-            p_ids = self.tok.encode(text, add_special_tokens=False).ids
+            p_ids = self._render_and_encode(msgs[:k], body.get("tools"), False, kw)
         except Exception:
             return 0
         if 32 <= len(p_ids) < len(full_ids) and full_ids[:len(p_ids)] == p_ids:
@@ -643,6 +1062,40 @@ class Server(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 
+def _preview_of(body):
+    msgs = body.get("messages") or []
+    for role_pref in ("user", None):
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            role = (m.get("role") or "").lower()
+            if role_pref and role != role_pref:
+                continue
+            if not role_pref and role in ("system", "developer"):
+                continue
+            c = m.get("content")
+            if isinstance(c, list):
+                txt = " ".join(str(p.get("text", "")) for p in c
+                               if isinstance(p, dict) and p.get("type") in ("text", "input_text"))
+            else:
+                txt = "" if c is None else str(c)
+            txt = " ".join(txt.split()).strip()
+            if txt:
+                return txt[:120] + ("…" if len(txt) > 120 else "")
+    return ""
+
+
+def _req_session_id(headers, body, resp=None, model=None):
+    raw = headers.get("X-Session-Id") or body.get("x_session") or body.get("session_id")
+    if isinstance(raw, str):
+        raw = raw.strip()[:64]
+        if raw:
+            return raw
+    if resp and getattr(resp, "prev", None) and model is not None:
+        return model.resp_sessions.get(resp.prev)
+    return None
+
+
 def make_handler(model, chat, port, defaults):
     # the UI (another local port) calls this server through its own proxy, so no other origin needs to be allowed
     hosts = cfg.allowed_hosts(defaults)
@@ -655,13 +1108,15 @@ def make_handler(model, chat, port, defaults):
         def log_message(self, *a):
             pass
 
-        def _json(self, code, obj):
+        def _json(self, code, obj, extra_headers=None):
             b = json.dumps(obj).encode()
             self.close_connection = True
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(b)))
             self.send_header("Connection", "close")
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(b)
 
@@ -676,8 +1131,8 @@ def make_handler(model, chat, port, defaults):
             return True
 
         def _body(self):
-            n = int(self.headers.get("Content-Length", 0))
-            return json.loads(self.rfile.read(n) or b"{}") if n else {}
+            raw = read_body(self)
+            return json.loads(raw or b"{}") if raw else {}
 
         def do_GET(self):
             if not self._guard():
@@ -707,6 +1162,9 @@ def make_handler(model, chat, port, defaults):
                 body = self._body()
             except ValueError:
                 return self._err(400, "the body is not valid JSON")
+            if self.path.startswith("/api/sessions/evict"):
+                res = model.evict_sessions(sid=body.get("id") or None, idle=bool(body.get("idle")))
+                return self._json(200, res)
             if self.path.startswith("/api/mode") or self.path.startswith("/api/settings"):
                 try:
                     if "mode" in body:
@@ -751,9 +1209,10 @@ def make_handler(model, chat, port, defaults):
                 return self._err(400, "this server was loaded without the vision encoder: images need the setting "
                                       "mmproj (the model's mmproj GGUF)")
             max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or defaults["max_tokens"])
-            if len(ids) + max_tokens > model.ctx:
-                return self._err(400, f"prompt ({len(ids)}) + max_tokens ({max_tokens}) exceeds the context "
-                                      f"({model.ctx})")
+            avail = model.ctx - len(ids) - 1
+            if avail <= 0:
+                return self._err(400, f"prompt ({len(ids)} tokens) exceeds the context ({model.ctx})")
+            max_tokens = min(max_tokens, avail)
             try:
                 def num(key, conv):
                     val = body.get(key)
@@ -781,6 +1240,8 @@ def make_handler(model, chat, port, defaults):
             thinking = chat.tok.decode(ids[-3:], skip_special_tokens=False).endswith("<think>")
             endpoint = "/v1/responses" if resp else "/v1/chat/completions"
             sys_end = chat.sys_prefix_len(body, ids) if model.has_ckpt else 0
+            req_sid = _req_session_id(self.headers, body, resp=resp, model=model)
+            preview = _preview_of(body)
             with model.lock, model.run_guard():
                 try:
                     model.set_sampling(temperature, top_p, top_k, seed)
@@ -789,11 +1250,17 @@ def make_handler(model, chat, port, defaults):
                 model.begin_request(endpoint, len(ids))
                 t0 = time.perf_counter()
                 try:
-                    nxt, reused, matched, prev_n = model.start(ids, images, endpoint=endpoint, sys_end=sys_end)
+                    nxt, reused, matched, prev_n, active_sid = model.start(
+                        ids, images, endpoint=endpoint, sys_end=sys_end, session_id=req_sid, preview=preview
+                    )
                 except RuntimeError as e:
                     model.seq, model.seq_images, model.ckpts = [], [], []
                     if model.has_ckpt:
                         model.lib.mdl_ckpt_clear(model.h)
+                    with model.stats_lock:
+                        if model.resident_id:
+                            model.sess_table.pop(model.resident_id, None)
+                            model.resident_id = None
                     return self._err(500, str(e), "server_error")
                 t1 = time.perf_counter()
                 model.update_prefill(reused, matched, prev_n, (t1 - t0) * 1e3)
@@ -803,6 +1270,8 @@ def make_handler(model, chat, port, defaults):
                     self.send_header("Content-Type", "text/event-stream")
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Transfer-Encoding", "chunked")
+                    if active_sid:
+                        self.send_header("X-Session-Id", active_sid)
                     self.end_headers()
 
                 def send(obj, event=None):
@@ -813,10 +1282,16 @@ def make_handler(model, chat, port, defaults):
                     self.wfile.flush()
 
                 rstream = None  # Responses requests: their events (sent when streaming) and JSON mode
+                parser = None   # Chat Completions parser: splits <think>, <tool_call>, and stop sequences
+                created = int(time.time())
                 if resp:
                     rstream = rapi.Stream(resp, (lambda typ, payload: send(payload, typ)) if stream else
                                           (lambda typ, payload: None), thinking, MODEL_ID)
                     rstream.begin()
+                else:
+                    parser = cparse.ChatStreamParser(
+                        "qwen4", in_think=thinking, tools=body.get("tools"), stop=body.get("stop")
+                    )
 
                 closed_at = None  # JSON mode: len(out) when the object closed
 
@@ -864,7 +1339,7 @@ def make_handler(model, chat, port, defaults):
                     spans, prev = [], prefix_text
                     for j in range(first, len(out)):
                         cur = chat.tok.decode(out[p_off:j + 1], skip_special_tokens=False)
-                        if cur.endswith("�") and j < len(out) - 1:
+                        if cur.endswith("\ufffd") and j < len(out) - 1:
                             spans.append(["", origin[j], pass_of[j]])  # part of a character: the next token completes it
                             continue
                         t = cur[len(prev):] if cur.startswith(prev) else ""
@@ -874,103 +1349,135 @@ def make_handler(model, chat, port, defaults):
                         spans = [[piece, origin[-1], pass_of[-1]]]
                     return spans
 
-                def emit():
+                def send_parsed_events(events, sp=None):
+                    if not stream:
+                        return
+                    used_sp = False
+                    for ev in events:
+                        if ev["kind"] == "reasoning":
+                            delta = {"reasoning_content": ev["text"]}
+                        elif ev["kind"] == "content":
+                            delta = {"content": ev["text"]}
+                        elif ev["kind"] == "tool_call":
+                            delta = {"tool_calls": [ev["tool_call"]]}
+                        else:
+                            continue
+                        chunk = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                 "n_tokens": len(out)}
+                        if sp is not None and not used_sp and ev["kind"] in ("reasoning", "content"):
+                            chunk["x_spans"] = sp
+                            used_sp = True
+                        send(chunk)
+
+                def emit(force=False):
                     nonlocal prefix_off, read_off
-                    if not stream and not rstream:
+                    if not stream and not rstream and not (parser and parser.stops):
+                        return
+                    if len(out) <= read_off:
                         return
                     # incremental detokenization over a short window
                     prefix_text = chat.tok.decode(out[prefix_off:read_off], skip_special_tokens=False)
                     new_text = chat.tok.decode(out[prefix_off:], skip_special_tokens=False)
-                    if len(new_text) > len(prefix_text) and not new_text.endswith("�"):
+                    if len(new_text) > len(prefix_text) and (force or not new_text.endswith("\ufffd")):
                         piece = new_text[len(prefix_text):]
+                        sp = spans_of(prefix_off, read_off, prefix_text, piece) if (want_spans and not rstream) else None
+                        prefix_off, read_off = read_off, len(out)
                         if rstream:
                             rstream.piece(piece)
-                            prefix_off, read_off = read_off, len(out)
                             return
-                        chunk = {"id": cid, "object": "chat.completion.chunk", "model": MODEL_ID,
-                                 "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
-                                 "n_tokens": len(out)}
-                        if want_spans:
-                            chunk["x_spans"] = spans_of(prefix_off, read_off, prefix_text, piece)
-                        prefix_off, read_off = read_off, len(out)
-                        send(chunk)
+                        events = parser.feed(piece)
+                        send_parsed_events(events, sp=sp)
 
                 last_gen_ckpt = 0
-                if model.spec:
-                    # speculative: each step feeds the pending token plus MTP drafts and returns 1..k+1 new tokens
-                    model.spec_begin(nxt)
-                    passno = nxt_pass = 0  # pass 0: the prompt's own next token
-                    while len(out) < max_tokens:
+                try:
+                    if model.spec:
+                        # speculative: each step feeds the pending token plus MTP drafts and returns 1..k+1 new tokens
+                        model.spec_begin(nxt)
+                        passno = nxt_pass = 0  # pass 0: the prompt's own next token
+                        while len(out) < max_tokens:
+                            if nxt in EOS:
+                                finish = "stop"
+                                break
+                            out.append(nxt)
+                            origin.append("m")
+                            pass_of.append(nxt_pass)
+                            if len(out) >= max_tokens or len(model.seq) >= model.ctx - 2:
+                                break
+                            if len(out) == 1:
+                                emit()  # the first token goes out before the first verify pass
+                                tick_live()
+                                if parser and parser.stopped:
+                                    finish = "stop"
+                                    break
+                            if max_tokens - len(out) <= model.spec:
+                                # near max_tokens: plain 1-token steps avoid feeding unreturned drafts into self.seq
+                                model.launch(nxt)
+                                emit()
+                                nxt = model.wait()
+                                passno += 1
+                                nxt_pass = passno
+                                tick_live()
+                                if json_stop() or (parser and parser.stopped):
+                                    finish = "stop"
+                                    break
+                                continue
+                            new = model.spec_step(nxt)
+                            passno += 1
+                            pk = str(len(new))
+                            pass_hist[pk] = pass_hist.get(pk, 0) + 1
+                            for tok in new[:-1]:  # accepted drafts (already fed)
+                                if tok in EOS or len(out) >= max_tokens:
+                                    break
+                                out.append(tok)
+                                origin.append("d")
+                                pass_of.append(passno)
+                            else:
+                                nxt, nxt_pass = new[-1], passno
+                                emit()
+                                tick_live()
+                                if model.has_ckpt and len(out) - last_gen_ckpt >= 1024:
+                                    model.save_ckpt(pinned=False)
+                                    last_gen_ckpt = len(out)
+                                if json_stop() or (parser and parser.stopped):
+                                    finish = "stop"
+                                    break
+                                continue
+                            finish = "stop" if len(out) < max_tokens else "length"
+                            break
+                        emit(force=True)
+                    while not model.spec and len(out) < max_tokens:
                         if nxt in EOS:
                             finish = "stop"
                             break
                         out.append(nxt)
-                        origin.append("m")
-                        pass_of.append(nxt_pass)
-                        if len(out) >= max_tokens or len(model.seq) >= model.ctx - 2:
-                            break
-                        if len(out) == 1:
-                            emit()  # the first token goes out before the first verify pass
-                            tick_live()
-                        if max_tokens - len(out) <= model.spec:
-                            # near max_tokens: plain 1-token steps avoid feeding unreturned drafts into self.seq
-                            model.launch(nxt)
-                            emit()
-                            nxt = model.wait()
-                            passno += 1
-                            nxt_pass = passno
-                            tick_live()
-                            if json_stop():
-                                finish = "stop"
-                                break
-                            continue
-                        new = model.spec_step(nxt)
-                        passno += 1
-                        pk = str(len(new))
-                        pass_hist[pk] = pass_hist.get(pk, 0) + 1
-                        for tok in new[:-1]:  # accepted drafts (already fed)
-                            if tok in EOS or len(out) >= max_tokens:
-                                break
-                            out.append(tok)
-                            origin.append("d")
-                            pass_of.append(passno)
-                        else:
-                            nxt, nxt_pass = new[-1], passno
-                            emit()
-                            tick_live()
-                            if model.has_ckpt and len(out) - last_gen_ckpt >= 1024:
-                                model.save_ckpt(pinned=False)
-                                last_gen_ckpt = len(out)
-                            if json_stop():
-                                finish = "stop"
-                                break
-                            continue
-                        finish = "stop" if len(out) < max_tokens else "length"
-                        break
-                    emit()
-                while not model.spec and len(out) < max_tokens:
-                    if nxt in EOS:
-                        finish = "stop"
-                        break
-                    out.append(nxt)
-                    origin.append("p")
-                    pass_of.append(len(out))
-                    more = len(out) < max_tokens and len(model.seq) < model.ctx - 1
-                    if more:
-                        model.launch(nxt)  # the GPU works on the next token while the text is sent
-                    emit()
-                    tick_live()
-                    if json_stop():
+                        origin.append("p")
+                        pass_of.append(len(out))
+                        more = len(out) < max_tokens and len(model.seq) < model.ctx - 1
                         if more:
+                            model.launch(nxt)  # the GPU works on the next token while the text is sent
+                        emit()
+                        tick_live()
+                        if json_stop() or (parser and parser.stopped):
+                            if more:
+                                model.wait()
+                            finish = "stop"
+                            break
+                        if not more:
+                            break
+                        nxt = model.wait()
+                        if model.has_ckpt and len(out) - last_gen_ckpt >= 1024:
+                            model.save_ckpt(pinned=False)
+                            last_gen_ckpt = len(out)
+                    if not model.spec:
+                        emit(force=True)
+                except OSError:
+                    if model.inflight:
+                        try:
                             model.wait()
-                        finish = "stop"
-                        break
-                    if not more:
-                        break
-                    nxt = model.wait()
-                    if model.has_ckpt and len(out) - last_gen_ckpt >= 1024:
-                        model.save_ckpt(pinned=False)
-                        last_gen_ckpt = len(out)
+                        except RuntimeError:
+                            pass
+                    return
                 t2 = time.perf_counter()
                 raw_spec = model.spec_stats_raw() if model.spec else None
                 drafting = model._drafting_summary(raw_spec, pass_hist) if model.spec else None
@@ -985,12 +1492,24 @@ def make_handler(model, chat, port, defaults):
                 if images:
                     timings["images"] = len(images)
                     timings["image_tokens"] = sum(im.n for im in images)
+                text = chat.tok.decode(out, skip_special_tokens=False)
+                if parser is not None:
+                    if not stream and not parser.stops:
+                        parser.feed(text)
+                    tail_events = parser.finish()
+                    if stream and tail_events:
+                        try:
+                            send_parsed_events(tail_events)
+                        except OSError:
+                            return
+                    final_finish = parser.finish_reason(finish)
+                else:
+                    final_finish = finish
                 model.record(dict(timings, t=time.time(), endpoint=endpoint, prompt_tokens=len(ids),
                                   reused_tokens=reused, matched_tokens=matched, prev_seq_tokens=prev_n,
-                                  completion_tokens=len(out), finish=finish, stream=stream,
+                                  completion_tokens=len(out), finish=final_finish, stream=stream,
                                   position=len(model.seq), p_draft=model.p_draft, p_verify=model.p_verify,
                                   pass_hist=pass_hist, rates=rates), raw_spec=raw_spec)
-                text = chat.tok.decode(out, skip_special_tokens=False)
                 if resp:
                     if thinking:
                         n_reason = out.index(think_end) + 1 if think_end in out else len(out)
@@ -1005,26 +1524,35 @@ def make_handler(model, chat, port, defaults):
                         self.wfile.write(b"0\r\n\r\n")
                         self.wfile.flush()
                     else:
-                        self._json(200, dict(r, timings=timings))
+                        self._json(200, dict(r, timings=timings),
+                                   extra_headers={"X-Session-Id": active_sid} if active_sid else None)
                     if resp.store:
                         reply = {"role": "assistant", "content": rstream.raw_answer}
                         if reasoning:
                             reply["reasoning_content"] = reasoning
                         rstore.put(resp.id, r, resp.messages + [reply])
+                        if active_sid:
+                            model.resp_sessions[resp.id] = active_sid
+                            if len(model.resp_sessions) > 500:
+                                model.resp_sessions.pop(next(iter(model.resp_sessions)))
                 elif stream:
-                    last = {"id": cid, "object": "chat.completion.chunk", "model": MODEL_ID,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}], "usage": usage,
+                    last = {"id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish}], "usage": usage,
                             "timings": timings}
                     if want_spans:
                         last["x_origins"] = {k: origin.count(k) for k in ("m", "d", "p")}
-                    send(last)
-                    send(b"[DONE]")
-                    self.wfile.write(b"0\r\n\r\n")
-                    self.wfile.flush()
+                    try:
+                        send(last)
+                        send(b"[DONE]")
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        return
                 else:
-                    self._json(200, {"id": cid, "object": "chat.completion", "model": MODEL_ID,
-                                     "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                                                  "finish_reason": finish}], "usage": usage, "timings": timings})
+                    self._json(200, {"id": cid, "object": "chat.completion", "created": created, "model": MODEL_ID,
+                                     "choices": [{"index": 0, "message": parser.openai_message(),
+                                                  "finish_reason": final_finish}], "usage": usage, "timings": timings},
+                               extra_headers={"X-Session-Id": active_sid} if active_sid else None)
     return H
 
 
@@ -1054,6 +1582,8 @@ def parse_args(argv=None):
     ap.add_argument("--kv8", action="store_true")
     ap.add_argument("--pool16", action="store_true")
     ap.add_argument("--prefill-chunk", type=int)
+    ap.add_argument("--model-id", default=None,
+                    help=f"model name in /v1/models and replies (default {MODEL_ID}; the UI passes the deployment name)")
     return ap.parse_args(argv)
 
 
@@ -1095,7 +1625,10 @@ def settings_from_args(a):
 
 
 def main():
+    global MODEL_ID
     a = parse_args()
+    if a.model_id:
+        MODEL_ID = a.model_id
     try:
         v = settings_from_args(a)
     except ValueError as e:

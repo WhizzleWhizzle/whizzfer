@@ -35,6 +35,43 @@ def local_request_ok(handler, port, allowed_hosts=()):
     return bad
 
 
+def read_body(handler, max_bytes=128 << 20):
+    """Read an HTTP request body from `handler`, supporting both Content-Length and Transfer-Encoding: chunked."""
+    te = (handler.headers.get("Transfer-Encoding") or "").lower()
+    if "chunked" in te:
+        chunks = []
+        total = 0
+        while True:
+            line = handler.rfile.readline(65536)
+            if not line:
+                break
+            size_str = line.split(b";", 1)[0].strip()
+            if not size_str:
+                continue
+            size = int(size_str, 16)
+            if size == 0:
+                # consume optional trailers until blank line
+                while True:
+                    tr = handler.rfile.readline(65536)
+                    if not tr or tr in (b"\r\n", b"\n"):
+                        break
+                break
+            total += size
+            if total > max_bytes:
+                raise ValueError(f"request body exceeds {max_bytes} bytes")
+            data = handler.rfile.read(size)
+            chunks.append(data)
+            handler.rfile.readline(4)  # trailing CRLF
+        return b"".join(chunks)
+    raw_cl = handler.headers.get("Content-Length")
+    if not raw_cl:
+        return b""
+    n = int(raw_cl)
+    if n < 0 or n > max_bytes:
+        raise ValueError(f"invalid Content-Length {n}")
+    return handler.rfile.read(n) if n else b""
+
+
 def _drain(handler, limit=1 << 20):
     try:
         n = int(handler.headers.get("Content-Length") or 0)
@@ -45,6 +82,17 @@ def _drain(handler, limit=1 << 20):
             handler.rfile.read(n)
     else:
         handler.close_connection = True  # too large or not delimited: end the connection after the reply
+
+
+def extract_api_key(handler):
+    """API key from Authorization: Bearer <key> or x-api-key, or None"""
+    auth = (handler.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        tok = auth[7:].strip()
+        if tok:
+            return tok
+    xk = (handler.headers.get("x-api-key") or "").strip()
+    return xk or None
 
 
 def _refusal(handler, port, allowed_hosts):

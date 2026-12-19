@@ -262,8 +262,14 @@ class Runner:
         self.stop_flag = True
         p = self.proc
         if p is not None and p.poll() is None:
-            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                try:
+                    os.killpg(os.getpgid(p.pid), 9)
+                except OSError:
+                    p.kill()
 
     def _set(self, tid, **kw):
         with self.lock:
@@ -299,7 +305,8 @@ class Runner:
             try:
                 self.proc = subprocess.Popen(argv, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              stdin=subprocess.DEVNULL, env=env,
-                                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                                             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                                             start_new_session=(os.name != "nt"))
                 for raw in iter(self.proc.stdout.readline, b""):
                     line = raw.decode("utf-8", "replace").rstrip()
                     if line.startswith("ids:"):

@@ -1,0 +1,644 @@
+"""Streaming and non-streaming parser for model reasoning (<think>/[THINK]), OpenAI tool calls
+(Qwen4 XML <tool_call><function=...><parameter=...> and Mistral v15 [TOOL_CALLS]name[ARGS]{...}),
+stop sequences, and OpenAI Chat Completions request normalization.
+"""
+import json
+import re
+import uuid
+
+
+# ------------------------------------------------------------------ request normalizers
+def normalize_stop(raw):
+    """OpenAI `stop` field (None, str, or list[str]) -> tuple of non-empty stop strings."""
+    if not raw:
+        return ()
+    if isinstance(raw, str):
+        return (raw,) if raw else ()
+    if isinstance(raw, list):
+        return tuple(s for s in raw if isinstance(s, str) and s)
+    return ()
+
+
+def normalize_qwen4_effort(effort):
+    """Map OpenAI/common reasoning_effort spellings to Qwen4's ('xhigh', 'high', 'low', 'off')."""
+    if effort is None:
+        return None
+    e = str(effort).strip().lower()
+    mapping = {
+        "none": "off",
+        "minimal": "off",
+        "off": "off",
+        "low": "low",
+        "medium": "high",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "xhigh",
+    }
+    return mapping.get(e, e)
+
+
+def normalize_m5_effort(effort, enable_thinking=None):
+    """Map OpenAI/common reasoning_effort spellings to Mistral 5's ('low', 'high', 'max')."""
+    if enable_thinking is False:
+        return "low"
+    if not effort:
+        return None
+    e = str(effort).strip().lower()
+    mapping = {
+        "none": "low",
+        "minimal": "low",
+        "off": "low",
+        "low": "low",
+        "medium": "high",
+        "high": "high",
+        "xhigh": "max",
+        "max": "max",
+    }
+    return mapping.get(e, "low")
+
+
+def _parse_args_to_dict(raw):
+    """OpenAI tool_calls[].function.arguments (JSON string or dict) -> dict for Qwen4 jinja template."""
+    if isinstance(raw, dict):
+        return raw
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        try:
+            v = json.loads(s)
+            if isinstance(v, dict):
+                return v
+            return {"value": v}
+        except ValueError:
+            return {"_raw": s}
+    return {"value": raw}
+
+
+def normalize_qwen4_messages(messages):
+    """Return a template-safe shallow copy of OpenAI Chat Completions messages for Qwen4's chat_template.jinja.
+
+    Fixes real-world OpenAI client incompatibilities:
+    - tool_calls[].function.arguments sent as JSON strings -> dict (Qwen4 jinja throws on non-dict!)
+    - content part types 'input_text' / 'output_text' -> 'text'
+    - content=None on assistant/tool messages -> ''
+    - non-string/non-list tool output -> JSON string
+    """
+    out = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        nm = dict(m)
+        c = nm.get("content")
+        if c is None:
+            nm["content"] = ""
+        elif isinstance(c, list):
+            parts = []
+            for p in c:
+                if isinstance(p, dict):
+                    t = p.get("type")
+                    if t in ("input_text", "output_text"):
+                        parts.append({"type": "text", "text": str(p.get("text") or "")})
+                    else:
+                        parts.append(dict(p))
+                elif isinstance(p, str):
+                    parts.append({"type": "text", "text": p})
+            nm["content"] = parts
+        elif not isinstance(c, str):
+            nm["content"] = json.dumps(c, ensure_ascii=False)
+
+        tcs = nm.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            ntcs = []
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                ntc = dict(tc)
+                fn = ntc.get("function")
+                if isinstance(fn, dict):
+                    nfn = dict(fn)
+                    nfn["arguments"] = _parse_args_to_dict(nfn.get("arguments"))
+                    ntc["function"] = nfn
+                elif "arguments" in ntc:
+                    ntc["arguments"] = _parse_args_to_dict(ntc.get("arguments"))
+                ntcs.append(ntc)
+            nm["tool_calls"] = ntcs
+        out.append(nm)
+    return out
+
+
+# ------------------------------------------------------------------ tool schema coercion
+def _tool_schemas(tools):
+    """Build {tool_name: {param_name: json_schema_dict}} from OpenAI `tools`."""
+    schemas = {}
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        name = fn.get("name")
+        if not name:
+            continue
+        params = fn.get("parameters") if isinstance(fn.get("parameters"), dict) else {}
+        props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+        schemas[str(name)] = props
+    return schemas
+
+
+def _coerce_param(raw_val, schema=None):
+    """Coerce a raw XML parameter text value according to its JSON Schema property type."""
+    if schema and isinstance(schema, dict):
+        t = schema.get("type")
+        types = [t] if isinstance(t, str) else (list(t) if isinstance(t, list) else [])
+        if types == ["string"] or (len(types) == 2 and "string" in types and "null" in types and raw_val.strip() != "null"):
+            return raw_val
+        s = raw_val.strip()
+        if "null" in types and s == "null":
+            return None
+        if "boolean" in types:
+            if s.lower() == "true":
+                return True
+            if s.lower() == "false":
+                return False
+        if "integer" in types:
+            try:
+                return int(s)
+            except ValueError:
+                pass
+        if "number" in types:
+            try:
+                f = float(s)
+                return int(f) if ("integer" in types and f.is_integer()) else f
+            except ValueError:
+                pass
+        if "array" in types or "object" in types:
+            try:
+                return json.loads(s)
+            except ValueError:
+                pass
+        if "string" in types:
+            return raw_val
+
+    # No explicit schema: keep strings unless clearly JSON literal / container
+    s = raw_val.strip()
+    if not s:
+        return raw_val
+    if s in ("true", "false", "null") or (s[0] in "{[" and s[-1] in "}]"):
+        try:
+            return json.loads(s)
+        except ValueError:
+            return raw_val
+    if re.fullmatch(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", s):
+        try:
+            return json.loads(s)
+        except ValueError:
+            return raw_val
+    return raw_val
+
+
+def _strip_single_newline_wrap(s):
+    """Qwen4's template wraps parameter values with one leading and one trailing newline."""
+    if s.startswith("\r\n"):
+        s = s[2:]
+    elif s.startswith("\n"):
+        s = s[1:]
+    if s.endswith("\r\n"):
+        s = s[:-2]
+    elif s.endswith("\n"):
+        s = s[:-1]
+    return s
+
+
+_QWEN_FN_RE = re.compile(r"<function=([^>\s]+)\s*>(.*?)(?:</function>|$)", re.DOTALL)
+_QWEN_PARAM_RE = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.DOTALL)
+
+
+def _parse_qwen4_tool_block(inner, schemas):
+    """Parse contents of one `<tool_call>...</tool_call>` block -> list of (name, args_json_str)."""
+    results = []
+    for fm in _QWEN_FN_RE.finditer(inner):
+        name = fm.group(1).strip()
+        body = fm.group(2)
+        prop_map = schemas.get(name) or {}
+        args = {}
+        for pm in _QWEN_PARAM_RE.finditer(body):
+            pname = pm.group(1).strip()
+            pval_raw = _strip_single_newline_wrap(pm.group(2))
+            args[pname] = _coerce_param(pval_raw, prop_map.get(pname))
+        results.append((name, json.dumps(args, ensure_ascii=False)))
+    if results:
+        return results
+
+    # Fallback: JSON object or array inside <tool_call>...</tool_call>
+    s = inner.strip()
+    if s.startswith("{") or s.startswith("["):
+        try:
+            obj = json.loads(s)
+            items = obj if isinstance(obj, list) else [obj]
+            for it in items:
+                if isinstance(it, dict) and it.get("name"):
+                    a = it.get("arguments", {})
+                    a_str = a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
+                    results.append((str(it["name"]), a_str))
+        except ValueError:
+            pass
+    return results
+
+
+def _find_json_end(text, start):
+    """Return index immediately after a balanced JSON value starting at `start` ('{' or '['), or -1 if incomplete."""
+    if start >= len(text) or text[start] not in "{[":
+        return -1
+    stack = []
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch in "{[":
+                stack.append("}" if ch == "{" else "]")
+            elif ch in "}]":
+                if not stack or ch != stack[-1]:
+                    return i + 1
+                stack.pop()
+                if not stack:
+                    return i + 1
+    return -1
+
+
+def _partial_suffix_len(text, markers):
+    """Length of the longest suffix of `text` that is a proper prefix of any marker in `markers`."""
+    best = 0
+    for m in markers:
+        cap = min(len(text), len(m) - 1)
+        for k in range(cap, best, -1):
+            if text.endswith(m[:k]):
+                best = k
+                break
+    return best
+
+
+# ------------------------------------------------------------------ streaming parser
+class ChatStreamParser:
+    """Incremental parser turning raw decoded model text chunks into OpenAI deltas:
+      - reasoning_content (from <think>...</think> or [THINK]...[/THINK])
+      - content (visible answer text, with stop-sequence trimming)
+      - tool_calls (OpenAI-format function tool calls)
+
+    Feed chunks via `feed(piece)` -> list of event dicts:
+      {"kind": "reasoning", "text": "..."}
+      {"kind": "content", "text": "..."}
+      {"kind": "tool_call", "tool_call": {"index": i, "id": "call_...", "type": "function", "function": {...}}}
+    Call `finish()` at EOF to flush any held-back characters or unclosed blocks.
+    """
+
+    def __init__(self, fmt="qwen4", in_think=False, tools=None, stop=()):
+        self.fmt = fmt
+        self.tools = tools or None
+        self.schemas = _tool_schemas(tools)
+        self.stops = normalize_stop(stop)
+        self.stopped = False
+
+        if fmt == "m5":
+            self.think_open = "[THINK]"
+            self.think_close = "[/THINK]"
+            self.tc_open = "[TOOL_CALLS]"
+            self.tc_close = None
+        else:
+            self.think_open = "<think>"
+            self.think_close = "</think>"
+            self.tc_open = "<tool_call>"
+            self.tc_close = "</tool_call>"
+
+        # State: "think" | "text" | "tool"
+        self.state = "think" if in_think else "text"
+        self.buf = ""
+        self.leading_ws_after_think = in_think  # strip leading whitespace before first visible text after </think>
+        self.saw_any_output = in_think
+
+        # Accumulated final fields (for non-streaming responses & inspection)
+        self.reasoning_parts = []
+        self.content_parts = []
+        self.tool_calls = []
+
+    def _make_tc(self, name, args_json):
+        tc = {
+            "index": len(self.tool_calls),
+            "id": "call_" + uuid.uuid4().hex[:16],
+            "type": "function",
+            "function": {"name": name, "arguments": args_json},
+        }
+        self.tool_calls.append(tc)
+        return {"kind": "tool_call", "tool_call": tc}
+
+    def _emit_content(self, text, events):
+        if not text:
+            return
+        if self.leading_ws_after_think:
+            text = text.lstrip()
+            if not text:
+                return
+            self.leading_ws_after_think = False
+        self.saw_any_output = True
+        self.content_parts.append(text)
+        events.append({"kind": "content", "text": text})
+
+    def _emit_reasoning(self, text, events):
+        if not text:
+            return
+        self.saw_any_output = True
+        self.reasoning_parts.append(text)
+        events.append({"kind": "reasoning", "text": text})
+
+    def _earliest_stop(self, s):
+        best_i = -1
+        for st in self.stops:
+            i = s.find(st)
+            if i >= 0 and (best_i < 0 or i < best_i):
+                best_i = i
+        return best_i
+
+    def feed(self, piece):
+        if not piece or self.stopped:
+            return []
+        self.buf += piece
+        return self._drain(eof=False)
+
+    def finish(self):
+        if self.stopped:
+            return []
+        return self._drain(eof=True)
+
+    def _drain(self, eof=False):
+        events = []
+        while self.buf and not self.stopped:
+            if self.state == "think":
+                idx = self.buf.find(self.think_close)
+                if idx >= 0:
+                    if idx > 0:
+                        self._emit_reasoning(self.buf[:idx], events)
+                    self.buf = self.buf[idx + len(self.think_close):]
+                    self.state = "text"
+                    self.leading_ws_after_think = True
+                    continue
+                if eof:
+                    self._emit_reasoning(self.buf, events)
+                    self.buf = ""
+                    break
+                hold = _partial_suffix_len(self.buf, (self.think_close,))
+                emit_n = len(self.buf) - hold
+                if emit_n > 0:
+                    self._emit_reasoning(self.buf[:emit_n], events)
+                    self.buf = self.buf[emit_n:]
+                break
+
+            if self.state == "text":
+                # Check for opening think tag if nothing visible emitted yet (e.g. Mistral [THINK])
+                if not self.saw_any_output and not self.content_parts and not self.tool_calls:
+                    stripped = self.buf.lstrip()
+                    if stripped.startswith(self.think_open):
+                        off = self.buf.find(self.think_open)
+                        self.buf = self.buf[off + len(self.think_open):]
+                        self.state = "think"
+                        self.saw_any_output = True
+                        continue
+                    if not eof and stripped and self.think_open.startswith(stripped):
+                        break  # wait for more chars to confirm [THINK] / <think>
+
+                # Check stop sequences AND tool_call open tag; whichever comes first wins
+                stop_i = self._earliest_stop(self.buf)
+                tc_i = self.buf.find(self.tc_open)
+
+                if stop_i >= 0 and (tc_i < 0 or stop_i <= tc_i):
+                    if stop_i > 0:
+                        self._emit_content(self.buf[:stop_i], events)
+                    self.buf = ""
+                    self.stopped = True
+                    break
+
+                if tc_i >= 0:
+                    if tc_i > 0:
+                        # Trim trailing whitespace right before tool_call if no content yet
+                        pre = self.buf[:tc_i]
+                        if self.content_parts or pre.strip():
+                            self._emit_content(pre, events)
+                    self.buf = self.buf[tc_i + len(self.tc_open):]
+                    self.state = "tool"
+                    continue
+
+                if eof:
+                    if self.buf:
+                        # Avoid emitting whitespace-only tail after tool calls
+                        if self.tool_calls and not self.content_parts and not self.buf.strip():
+                            self.buf = ""
+                        else:
+                            self._emit_content(self.buf, events)
+                            self.buf = ""
+                    break
+
+                markers = (self.tc_open,) + self.stops
+                hold = _partial_suffix_len(self.buf, markers)
+                emit_n = len(self.buf) - hold
+                if emit_n > 0:
+                    chunk = self.buf[:emit_n]
+                    # If we only have whitespace so far and we're waiting right after </think>, hold it
+                    if self.leading_ws_after_think and not chunk.strip():
+                        self.buf = self.buf[emit_n:]
+                        continue
+                    self._emit_content(chunk, events)
+                    self.buf = self.buf[emit_n:]
+                break
+
+            if self.state == "tool":
+                if self.fmt == "m5":
+                    progressed = self._drain_m5_tool(events, eof)
+                    if not progressed:
+                        break
+                else:
+                    progressed = self._drain_qwen4_tool(events, eof)
+                    if not progressed:
+                        break
+        return events
+
+    def _drain_qwen4_tool(self, events, eof):
+        idx = self.buf.find(self.tc_close)
+        if idx >= 0:
+            inner = self.buf[:idx]
+            self.buf = self.buf[idx + len(self.tc_close):]
+            parsed = _parse_qwen4_tool_block(inner, self.schemas)
+            if parsed:
+                for name, args_json in parsed:
+                    events.append(self._make_tc(name, args_json))
+            else:
+                # Malformed block: emit verbatim so nothing is silently lost
+                self._emit_content(self.tc_open + inner + self.tc_close, events)
+            self.state = "text"
+            self.leading_ws_after_think = True
+            return True
+        if eof:
+            parsed = _parse_qwen4_tool_block(self.buf, self.schemas)
+            if parsed:
+                for name, args_json in parsed:
+                    events.append(self._make_tc(name, args_json))
+            elif self.buf.strip():
+                self._emit_content(self.tc_open + self.buf, events)
+            self.buf = ""
+            self.state = "text"
+            return True
+        return False
+
+    def _drain_m5_tool(self, events, eof):
+        s = self.buf.lstrip()
+        lead = len(self.buf) - len(s)
+        if not s:
+            if eof:
+                self.buf = ""
+                self.state = "text"
+                return True
+            return False
+
+        # Fallback: Mistral v3/v7 JSON array [TOOL_CALLS][{"name": ..., "arguments": ...}]
+        if s.startswith("[") and not s.startswith("[ARGS]") and not s.startswith("[TOOL_CALLS]"):
+            end = _find_json_end(s, 0)
+            if end < 0:
+                if not eof:
+                    return False
+                self._emit_content(self.tc_open + self.buf, events)
+                self.buf = ""
+                self.state = "text"
+                return True
+            raw_json = s[:end]
+            self.buf = s[end:]
+            try:
+                arr = json.loads(raw_json)
+                if isinstance(arr, list):
+                    for it in arr:
+                        if isinstance(it, dict) and it.get("name"):
+                            a = it.get("arguments", {})
+                            a_str = a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
+                            events.append(self._make_tc(str(it["name"]), a_str))
+                    self.state = "text"
+                    self.leading_ws_after_think = True
+                    return True
+            except ValueError:
+                pass
+            self._emit_content(self.tc_open + raw_json, events)
+            self.state = "text"
+            return True
+
+        # Mistral v15 native format: <name>[ARGS]<json_obj>
+        args_i = s.find("[ARGS]")
+        next_tc_i = s.find(self.tc_open)
+        if args_i >= 0 and (next_tc_i < 0 or args_i < next_tc_i):
+            name = s[:args_i].strip()
+            after_args = args_i + len("[ARGS]")
+            rest = s[after_args:]
+            rest_lstrip = rest.lstrip()
+            ws_len = len(rest) - len(rest_lstrip)
+            if not rest_lstrip:
+                if not eof:
+                    return False
+                if name:
+                    events.append(self._make_tc(name, "{}"))
+                self.buf = ""
+                self.state = "text"
+                return True
+            if rest_lstrip[0] in "{[":
+                end = _find_json_end(rest_lstrip, 0)
+                if end < 0:
+                    if not eof:
+                        return False
+                    # Truncated JSON at EOF (e.g. max_tokens cut off): emit best-effort raw args
+                    if name:
+                        events.append(self._make_tc(name, rest_lstrip.strip()))
+                    self.buf = ""
+                    self.state = "text"
+                    return True
+                raw_args = rest_lstrip[:end]
+                # Validate & normalize JSON
+                try:
+                    parsed = json.loads(raw_args)
+                    args_json = json.dumps(parsed, ensure_ascii=False)
+                except ValueError:
+                    args_json = raw_args
+                if name:
+                    events.append(self._make_tc(name, args_json))
+                self.buf = rest[ws_len + end:]
+                self.state = "text"
+                self.leading_ws_after_think = True
+                return True
+            # Rare non-brace args: read until next [TOOL_CALLS] or EOF
+            if next_tc_i >= 0 and next_tc_i > after_args:
+                raw_args = s[after_args:next_tc_i].strip()
+                if name:
+                    events.append(self._make_tc(name, raw_args or "{}"))
+                self.buf = s[next_tc_i:]
+                self.state = "text"
+                return True
+            if eof:
+                if name:
+                    events.append(self._make_tc(name, rest_lstrip.strip() or "{}"))
+                self.buf = ""
+                self.state = "text"
+                return True
+            return False
+
+        # No [ARGS] yet
+        if next_tc_i >= 0:
+            name = s[:next_tc_i].strip()
+            if name:
+                events.append(self._make_tc(name, "{}"))
+            self.buf = s[next_tc_i:]
+            self.state = "text"
+            return True
+        if eof:
+            name = s.strip()
+            if name:
+                events.append(self._make_tc(name, "{}"))
+            self.buf = ""
+            self.state = "text"
+            return True
+        return False
+
+    @property
+    def reasoning(self):
+        return "".join(self.reasoning_parts).strip()
+
+    @property
+    def content(self):
+        return "".join(self.content_parts)
+
+    def openai_message(self):
+        """Standard OpenAI chat.completion choices[0].message dict."""
+        msg = {"role": "assistant"}
+        content = self.content
+        if self.tool_calls:
+            msg["content"] = content if content else None
+            msg["tool_calls"] = [
+                {"id": tc["id"], "type": "function", "function": dict(tc["function"])}
+                for tc in self.tool_calls
+            ]
+        else:
+            msg["content"] = content
+        r = self.reasoning
+        if r:
+            msg["reasoning_content"] = r
+        return msg
+
+    def finish_reason(self, raw_finish):
+        if self.stopped:
+            return "stop"
+        if self.tool_calls and raw_finish != "length":
+            return "tool_calls"
+        return raw_finish

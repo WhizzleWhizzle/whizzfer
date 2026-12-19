@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.environ.get("MODELATOR_CONFIG") or os.path.join(ROOT, "modelator.json")
+_WIN = os.name == "nt"
 
 # how a setting takes effect
 LIVE = "live"        # changes while the engine runs (between requests)
@@ -99,19 +100,22 @@ SETTINGS = [
     S("tokenizer", "Tokenizer folder", "files", "path", "",
       "Folder with tokenizer.json and chat_template.jinja from the model's original repository. Used by the server "
       "(chat template, detokenizing) and the tests (tokenizing test prompts).", apply=SERVER),
-    S("engine_dll", "Engine DLL", "files", "path", "build/modelator.dll",
-      "The engine library the server loads (relative paths are from the repository root). build.bat builds it.",
+    S("engine_dll", "Engine library", "files", "path",
+      "build/modelator.dll" if _WIN else "build/libmodelator.so",
+      "The engine shared library the server loads (relative paths are from the repository root). build.bat / build.sh builds it.",
       apply=SERVER),
-    S("engine_exe", "Engine CLI", "files", "path", "build/modelator.exe",
-      "The command-line engine used by the Tests page (same code as the DLL).", apply=SERVER),
+    S("engine_exe", "Engine CLI", "files", "path",
+      "build/modelator.exe" if _WIN else "build/modelator",
+      "The command-line engine used by the Tests page (same code as the shared library).", apply=SERVER),
     S("active_model", "Active model engine", "files", "choice", "qwen4",
       "Which model engine Load starts (one model fits in 24 GB VRAM at a time).",
       apply=SERVER, choices=[("qwen4", "Qwen4-35B-A3B"), ("m5", "Mistral 5 Nano (95B-A7B)")]),
     S("m5_model", "Mistral 5 Nano safetensors folder", "files", "path", "",
       "Folder containing consolidated.safetensors.index.json, params.json, tekken.json and the shards from "
       "mistralai/NemoChonk-Nano-95B-A7B-Preview.", apply=SERVER),
-    S("m5_dll", "Mistral 5 Nano DLL", "files", "path", "build_m5/m5.dll",
-      "The Mistral 5 Nano engine DLL (built by build_m5.bat).", apply=SERVER),
+    S("m5_dll", "Mistral 5 Nano library", "files", "path",
+      "build_m5/m5.dll" if _WIN else "build_m5/libm5.so",
+      "The Mistral 5 Nano engine library (built by build_m5.bat / build_m5.sh).", apply=SERVER),
     S("m5_hot_file", "Mistral 5 hot-expert counts", "files", "path", "data/m5_hot_counts.bin",
       "Calibrated expert frequency table for 90% GPU hot-up coverage.", apply=SERVER, advanced=True),
     S("m5_draft_file", "Mistral 5 draft vocabulary", "files", "path", "data/m5_draft_vocab.bin",
@@ -120,8 +124,9 @@ SETTINGS = [
       "Optional Hugging Face access token for gated model repositories (or set HF_TOKEN env var).", apply=SERVER),
 
     # ---- m5 (Mistral 5 Nano)
-    S("m5_ctx", "Mistral 5 context length", "m5", "int", 2048,
-      "Context window for Mistral 5 Nano (up to 2,048 tokens; dense MQA attention).", lo=256, hi=2048, step=256, unit="tokens"),
+    S("m5_ctx", "Mistral 5 context length", "m5", "int", 32768,
+      "Context window for Mistral 5 Nano (up to 102,400 tokens; dense MQA attention across 8 attention layers, "
+      "~22.5 KB/token; GPU 0 hot experts automatically resize to make room).", lo=256, hi=102400, step=1024, unit="tokens"),
     S("m5_threads", "Mistral 5 CPU threads", "m5", "int", 14,
       "AVX-VNNI CPU worker threads for cold experts and sparse down projections (14 = 6 P-cores + 8 E-cores).", lo=1, hi=64, step=1),
     S("m5_pf_cpu_mb", "Prefill CPU offload budget", "m5", "int", 360,
@@ -252,8 +257,8 @@ SETTINGS = [
       "), for a reverse proxy that keeps the Host header, such as tailscale serve. The servers "
       "still listen on 127.0.0.1 only; anyone who can reach the proxy can use and reconfigure modelator. Empty = "
       "this computer only. Applies when the UI restarts (the API: at the next load).", apply=SERVER),
-    S("max_tokens", "Default reply length", "server", "int", 1024,
-      "max_tokens when a request gives none (and the chat page's default).", apply=SERVER, lo=1, hi=1048576,
+    S("max_tokens", "Default reply length", "server", "int", 32768,
+      "max_tokens when a request gives none (clamped to remaining context window automatically).", apply=SERVER, lo=1, hi=1048576,
       step=64, unit="tokens"),
     S("thinking", "Thinking on by default", "server", "bool", False,
       "Whether the chat page starts with the model's thinking turned on.", apply=SERVER),
@@ -287,8 +292,8 @@ PRESETS = {
                 "values": {"ctx": 32768, "prefill_chunk": 1024, "kv8": False, "pool16": False,
                                                 "mtp": True, "drafts": 6, "p_draft": 0.95, "p_verify": 0.6}},
     "long100k": {"label": "Long context (~100K, experimental)",
-                 "desc": "102,400 tokens: int8 attention cache, fp16 index keys, 512-token prompt chunks. Drafting stays on.",
-                 "values": {"ctx": 102400, "prefill_chunk": 512, "kv8": True, "pool16": True, "mtp": True}},
+                 "desc": "102,400 tokens: int8 attention cache, fp16 index keys, 512-token prompt chunks, text-only (leaves out vision mmproj so 100K fits in 16+8 GB VRAM). Drafting stays on.",
+                 "values": {"ctx": 102400, "prefill_chunk": 512, "kv8": True, "pool16": True, "mtp": True, "mmproj": ""}},
     "no_drafting": {"label": "No MTP head (most layers on the main GPU)",
                     "desc": "Leaves the draft head out: ~0.8 GB more room on the main GPU, plain decoding only.",
                     "values": {"mtp": False, "drafts": 0}},
@@ -367,27 +372,55 @@ def load_config(path=None):
     path = path or CONFIG_PATH
     if not os.path.exists(path):
         return {}
-    with open(path, encoding="utf-8") as f:
-        raw = json.load(f)
-    vals, errs = validate(raw.get("settings", raw) if isinstance(raw, dict) else {}, partial=True)
+    raw = load_raw(path)
+    vals, errs = validate(raw.get("settings") or {}, partial=True)
     if errs:
         raise ValueError(f"{path}: " + "; ".join(errs))
     return vals
 
 
+# top-level sections of modelator.json besides "settings" (server/deployments.py owns them; kept by save_config)
+SECTIONS = ("deployments", "installs", "api_keys", "workspace")
+
+
+def load_raw(path=None):
+    """the whole modelator.json as a dict (missing file: {}); a file of bare settings comes back as {"settings": ...}"""
+    path = path or CONFIG_PATH
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: not a JSON object")
+    if "settings" not in raw and not any(k in raw for k in SECTIONS):
+        raw = {"settings": raw}
+    return raw
+
+
+def save_raw(raw, path=None):
+    """writes the whole file (atomically)"""
+    path = path or CONFIG_PATH
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(raw, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
 def save_config(values, path=None):
-    """writes the values that differ from the defaults (plus the file paths) to modelator.json"""
+    """writes the values that differ from the defaults (plus the file paths) to modelator.json's "settings"; the
+    file's other top-level keys (deployments, installs, api_keys, workspace) are kept"""
     path = path or CONFIG_PATH
     vals, errs = validate(values, partial=True)
     if errs:
         raise ValueError("; ".join(errs))
     d = defaults()
     keep = {k: v for k, v in vals.items() if v != d[k] or BY_KEY[k].group == "files"}
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"settings": keep}, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.replace(tmp, path)
+    try:
+        raw = load_raw(path)
+    except (ValueError, OSError):
+        raw = {}
+    save_raw({"settings": keep, **{k: v for k, v in raw.items() if k != "settings"}}, path)
     return keep
 
 
