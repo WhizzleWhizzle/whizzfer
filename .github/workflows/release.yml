@@ -1,4 +1,4 @@
-name: Release Modelator Desktop (Windows x64)
+name: Release Modelator Desktop (Windows & Linux x64)
 
 on:
   push:
@@ -14,6 +14,15 @@ on:
         description: 'CUDA SM architectures to compile (space-separated, e.g. "86 89 120")'
         required: false
         default: '86 89 120'
+      platforms:
+        description: 'Target platforms to build'
+        type: choice
+        required: false
+        default: 'all'
+        options:
+          - all
+          - linux
+          - windows
       publish_release:
         description: 'Publish a GitHub Release for this manual run'
         type: boolean
@@ -33,8 +42,76 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      iss_version: ${{ steps.resolve.outputs.iss_version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      cuda_arch: ${{ steps.resolve.outputs.cuda_arch }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      build_windows: ${{ steps.resolve.outputs.build_windows }}
+      build_linux: ${{ steps.resolve.outputs.build_linux }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            desktop/nsh.json
+
+      - name: Resolve version and target platforms
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_VER="$(python3 -c 'import json; print(json.load(open("desktop/nsh.json"))["version"])')"
+          CUDA_ARCH="${{ inputs.cuda_arch }}"
+          [ -z "${CUDA_ARCH// /}" ] && CUDA_ARCH="86 89 120"
+
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+            VER="${TAG#v}"
+            PUBLISH="true"
+            PRE="$([[ "$VER" == *-* ]] && echo true || echo false)"
+            PLATFORMS="all"
+          else
+            IN_VER="${{ inputs.version }}"
+            IN_VER="${IN_VER#v}"
+            VER="${IN_VER:-$BASE_VER}"
+            TAG="v${VER}"
+            PUBLISH="$([[ "${{ inputs.publish_release }}" == "true" ]] && echo true || echo false)"
+            PRE="$([[ "${{ inputs.prerelease }}" == "true" || "$VER" == *-* ]] && echo true || echo false)"
+            PLATFORMS="${{ inputs.platforms }}"
+            [ -z "$PLATFORMS" ] && PLATFORMS="all"
+          fi
+
+          ISS_VER="${VER%%-*}"
+          if ! [[ "$ISS_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            ISS_VER="$BASE_VER"
+          fi
+
+          BUILD_WIN="$([[ "$PLATFORMS" == "all" || "$PLATFORMS" == "windows" ]] && echo true || echo false)"
+          BUILD_LIN="$([[ "$PLATFORMS" == "all" || "$PLATFORMS" == "linux" ]] && echo true || echo false)"
+
+          {
+            echo "version=$VER"
+            echo "iss_version=$ISS_VER"
+            echo "tag=$TAG"
+            echo "cuda_arch=$CUDA_ARCH"
+            echo "publish=$PUBLISH"
+            echo "prerelease=$PRE"
+            echo "build_windows=$BUILD_WIN"
+            echo "build_linux=$BUILD_LIN"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release v$VER (tag=$TAG, iss=$ISS_VER, CUDA_ARCH='$CUDA_ARCH', win=$BUILD_WIN, linux=$BUILD_LIN, publish=$PUBLISH)"
+
   build-windows-release:
     name: Build Windows x64 Installer & Portable Bundle
+    needs: meta
+    if: needs.meta.outputs.build_windows == 'true'
     runs-on: [self-hosted, Windows, X64, modelator-release]
     timeout-minutes: 120
 
@@ -47,40 +124,9 @@ jobs:
         with:
           clean: true
 
-      - name: Resolve version, toolchain paths, and build metadata
-        id: meta
+      - name: Configure Windows toolchain paths
         shell: pwsh
         run: |
-          $nshJson = Get-Content -Raw "desktop/nsh.json" | ConvertFrom-Json
-          $baseVer = $nshJson.version
-          $isTag = "${{ github.ref_type }}" -eq "tag"
-          $cudaArch = "${{ inputs.cuda_arch }}"
-          if ([string]::IsNullOrWhiteSpace($cudaArch)) { $cudaArch = "86 89 120" }
-
-          if ($isTag) {
-            $tag = "${{ github.ref_name }}"
-            $ver = $tag.TrimStart('v')
-            $publish = "true"
-            $pre = if ($ver -match '-') { "true" } else { "false" }
-          } else {
-            $inVer = "${{ inputs.version }}".Trim().TrimStart('v')
-            $ver = if ($inVer) { $inVer } else { $baseVer }
-            $tag = "v$ver"
-            $publish = if ("${{ inputs.publish_release }}" -eq "true") { "true" } else { "false" }
-            $pre = if ("${{ inputs.prerelease }}" -eq "true" -or $ver -match '-') { "true" } else { "false" }
-          }
-
-          $issVer = ($ver -split '-')[0]
-          if ($issVer -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { $issVer = $baseVer }
-
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-          echo "iss_version=$issVer" >> $env:GITHUB_OUTPUT
-          echo "tag=$tag" >> $env:GITHUB_OUTPUT
-          echo "cuda_arch=$cudaArch" >> $env:GITHUB_OUTPUT
-          echo "publish=$publish" >> $env:GITHUB_OUTPUT
-          echo "prerelease=$pre" >> $env:GITHUB_OUTPUT
-
-          # Ensure CUDA_PATH is set
           $cudaPath = $env:CUDA_PATH
           if (-not $cudaPath -or -not (Test-Path "$cudaPath\bin\nvcc.exe")) {
             foreach ($cand in @(
@@ -97,7 +143,6 @@ jobs:
           echo "CUDA_PATH=$cudaPath" >> $env:GITHUB_ENV
           echo "$cudaPath\bin" >> $env:GITHUB_PATH
 
-          # Ensure nsh and Inno Setup are on PATH
           foreach ($dir in @(
             (Join-Path $env:LOCALAPPDATA "nsh\bin"),
             "D:\Tools\InnoSetup6",
@@ -107,7 +152,6 @@ jobs:
             if (Test-Path $dir) { echo $dir >> $env:GITHUB_PATH }
           }
 
-          Write-Host "Building Modelator Desktop v$ver (tag=$tag, iss=$issVer, CUDA_ARCH='$cudaArch', publish=$publish)"
           & "$cudaPath\bin\nvcc.exe" --version
           Get-PSDrive C, D -ErrorAction SilentlyContinue | Select-Object Name, @{N='FreeGB';E={[math]::Round($_.Free/1GB, 2)}}
 
@@ -140,7 +184,7 @@ jobs:
       - name: Build or restore cached Qwen4 engine (modelator.dll + modelator.exe)
         shell: pwsh
         env:
-          CUDA_ARCH: ${{ steps.meta.outputs.cuda_arch }}
+          CUDA_ARCH: ${{ needs.meta.outputs.cuda_arch }}
         run: |
           $nvccVer = (& "$env:CUDA_PATH\bin\nvcc.exe" --version | Out-String).Trim()
           $files = @(Get-Item "build.bat") + @(Get-ChildItem "src" -File | Sort-Object Name)
@@ -173,7 +217,7 @@ jobs:
       - name: Build or restore cached Mistral 5 Nano engine (m5.dll + m5.exe)
         shell: pwsh
         env:
-          CUDA_ARCH: ${{ steps.meta.outputs.cuda_arch }}
+          CUDA_ARCH: ${{ needs.meta.outputs.cuda_arch }}
         run: |
           $nvccVer = (& "$env:CUDA_PATH\bin\nvcc.exe" --version | Out-String).Trim()
           $files = @(Get-Item "build_m5.bat") + @(Get-ChildItem "src\m5" -File | Sort-Object Name)
@@ -214,7 +258,7 @@ jobs:
       - name: Assemble self-contained portable Windows bundle
         shell: cmd
         run: |
-          call build_desktop.bat --release --version ${{ steps.meta.outputs.iss_version }}
+          call build_desktop.bat --release --version ${{ needs.meta.outputs.iss_version }}
           if errorlevel 1 exit /b 1
 
       - name: Verify bundled portable layout and isolated Python runtime
@@ -254,8 +298,8 @@ jobs:
       - name: Build Windows Installer (Inno Setup 6) and Portable ZIP
         shell: pwsh
         run: |
-          $ver = "${{ steps.meta.outputs.version }}"
-          $issVer = "${{ steps.meta.outputs.iss_version }}"
+          $ver = "${{ needs.meta.outputs.version }}"
+          $issVer = "${{ needs.meta.outputs.iss_version }}"
           $bundleDir = Join-Path $PWD "dist\ModelatorDesktop"
           $outDir = Join-Path $PWD "dist\release"
           New-Item -ItemType Directory -Force $outDir | Out-Null
@@ -263,7 +307,6 @@ jobs:
           $setupBase = "Modelator-v$ver-Windows-x64-Setup"
           $zipPath = Join-Path $outDir "Modelator-v$ver-Windows-x64-Portable.zip"
 
-          # 1. Inno Setup Installer (.exe)
           $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $iscc) {
             foreach ($cand in @(
@@ -284,7 +327,6 @@ jobs:
             "desktop\installer\Modelator.iss"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          # 2. Portable ZIP archive
           $7z = Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
           if (-not $7z -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
             $7z = "C:\Program Files\7-Zip\7z.exe"
@@ -298,53 +340,314 @@ jobs:
             Compress-Archive -Path $bundleDir -DestinationPath $zipPath -CompressionLevel Optimal
           }
 
-          # 3. SHA-256 Checksums
-          $files = Get-ChildItem $outDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+          $files = Get-ChildItem $outDir -File | Where-Object { $_.Name -notlike "SHA256SUMS*" } | Sort-Object Name
           $lines = foreach ($f in $files) {
             $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($f.Name)"
           }
-          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Value $lines -Encoding ASCII
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS-windows.txt") -Value $lines -Encoding ASCII
 
           Get-ChildItem $outDir | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB, 2)}}
-          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+          Get-Content (Join-Path $outDir "SHA256SUMS-windows.txt")
 
-      - name: Upload release artifacts to workflow run
+      - name: Upload Windows release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Modelator-v${{ steps.meta.outputs.version }}-Windows-x64
+          name: Modelator-v${{ needs.meta.outputs.version }}-Windows-x64
           path: dist/release/*
           retention-days: 14
           if-no-files-found: error
 
+  build-linux-release:
+    name: Build Linux x64 Portable Bundle (Desktop + Headless Server)
+    needs: meta
+    if: needs.meta.outputs.build_linux == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          clean: true
+
+      - name: Install Linux GTK 4 & C/C++ build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libgtk-4-dev \
+            libclang-dev \
+            xz-utils \
+            curl \
+            ca-certificates
+
+      - name: Cache minimal NVIDIA CUDA 12.9.1 toolkit
+        id: cuda-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/cuda
+          key: linux-cuda-12.9.1-minimal-v1
+
+      - name: Install minimal NVIDIA CUDA 12.9.1 toolkit (nvcc + cudart + cccl)
+        if: steps.cuda-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, tarfile, urllib.request
+          base = "https://developer.download.nvidia.com/compute/cuda/redist/"
+          manifest = json.loads(urllib.request.urlopen(base + "redistrib_12.9.1.json", timeout=30).read())
+          dest = os.path.expanduser("~/cuda")
+          os.makedirs(dest, exist_ok=True)
+          for pkg in ("cuda_nvcc", "cuda_cudart", "cuda_cccl"):
+              info = manifest[pkg]["linux-x86_64"]
+              url = base + info["relative_path"]
+              want = info["sha256"].lower()
+              tar_path = f"/tmp/{pkg}.tar.xz"
+              print(f"Downloading {pkg}: {url}")
+              urllib.request.urlretrieve(url, tar_path)
+              got = hashlib.sha256(open(tar_path, "rb").read()).hexdigest().lower()
+              assert got == want, f"SHA-256 mismatch for {pkg}: {got} != {want}"
+              with tarfile.open(tar_path, "r:xz") as tf:
+                  for m in tf.getmembers():
+                      parts = m.name.split("/", 1)
+                      if len(parts) < 2 or not parts[1]:
+                          continue
+                      m.name = parts[1]
+                      tf.extract(m, dest, filter="tar")
+              os.remove(tar_path)
+          lib64 = os.path.join(dest, "lib64")
+          if not os.path.exists(lib64) and os.path.isdir(os.path.join(dest, "lib")):
+              os.symlink("lib", lib64)
+          PY
+
+      - name: Configure CUDA environment
+        run: |
+          echo "CUDA_PATH=$HOME/cuda" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$HOME/.cache/modelator-linux-target" >> "$GITHUB_ENV"
+          echo "$HOME/cuda/bin" >> "$GITHUB_PATH"
+          "$HOME/cuda/bin/nvcc" --version
+
+      - name: Cache Qwen4 Linux CUDA engine
+        id: qwen4-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/libmodelator.so
+            build/modelator
+          key: linux-cuda129-qwen4-${{ needs.meta.outputs.cuda_arch }}-${{ hashFiles('build.sh', 'src/*.cu', 'src/*.cpp', 'src/*.h') }}
+
+      - name: Build Qwen4 Linux CUDA engine
+        if: steps.qwen4-cache.outputs.cache-hit != 'true'
+        env:
+          CUDA_ARCH: ${{ needs.meta.outputs.cuda_arch }}
+        run: |
+          chmod +x build.sh
+          ./build.sh
+          rm -rf build/obj_linux
+          ls -lh build/libmodelator.so build/modelator
+
+      - name: Cache Mistral 5 Nano Linux CUDA engine
+        id: m5-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            build_m5/libm5.so
+            build_m5/m5
+          key: linux-cuda129-m5-${{ needs.meta.outputs.cuda_arch }}-${{ hashFiles('build_m5.sh', 'src/m5/*') }}
+
+      - name: Build Mistral 5 Nano Linux CUDA engine
+        if: steps.m5-cache.outputs.cache-hit != 'true'
+        env:
+          CUDA_ARCH: ${{ needs.meta.outputs.cuda_arch }}
+        run: |
+          chmod +x build_m5.sh
+          ./build_m5.sh
+          rm -rf build_m5/obj_linux
+          ls -lh build_m5/libm5.so build_m5/m5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup uv (standalone Python packager)
+        uses: astral-sh/setup-uv@v5
+
+      - name: Cache Rust / Cargo and standalone Python artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cache/modelator-linux-target
+            ~/.cache/modelator-standalone-py
+          key: linux-rust-nsh-${{ hashFiles('desktop/nsh.json', 'desktop/ext/modelator-native/Cargo.toml', 'desktop/ext/modelator-native/src/lib.rs') }}
+          restore-keys: |
+            linux-rust-nsh-
+
+      - name: Install Native Shell (nsh) CLI
+        run: |
+          curl -fsSL https://nsh.dev/install.sh | sh
+          echo "$HOME/.nsh/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.nsh/bin:$HOME/.local/bin:$PATH"
+          nsh --version
+
+      - name: Type-check desktop app (Rust + TypeScript 7)
+        run: |
+          cd desktop
+          nsh check
+
+      - name: Build self-contained Linux x64 portable bundle
+        run: |
+          chmod +x build_desktop.sh
+          ./build_desktop.sh --release --version "${{ needs.meta.outputs.version }}"
+
+      - name: Verify extracted Linux portable bundle (Desktop + Headless Server)
+        run: |
+          set -euo pipefail
+          VER="${{ needs.meta.outputs.version }}"
+          ARCHIVE="dist/release/Modelator-v${VER}-Linux-x64-Portable.tar.gz"
+          test -f "$ARCHIVE"
+
+          rm -rf /tmp/verify_linux
+          mkdir -p /tmp/verify_linux
+          tar -xzf "$ARCHIVE" -C /tmp/verify_linux
+          ROOT="/tmp/verify_linux/Modelator-Linux"
+
+          for rel in \
+            Modelator \
+            modelator-server \
+            install.sh \
+            README-Linux.txt \
+            nsh/bundle.nshc \
+            nsh/icon.svg \
+            build/libmodelator.so \
+            build/modelator \
+            build_m5/libm5.so \
+            build_m5/m5 \
+            data/m5_hot_counts.bin \
+            data/m5_draft_vocab.bin \
+            runtime/python/bin/python3 \
+            server/ui_server.py \
+            server/serve.py \
+            server/serve_m5.py \
+            server/hf_download.py \
+            server/settings.py; do
+            test -e "$ROOT/$rel" || { echo "Missing required bundle file: $rel"; exit 1; }
+          done
+
+          if [ -e "$ROOT/modelator.json" ]; then
+            echo "Unexpected local modelator.json found inside Linux release bundle!"
+            exit 1
+          fi
+
+          echo "--- Check shared library links of Modelator binary ---"
+          if ldd "$ROOT/Modelator" | grep -q "not found"; then
+            ldd "$ROOT/Modelator"
+            echo "Missing shared library dependency in Modelator binary!"
+            exit 1
+          fi
+
+          echo "--- Isolated env -i smoke test of modelator-server ---"
+          env -i PATH=/usr/bin:/bin HOME=/tmp/verify_linux LANG=C.UTF-8 \
+            MODELATOR_FAKE_ENGINES=1 \
+            "$ROOT/modelator-server" --port 18096 --no-load >/tmp/verify_srv.log 2>&1 &
+          SRV_PID=$!
+          trap 'kill "$SRV_PID" 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:18096/api/overview >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.25
+          done
+          curl -fsS http://127.0.0.1:18096/api/overview | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'deployments' in d; print('LINUX_PORTABLE_SERVER_OK')"
+          kill -TERM "$SRV_PID"
+          wait "$SRV_PID" || true
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Modelator-v${{ needs.meta.outputs.version }}-Linux-x64
+          path: dist/release/*
+          retention-days: 14
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [meta, build-windows-release, build-linux-release]
+    if: >-
+      always() &&
+      needs.meta.outputs.publish == 'true' &&
+      (needs.build-windows-release.result == 'success' || needs.build-linux-release.result == 'success') &&
+      needs.build-windows-release.result != 'failure' &&
+      needs.build-linux-release.result != 'failure'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Modelator-v*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Merge SHA-256 checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS.txt
+          rm -f SHA256SUMS-*.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
       - name: Publish GitHub Release
-        if: steps.meta.outputs.publish == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Modelator ${{ steps.meta.outputs.tag }} (Windows x64)
-          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: Modelator ${{ needs.meta.outputs.tag }}
+          prerelease: ${{ needs.meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
-          files: |
-            dist/release/Modelator-v${{ steps.meta.outputs.version }}-Windows-x64-Setup.exe
-            dist/release/Modelator-v${{ steps.meta.outputs.version }}-Windows-x64-Portable.zip
-            dist/release/SHA256SUMS.txt
+          files: release-assets/*
           body: |
-            ## Modelator Desktop ${{ steps.meta.outputs.tag }} (Windows x64)
+            ## Modelator ${{ needs.meta.outputs.tag }} (Windows & Linux x64)
 
-            Self-contained native Windows desktop app (built with [Native Shell (`nsh`)](https://nsh.dev)) bundling the local OpenAI-compatible inference server, both CUDA engines (**Mistral 5 Nano 95B-A7B** and **Qwen4-35B-A3B**), and an isolated Python runtime — no Python or CUDA Toolkit installation required.
+            Self-contained native desktop app (built with [Native Shell (`nsh`)](https://nsh.dev)) and local OpenAI-compatible inference server bundling both CUDA engines (**Mistral 5 Nano 95B-A7B** and **Qwen4-35B-A3B**) and an isolated Python 3.12 runtime — **no Python or CUDA Toolkit installation required**.
 
             ### Downloads
-            - **`Modelator-v${{ steps.meta.outputs.version }}-Windows-x64-Setup.exe`** — Recommended Windows installer (installs per-user by default with Start Menu & Desktop shortcuts and clean uninstaller).
-            - **`Modelator-v${{ steps.meta.outputs.version }}-Windows-x64-Portable.zip`** — Extract anywhere and launch `ModelatorDesktop\Modelator.exe`.
-            - **`SHA256SUMS.txt`** — SHA-256 verification checksums.
+            - **Windows x64**
+              - **`Modelator-v${{ needs.meta.outputs.version }}-Windows-x64-Setup.exe`** — Recommended Windows installer (per-user install, Start Menu & Desktop shortcuts, clean uninstaller).
+              - **`Modelator-v${{ needs.meta.outputs.version }}-Windows-x64-Portable.zip`** — Extract anywhere and launch `ModelatorDesktop\Modelator.exe`.
+            - **Linux x64**
+              - **`Modelator-v${{ needs.meta.outputs.version }}-Linux-x64-Portable.tar.gz`** — Self-contained portable archive containing both the native GTK 4 desktop app (`./Modelator`) and the headless Web/API server (`./modelator-server`), plus an optional one-command installer (`./install.sh`).
+            - **`SHA256SUMS.txt`** — SHA-256 verification checksums for all artifacts.
+
+            ### Quick Start (Linux)
+            ```bash
+            tar -xzf Modelator-v${{ needs.meta.outputs.version }}-Linux-x64-Portable.tar.gz
+            cd Modelator-Linux
+
+            # Option A: Launch the native desktop app immediately
+            ./Modelator
+
+            # Option B: Install to your application menu & ~/.local/bin (recommended)
+            ./install.sh
+
+            # Option C: Run headless on a GPU server / SSH / WSL2 (no desktop GUI required)
+            ./modelator-server --host 0.0.0.0 --port 8093
+            ```
 
             ### First Launch
-            1. Open **Modelator** — the bundled inference server starts automatically in the background (and shuts down cleanly when you close the app).
-            2. Go to **Models & Downloads** to either download **Mistral 5 Nano** or **Qwen4-35B-A3B** directly from Hugging Face (resumable), or click **Scan Existing Folder…** to point at local model files.
-            3. Click **Load** in the sidebar to start chatting or call the local OpenAI API at `http://127.0.0.1:8092/v1`.
+            1. Open **Modelator** (or visit `http://127.0.0.1:8093` in server mode) — the bundled inference server starts automatically in the background.
+            2. Go to **Models** to download **Mistral 5 Nano** or **Qwen4-35B-A3B** directly from Hugging Face (resumable), or scan an existing local model folder.
+            3. Launch a deployment to chat in the Playground or call the local OpenAI-compatible API at `http://127.0.0.1:8092/v1`.
 
             ### Hardware & Driver Requirements
-            - **OS:** Windows 10 / 11 (x64)
-            - **GPUs:** NVIDIA RTX 30xx / 40xx / 50xx (compiled for CUDA `sm`: `${{ steps.meta.outputs.cuda_arch }}`, requires recent NVIDIA driver supporting CUDA 13+; ~22 GB combined VRAM recommended)
+            - **Windows:** Windows 10 / 11 (x64)
+            - **Linux:** x86_64 with glibc 2.39+ (Ubuntu 24.04+, Fedora 40+, Debian 13+, Arch, Linux Mint 22+, WSL2); GTK 4.14+ for `./Modelator` GUI (headless `./modelator-server` needs no GUI libraries)
+            - **GPUs:** NVIDIA RTX 30xx / 40xx / 50xx (compiled for CUDA `sm`: `${{ needs.meta.outputs.cuda_arch }}`; requires a recent NVIDIA driver; ~22 GB combined VRAM recommended)
             - **RAM:** 32 GB+ for Qwen4-35B-A3B, 64 GB recommended for Mistral 5 Nano

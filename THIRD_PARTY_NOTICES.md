@@ -48,3 +48,14 @@ SOFTWARE.
 
 The model files are not part of this repository. Qwen4-35B-A3B and its GGUF conversions are distributed under their
 own licenses; check them before use.
+
+## Fonts in the web UI
+
+The web UI (`server/ui/fonts/`) bundles two typefaces, unmodified, under the SIL Open Font License, Version 1.1.
+The full licence texts are next to the font files.
+
+- **Inter** 4.1 (`InterVariable.woff2`, `InterVariable-Italic.woff2`): Copyright (c) 2016 The Inter Project
+  Authors (https://github.com/rsms/inter). Licence: `server/ui/fonts/Inter-OFL.txt`.
+- **JetBrains Mono** 2.304 (`JetBrainsMono-Regular.woff2`, `JetBrainsMono-Medium.woff2`): Copyright 2020 The
+  JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono). Licence:
+  `server/ui/fonts/JetBrainsMono-OFL.txt`.

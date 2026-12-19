@@ -1,597 +1,979 @@
-import { cleanup, computed, mount, setColorScheme, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
-import { Application, Window } from "nsh/desktop";
+import { cleanup, computed, Image, keymap, mount, signal, Text, View } from "nsh";
+import type { ImageAsset } from "nsh";
+import { Button, Tooltip } from "nsh/base";
+import { Application, Window, windowState } from "nsh/desktop";
 import { ServerHost } from "modelator-native";
-import { ApiClient, ModelsCatalog, SchemaResp, StatsResp, UiState } from "./src/api";
-import { ActionButton, MetricBar, Pill } from "./src/components/Ui";
-import { C, FONT_MONO, FONT_SANS, fmtMbToGb } from "./src/theme";
-import { ChatView } from "./src/views/ChatView";
-import { DiagnosticsView } from "./src/views/DiagnosticsView";
+import overviewIcon from "./assets/icons/overview.svg";
+import deploymentsIcon from "./assets/icons/deployments.svg";
+import sessionsIcon from "./assets/icons/sessions.svg";
+import playgroundIcon from "./assets/icons/playground.svg";
+import modelsIcon from "./assets/icons/models.svg";
+import settingsIcon from "./assets/icons/settings.svg";
+import systemIcon from "./assets/icons/system.svg";
+import sunIcon from "./assets/icons/sun.svg";
+import moonIcon from "./assets/icons/moon.svg";
+import appIcon from "./assets/icon.svg";
+import sidebarIcon from "./assets/icons/sidebar.svg";
+import arrowLeftIcon from "./assets/icons/arrow-left.svg";
+import arrowRightIcon from "./assets/icons/arrow-right.svg";
+import searchIcon from "./assets/icons/search.svg";
+import plusIcon from "./assets/icons/plus.svg";
+import winMinIcon from "./assets/icons/win-min.svg";
+import winMaxIcon from "./assets/icons/win-max.svg";
+import winRestoreIcon from "./assets/icons/win-restore.svg";
+import winCloseIcon from "./assets/icons/win-close.svg";
+import { ApiClient, OverviewResp, SchemaResp, SessionsResp } from "./src/api";
+import {
+  ConflictModal,
+  recordTpsHistory,
+  showToast,
+  startDeploymentAction,
+  stopDeploymentAction,
+  ToastHost,
+} from "./src/components/Shared";
+import { CommandPalette, PaletteItem } from "./src/components/CommandPalette";
+import { Banner, Btn, Dot, MeterBar, MeterSegment, PageEnter, TITLEBAR_H } from "./src/components/Ui";
+import {
+  depColor,
+  depStateInfo,
+  fmtGbNum,
+  fmtNum,
+  FONT_MONO,
+  FONT_SANS,
+  mixHex,
+  MOTION,
+  P,
+  RADIUS,
+  setThemeMode,
+  shortGpu,
+  TABULAR,
+  themeMode,
+} from "./src/theme";
+import { DeploymentDetailView, DetailTab } from "./src/views/DeploymentDetailView";
+import { DeploymentsView } from "./src/views/DeploymentsView";
 import { ModelsView } from "./src/views/ModelsView";
-import { SettingsView } from "./src/views/SettingsView";
-import { TelemetryView } from "./src/views/TelemetryView";
+import { NewDeploymentView } from "./src/views/NewDeploymentView";
+import { OverviewView } from "./src/views/OverviewView";
+import { PlaygroundView } from "./src/views/PlaygroundView";
+import { SessionsView } from "./src/views/SessionsView";
+import { SettingsTab, SettingsView } from "./src/views/SettingsView";
+import { SystemView } from "./src/views/SystemView";
 
-type NavPage = "chat" | "models" | "settings" | "telemetry" | "diagnostics";
+type PageId =
+  | "overview"
+  | "deployments"
+  | "deployment"
+  | "new"
+  | "sessions"
+  | "playground"
+  | "models"
+  | "settings"
+  | "system";
 
-const NAV_ITEMS: { id: NavPage; label: string; glyph: string }[] = [
-  { id: "chat", label: "Chat", glyph: "▸" },
-  { id: "models", label: "Models & Downloads", glyph: "⬇" },
-  { id: "settings", label: "Engine Settings", glyph: "⚙" },
-  { id: "telemetry", label: "Live Telemetry", glyph: "◈" },
-  { id: "diagnostics", label: "Diagnostics & Logs", glyph: "⌘" },
-];
+function startHostOnce(): { ok: boolean; url: string; error: string } {
+  try {
+    // 0 = the host's default port (8093, or MODELATOR_UI_PORT for a dev/demo server).
+    const raw = ServerHost.startBundledServer(0);
+    const res = JSON.parse(raw || "{}");
+    if (res.ok && res.url) {
+      return { ok: true, url: res.url, error: "" };
+    }
+    return {
+      ok: false,
+      url: "http://127.0.0.1:8093",
+      error: res.error || "Failed to start bundled Modelator server.",
+    };
+  } catch (e: any) {
+    return { ok: false, url: "http://127.0.0.1:8093", error: String(e?.message || e) };
+  }
+}
 
 export function ModelatorApp() {
-  function startHostOnce(): { ok: boolean; url: string; bundled: boolean; error: string } {
-    try {
-      const raw = ServerHost.startBundledServer(8093);
-      const res = JSON.parse(raw || "{}");
-      if (res.ok && res.url) {
-        return { ok: true, url: res.url, bundled: Boolean(res.bundled), error: "" };
-      }
-      return { ok: false, url: "http://127.0.0.1:8093", bundled: false, error: res.error || "Failed to start bundled Modelator server." };
-    } catch (e: any) {
-      return { ok: false, url: "http://127.0.0.1:8093", bundled: false, error: String(e?.message || e) };
-    }
-  }
-
   const initialHost = startHostOnce();
 
-  const page = signal<NavPage>("chat");
+  const page = signal<PageId>("overview");
+  const detailName = signal("");
+  const detailTab = signal<DetailTab>("overview");
+  const playgroundDep = signal("");
+  const newVariantKey = signal("");
+  const settingsTab = signal<SettingsTab>("keys");
+
   const apiUrl = signal(initialHost.url);
   const api = computed(() => new ApiClient(apiUrl()));
-
-  const hostReady = signal(initialHost.ok);
   const hostError = signal(initialHost.error);
-  const hostBundled = signal(initialHost.bundled);
+  const serverError = signal("");
 
-  const uiState = signal<UiState | null>(null);
-  const catalog = signal<ModelsCatalog | null>(null);
+  const overview = signal<OverviewResp | null>(null);
   const schema = signal<SchemaResp | null>(null);
-  const configValues = signal<Record<string, any>>({});
-  const stats = signal<StatsResp | null>(null);
-  const selectedModel = signal<"qwen4" | "m5">("m5");
-  const actionError = signal("");
-  const copiedApi = signal(false);
-  const switching = signal(false);
+  const sessions = signal<SessionsResp | null>(null);
 
   function bootHost() {
     const res = startHostOnce();
     apiUrl.set(res.url);
-    hostBundled.set(res.bundled);
-    hostReady.set(res.ok);
     hostError.set(res.error);
+    if (res.ok) setTimeout(() => pollTick(), 0);
   }
 
-  async function refreshStatic() {
+  function restartHost() {
+    ServerHost.stopBundledServer();
+    serverError.set("Restarting server…");
+    setTimeout(() => {
+      bootHost();
+      refreshSchema();
+      pollTick();
+    }, 350);
+  }
+
+  async function refreshSchema() {
     try {
-      const client = api();
-      const [sc, cfg, cat] = await Promise.all([
-        client.getSchema(),
-        client.getConfig(),
-        client.getModelsCatalog(),
-      ]);
+      const sc = await api().getSchema();
       schema.set(sc);
-      configValues.set(cfg.values || {});
-      catalog.set(cat);
-      if (cat.active_model === "qwen4" || cat.active_model === "m5") {
-        selectedModel.set(cat.active_model);
-      }
     } catch {
       // Server may still be warming up
     }
   }
 
   let polling = false;
+  let lastSessPoll = 0;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
+
+  function scheduleNextPoll(fast: boolean) {
+    if (disposed) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(() => {
+      pollTick();
+    }, fast ? 1000 : 3000);
+  }
+
   async function pollTick() {
-    if (polling) return;
+    if (disposed || polling) return;
     polling = true;
+    let fast = false;
     try {
-      const client = api();
-      const st = await client.getState();
-      uiState.set(st);
-      if (!hostReady()) hostReady.set(true);
+      const ov = await api().getOverview();
+      overview.set(ov);
+      recordTpsHistory(ov);
+      serverError.set("");
       if (hostError()) hostError.set("");
 
-      // Sync active model if engine is already running
-      if (st.loaded_model && st.engine === "ready" && !switching()) {
-        selectedModel.set(st.loaded_model);
-      }
-
-      // Refresh catalog frequently while on Models page or downloading
-      const curCat = catalog();
-      const hasActiveDl = Object.values(curCat?.downloads ?? {}).some(
-        (d) => d.status === "downloading" || d.status === "preparing",
-      );
-      if (page() === "models" || hasActiveDl || !curCat) {
-        try {
-          catalog.set(await client.getModelsCatalog());
-        } catch {
-          // ignore
-        }
-      }
-
-      // Refresh telemetry stats on Telemetry view
-      if (page() === "telemetry") {
-        try {
-          stats.set(await client.getStats());
-        } catch {
-          // ignore
-        }
-      }
+      const activeBusy = (ov.deployments || []).some((d) => {
+        const s = depStateInfo(d);
+        return s.key === "starting" || s.key === "stopping" || s.key === "live";
+      });
+      fast = activeBusy;
 
       if (!schema()) {
-        refreshStatic();
+        refreshSchema();
       }
-    } catch {
-      // Wait for next poll
+
+      const now = Date.now();
+      if (
+        now - lastSessPoll >= (activeBusy ? 2000 : 5000) ||
+        page() === "sessions" ||
+        page() === "playground"
+      ) {
+        lastSessPoll = now;
+        try {
+          sessions.set(await api().getSessions());
+        } catch {
+          // ignore
+        }
+      }
+    } catch (e: any) {
+      serverError.set(String(e?.message || "Connection refused"));
     } finally {
       polling = false;
+      scheduleNextPoll(fast);
     }
   }
 
-  // Initial fetch & background polling
   setTimeout(() => {
-    refreshStatic();
+    refreshSchema();
     pollTick();
   }, 0);
 
-  const timer = setInterval(pollTick, 1500);
   const unsubQuit = Application.on("quit", () => {
     ServerHost.stopBundledServer();
   });
 
   cleanup(() => {
-    clearInterval(timer);
+    disposed = true;
+    if (pollTimer) clearTimeout(pollTimer);
     unsubQuit();
   });
 
-  async function loadModel(target?: "qwen4" | "m5") {
-    const model = target ?? selectedModel();
-    selectedModel.set(model);
-    actionError.set("");
-    switching.set(true);
-    try {
-      const st = uiState();
-      if (st && (st.engine === "ready" || st.engine === "loading")) {
-        await api().unloadEngine();
-      }
-      await api().saveConfig({ active_model: model });
-      await api().loadEngine(model);
-      await pollTick();
-      await refreshStatic();
-    } catch (e: any) {
-      actionError.set(String(e?.message || e));
-    } finally {
-      switching.set(false);
+  // Navigation with back/forward history (the top bar's arrows, Alt+Left / Alt+Right).
+  type NavEntry = { page: PageId; detail: string };
+  const navHistory = signal<NavEntry[]>([{ page: "overview", detail: "" }]);
+  const navIndex = signal(0);
+  const canBack = computed(() => navIndex() > 0);
+  const canFwd = computed(() => navIndex() < navHistory().length - 1);
+
+  function navigate(p: PageId) {
+    const entry: NavEntry = { page: p, detail: p === "deployment" ? detailName() : "" };
+    const cur = navHistory()[navIndex()];
+    if (!cur || cur.page !== entry.page || cur.detail !== entry.detail) {
+      const next = [...navHistory().slice(0, navIndex() + 1), entry].slice(-50);
+      navHistory.set(next);
+      navIndex.set(next.length - 1);
     }
+    page.set(p);
   }
 
-  async function unloadModel() {
-    actionError.set("");
-    try {
-      await api().unloadEngine();
-      await pollTick();
-    } catch (e: any) {
-      actionError.set(String(e?.message || e));
-    }
+  function goHistory(delta: number) {
+    const i = navIndex() + delta;
+    const entry = navHistory()[i];
+    if (!entry) return;
+    navIndex.set(i);
+    if (entry.page === "deployment") detailName.set(entry.detail);
+    page.set(entry.page);
+    setTimeout(() => pollTick(), 0);
   }
 
-  function restartHost() {
-    ServerHost.stopBundledServer();
-    hostReady.set(false);
-    setTimeout(() => {
-      bootHost();
-      refreshStatic();
-      pollTick();
-    }, 300);
+  function openDeployment(name: string, tab: DetailTab = "overview") {
+    detailName.set(name);
+    detailTab.set(tab);
+    navigate("deployment");
   }
 
-  const engineState = computed(() => uiState()?.engine ?? "stopped");
-  const loadedModel = computed(() => uiState()?.loaded_model ?? null);
-  const selectedReady = computed(() => {
-    const cat = catalog();
-    const item = cat?.models.find((m) => m.id === selectedModel());
-    return item ? item.ready : true;
+  function openPlayground(name: string) {
+    playgroundDep.set(name);
+    navigate("playground");
+  }
+
+  function openNew(variantKey = "") {
+    newVariantKey.set(variantKey);
+    navigate("new");
+  }
+
+  function openSettings(tab: SettingsTab = "keys") {
+    settingsTab.set(tab);
+    navigate("settings");
+  }
+
+  const allDeps = computed(() => overview()?.deployments ?? []);
+  const servingDeps = computed(() => allDeps().filter((d) => depStateInfo(d).running));
+  const servingNames = computed(() => overview()?.serving ?? []);
+  const versionText = computed(() => {
+    const raw = overview()?.version || "1.0.0";
+    return raw.replace(/^modelator\s*/i, "");
   });
-  const anyDownloading = computed(() =>
-    Object.values(catalog()?.downloads ?? {}).some(
-      (d) => d.status === "downloading" || d.status === "preparing",
-    ),
-  );
+  const totalSessions = computed(() => overview()?.totals?.sessions ?? sessions()?.sessions.length ?? 0);
 
-  const openAiUrl = computed(() => `http://127.0.0.1:${uiState()?.port ?? 8092}/v1`);
+  function navActive(id: PageId): boolean {
+    const cur = page();
+    if (id === "deployments") return cur === "deployments" || cur === "deployment" || cur === "new";
+    return cur === id;
+  }
 
-  function copyApiEndpoint() {
-    ServerHost.copyText(openAiUrl());
-    copiedApi.set(true);
-    setTimeout(() => copiedApi.set(false), 1400);
+  function gpuMeterSegments(g: { mem_total_mb: number; mem_used_mb: number; allocations?: { deployment: string; mb: number }[] }): MeterSegment[] {
+    const tot = g.mem_total_mb || 1;
+    const names = servingNames();
+    let allocated = 0;
+    const segs: MeterSegment[] = [];
+    for (const a of g.allocations ?? []) {
+      if (a.mb <= 0) continue;
+      allocated += a.mb;
+      segs.push({ key: a.deployment, pct: (100 * a.mb) / tot, color: depColor(a.deployment, names) });
+    }
+    const other = Math.max(0, (g.mem_used_mb || 0) - allocated);
+    if (other > 0) segs.push({ key: "__other", pct: (100 * other) / tot, color: P()["fg-3"] });
+    return segs;
+  }
+
+  /** System memory split by deployment (same colours as the GPU bars), the rest as "other apps". */
+  function ramMeterSegments(): MeterSegment[] {
+    const r = overview()?.ram;
+    if (!r || !r.total_mb) return [];
+    const tot = r.total_mb;
+    const names = servingNames();
+    let allocated = 0;
+    const segs: MeterSegment[] = [];
+    for (const a of r.allocations ?? []) {
+      if (a.mb <= 0) continue;
+      allocated += a.mb;
+      segs.push({ key: a.deployment, pct: (100 * a.mb) / tot, color: depColor(a.deployment, names) });
+    }
+    const other = Math.max(0, tot - r.free_mb - allocated);
+    if (other > 0) segs.push({ key: "__other", pct: (100 * other) / tot, color: P()["fg-3"] });
+    return segs;
+  }
+
+  // One chrome surface: a top bar merged with the sidebar; pages float in an inset, rounded canvas.
+  const CANVAS_INSET = 8;
+  const SIDEBAR_W = 240;
+  const SIDEBAR_RAIL_W = 60;
+  const TOP_CLUSTER_W = 180;
+
+  const sidebarCollapsed = signal(false);
+  const paletteOpen = signal(false);
+  const sidebarW = computed(() => (sidebarCollapsed() ? SIDEBAR_RAIL_W : SIDEBAR_W));
+
+  const serverOnline = computed(() => !serverError() && !hostError() && overview() != null);
+  const serverPort = computed(() => overview()?.endpoint?.port ?? 8092);
+  const hoverChrome = () => mixHex(P()["seg-active"], P()["bg-side"], 0.45);
+
+  const PAGE_LABEL: Record<PageId, string> = {
+    overview: "Overview",
+    deployments: "Deployments",
+    deployment: "Deployments",
+    new: "Deployments",
+    sessions: "Sessions",
+    playground: "Playground",
+    models: "Models",
+    settings: "Settings",
+    system: "System",
+  };
+
+  const crumbs = computed<{ label: string; to?: PageId; mono?: boolean }[]>(() => {
+    const p = page();
+    if (p === "deployment") return [{ label: "Deployments", to: "deployments" }, { label: detailName(), mono: true }];
+    if (p === "new") return [{ label: "Deployments", to: "deployments" }, { label: "New deployment" }];
+    return [{ label: "Modelator", to: p === "overview" ? undefined : "overview" }, { label: PAGE_LABEL[p] }];
+  });
+
+  // App-wide shortcuts (bound while the shell is mounted).
+  keymap.bind({
+    "mod+k": () => paletteOpen.set(!paletteOpen()),
+    "mod+b": () => sidebarCollapsed.set(!sidebarCollapsed()),
+    "alt+left": () => goHistory(-1),
+    "alt+right": () => goHistory(1),
+  });
+
+  const paletteItems = computed<PaletteItem[]>(() => {
+    const items: PaletteItem[] = [];
+    const pages: [PageId, string][] = [
+      ["overview", "Overview"],
+      ["deployments", "Deployments"],
+      ["sessions", "Sessions"],
+      ["playground", "Playground"],
+      ["models", "Models"],
+      ["settings", "Settings"],
+      ["system", "System"],
+    ];
+    for (const [id, label] of pages) items.push({ id: `page:${id}`, label, group: "Go to", keywords: ["page", "open"], hint: "Page" });
+    for (const d of allDeps()) {
+      const s = depStateInfo(d);
+      items.push({ id: `open:${d.name}`, label: d.name, group: "Deployments", keywords: [d.model_label || d.model], hint: s.label });
+      if (s.running && s.key !== "starting" && s.key !== "stopping") {
+        items.push({ id: `chat:${d.name}`, label: `Chat with ${d.name}`, group: "Deployments", keywords: ["playground"], hint: "Playground" });
+        items.push({ id: `stop:${d.name}`, label: `Stop ${d.name}`, group: "Deployments", hint: "Action" });
+      } else if (!s.running && d.installed) {
+        items.push({ id: `start:${d.name}`, label: `Start ${d.name}`, group: "Deployments", keywords: ["run", "serve"], hint: "Action" });
+      }
+    }
+    items.push({ id: "act:new", label: "New deployment", group: "Actions", keywords: ["create", "add"], hint: "Action" });
+    items.push({ id: "act:copy-url", label: "Copy endpoint URL", group: "Actions", keywords: ["base url", "api"], hint: "Action" });
+    items.push({
+      id: "act:theme",
+      label: themeMode() === "dark" ? "Switch to light theme" : "Switch to dark theme",
+      group: "Actions",
+      keywords: ["theme", "appearance", "dark", "light"],
+      hint: "Appearance",
+    });
+    items.push({ id: "act:sidebar", label: sidebarCollapsed() ? "Expand sidebar" : "Collapse sidebar", group: "Actions", hint: "Ctrl+B" });
+    return items;
+  });
+
+  function runPalette(id: string) {
+    paletteOpen.set(false);
+    const [kind, arg] = [id.slice(0, id.indexOf(":")), id.slice(id.indexOf(":") + 1)];
+    if (kind === "page") {
+      if (arg === "settings") openSettings("keys");
+      else navigate(arg as PageId);
+    } else if (kind === "open") openDeployment(arg);
+    else if (kind === "chat") openPlayground(arg);
+    else if (kind === "start") startDeploymentAction(api(), arg, false, () => pollTick());
+    else if (kind === "stop") stopDeploymentAction(api(), arg, () => pollTick());
+    else if (id === "act:new") openNew();
+    else if (id === "act:copy-url") {
+      const ep = overview()?.endpoint;
+      const url = ep?.urls?.[0]?.url || ep?.url || `http://127.0.0.1:${serverPort()}/v1`;
+      ServerHost.copyText(url);
+      showToast("Copied endpoint URL");
+    } else if (id === "act:theme") setThemeMode(themeMode() === "dark" ? "light" : "dark");
+    else if (id === "act:sidebar") sidebarCollapsed.set(!sidebarCollapsed());
+    setTimeout(() => pollTick(), 0);
+  }
+
+  function ChromeTip(tip: { text: string }) {
+    return (
+      <Tooltip
+        placement="bottom"
+        offset={6}
+        style={{
+          paddingHorizontal: 8,
+          paddingVertical: 4,
+          borderRadius: RADIUS.sm,
+          backgroundColor: P()["surface-3"],
+          borderWidth: 1,
+          borderColor: P()["line-strong"],
+          boxShadow: P()["shadow-pop"],
+        }}
+      >
+        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P().fg }}>{tip.text}</Text>
+      </Tooltip>
+    );
+  }
+
+  /** Compact caption button drawn by the app; the platform hit-tests it as the real one (snap layouts on maximize). */
+  function WindowControlBtn(ctl: { control: "minimize" | "maximize" | "close"; icon: ImageAsset; label: string }) {
+    const hovered = signal(false);
+    const isClose = ctl.control === "close";
+    return (
+      <View
+        desktop={{ windowControl: ctl.control }}
+        accessibilityLabel={ctl.label}
+        tooltip={<ChromeTip text={ctl.label} />}
+        onMouseEnter={() => hovered.set(true)}
+        onMouseLeave={() => hovered.set(false)}
+        style={{
+          width: 28,
+          height: 26,
+          borderRadius: RADIUS.sm,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: hovered() ? (isClose ? "#C42B1C" : hoverChrome()) : "transparent",
+          transitionProperty: "colors",
+          transitionDuration: MOTION.dur_ms,
+        }}
+      >
+        <Image
+          src={ctl.icon}
+          style={{ width: 14, height: 14, tintColor: hovered() && isClose ? "#FFFFFF" : P()["fg-2"] }}
+        />
+      </View>
+    );
+  }
+
+  function ChromeIconBtn(btn: { icon: ImageAsset; label: string; onPress: () => void; disabled?: boolean; active?: boolean }) {
+    return (
+      <Button
+        accessibilityLabel={btn.label}
+        tooltip={<ChromeTip text={btn.label} />}
+        disabled={btn.disabled}
+        onPress={() => btn.onPress()}
+        hoverStyle={{ backgroundColor: hoverChrome() }}
+        activeStyle={{ opacity: 0.8 }}
+        style={{
+          width: 28,
+          height: 26,
+          borderRadius: RADIUS.sm,
+          alignItems: "center",
+          justifyContent: "center",
+          backgroundColor: btn.active ? hoverChrome() : "transparent",
+          opacity: btn.disabled ? 0.35 : 1,
+          transitionProperty: "colors, opacity",
+          transitionDuration: MOTION.dur_ms,
+        }}
+      >
+        <Image src={btn.icon} style={{ width: 14, height: 14, tintColor: P()["fg-2"] }} />
+      </Button>
+    );
+  }
+
+  function NavBtn(navProps: { id: PageId; label: string; icon: ImageAsset; count?: number }) {
+    const active = () => navActive(navProps.id);
+    return (
+      <Button
+        accessibilityLabel={navProps.label}
+        onPress={() => {
+          if (navProps.id === "settings") openSettings(settingsTab());
+          else navigate(navProps.id);
+          setTimeout(() => pollTick(), 0);
+        }}
+        hoverStyle={{ backgroundColor: active() ? P()["seg-active"] : hoverChrome() }}
+        activeStyle={{ opacity: 0.85 }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: sidebarCollapsed() ? "center" : "space-between",
+          height: 34,
+          paddingHorizontal: sidebarCollapsed() ? 0 : 10,
+          borderRadius: RADIUS.md,
+          borderWidth: 1,
+          borderColor: active() ? P().line : "transparent",
+          backgroundColor: active() ? P()["seg-active"] : "transparent",
+          boxShadow: active() ? P()["shadow-card"] : undefined,
+          transitionProperty: "colors",
+          transitionDuration: MOTION.dur_ms,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, minWidth: 0, flexShrink: 1 }}>
+          <Image
+            src={navProps.icon}
+            style={{ width: 16, height: 16, tintColor: active() ? P().accent : P()["fg-3"], flexShrink: 0 }}
+          />
+          <If when={!sidebarCollapsed()}>
+            <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 500, letterSpacing: -0.05, color: active() ? P().fg : P()["fg-2"] }}>
+              {navProps.label}
+            </Text>
+          </If>
+        </View>
+        <If when={!sidebarCollapsed() && navProps.count != null && navProps.count > 0}>
+          <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: active() ? P()["fg-2"] : P()["fg-3"], fontVariant: TABULAR }}>
+            {String(navProps.count ?? 0)}
+          </Text>
+        </If>
+      </Button>
+    );
+  }
+
+  function NavGroupLabel(labelProps: { text: string }) {
+    return (
+      <If
+        when={!sidebarCollapsed()}
+        else={<View style={{ height: 1, marginHorizontal: 12, marginVertical: 8, backgroundColor: P().line }} />}
+      >
+        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"], paddingHorizontal: 11, paddingTop: 4, paddingBottom: 6 }}>
+          {labelProps.text}
+        </Text>
+      </If>
+    );
   }
 
   return (
-    <View style={{ flex: 1, flexDirection: "row", backgroundColor: C.bg }}>
-      {/* Persistent Dark Sidebar */}
+    <View style={{ flex: 1, backgroundColor: P()["bg-side"] }}>
+      {/* Top bar: window chrome merged with the sidebar (drag handle, history, search, breadcrumb, status) */}
       <View
-        style={{
-          width: 268,
-          backgroundColor: C.bgSide,
-          borderRightWidth: 1,
-          borderColor: C.border,
-          padding: 16,
-          justifyContent: "space-between",
-          gap: 14,
-        }}
+        desktop={{ windowDrag: true }}
+        style={{ height: TITLEBAR_H, flexDirection: "row", alignItems: "center", flexShrink: 0 }}
       >
-        <View style={{ gap: 16 }}>
-          {/* Brand Header */}
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 9 }}>
-              <View
-                style={{
-                  width: 28,
-                  height: 28,
-                  borderRadius: 8,
-                  backgroundColor: C.mintBg,
-                  borderWidth: 1,
-                  borderColor: C.borderMint,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <Text style={{ fontFamily: FONT_MONO, fontSize: 14, fontWeight: 700, color: C.mint }}>M</Text>
-              </View>
-              <View>
-                <Text style={{ fontFamily: FONT_MONO, fontSize: 14, fontWeight: 700, letterSpacing: 1.4, color: C.text }}>
-                  MODELATOR
-                </Text>
-                <Text style={{ fontFamily: FONT_MONO, fontSize: 10, color: C.textMuted }}>
-                  {hostBundled() ? "PORTABLE DESKTOP" : "LOCAL INFERENCE"}
-                </Text>
-              </View>
-            </View>
-            <Pill
-              label={engineState() === "ready" ? "LIVE" : engineState() === "loading" ? "LOAD" : "IDLE"}
-              tone={engineState() === "ready" ? "mint" : engineState() === "loading" ? "blue" : "muted"}
-              dot={true}
-            />
-          </View>
-
-          {/* Navigation */}
-          <View style={{ gap: 4 }}>
-            <Each of={NAV_ITEMS} key={(n) => n.id}>
-              {(item) => {
-                const active = () => page() === item().id;
-                return (
-                  <Button
-                    onPress={() => {
-                      const next = item().id;
-                      page.set(next);
-                      if (next === "telemetry" || next === "models") {
-                        setTimeout(() => pollTick(), 0);
-                      }
-                    }}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingHorizontal: 11,
-                      paddingVertical: 9,
-                      borderRadius: 9,
-                      backgroundColor: active() ? C.bgCard2 : "transparent",
-                      borderWidth: 1,
-                      borderColor: active() ? C.borderMint : "transparent",
-                    }}
-                  >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 9 }}>
-                      <Text
-                        style={{
-                          fontFamily: FONT_MONO,
-                          fontSize: 12.5,
-                          color: active() ? C.mint : C.textMuted,
-                        }}
-                      >
-                        {item().glyph}
-                      </Text>
-                      <Text
-                        style={{
-                          fontFamily: FONT_SANS,
-                          fontSize: 13.5,
-                          fontWeight: active() ? 700 : 500,
-                          color: active() ? C.text : C.textSub,
-                        }}
-                      >
-                        {item().label}
-                      </Text>
-                    </View>
-                    <If when={item().id === "models" && anyDownloading()}>
-                      <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: C.blue }} />
-                    </If>
-                  </Button>
-                );
-              }}
-            </Each>
-          </View>
-
-          {/* Active Model Switcher & Engine Control */}
-          <View
-            style={{
-              backgroundColor: C.bgCard,
-              borderRadius: 11,
-              borderWidth: 1,
-              borderColor: C.border,
-              padding: 12,
-              gap: 10,
-            }}
-          >
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, letterSpacing: 1.2, color: C.textMuted }}>
-                ENGINE &amp; MODEL
-              </Text>
-              <If when={uiState()?.loaded_s != null && engineState() === "ready"}>
-                <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, color: C.textMuted }}>
-                  {`${uiState()!.loaded_s!.toFixed(1)}s`}
-                </Text>
-              </If>
-            </View>
-
-            {/* Segmented switcher */}
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              <Each
-                of={[
-                  { id: "m5" as const, label: "Mistral 5", sub: "95B-A7B" },
-                  { id: "qwen4" as const, label: "Qwen4", sub: "35B-A3B" },
-                ]}
-                key={(m) => m.id}
-              >
-                {(opt) => {
-                  const sel = () => selectedModel() === opt().id;
-                  const loaded = () => engineState() === "ready" && loadedModel() === opt().id;
-                  return (
-                    <Button
-                      onPress={() => selectedModel.set(opt().id)}
-                      style={{
-                        flex: 1,
-                        paddingVertical: 7,
-                        paddingHorizontal: 8,
-                        borderRadius: 8,
-                        backgroundColor: sel() ? C.mintBg : C.bgInput,
-                        borderWidth: 1,
-                        borderColor: sel() ? C.borderMint : C.border,
-                        alignItems: "center",
-                        gap: 2,
-                      }}
-                    >
-                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, fontWeight: 700, color: sel() ? C.mint : C.text }}>
-                        {opt().label}
-                      </Text>
-                      <Text style={{ fontFamily: FONT_MONO, fontSize: 10, color: loaded() ? C.green : C.textMuted }}>
-                        {loaded() ? "● ACTIVE" : opt().sub}
-                      </Text>
-                    </Button>
-                  );
-                }}
-              </Each>
-            </View>
-
-            {/* Load / Switch / Unload Buttons */}
-            <View style={{ flexDirection: "row", gap: 6 }}>
-              <If
-                when={engineState() === "ready" && loadedModel() === selectedModel()}
-                else={
-                  <View style={{ flex: 1 }}>
-                    <ActionButton
-                      label={
-                        engineState() === "loading" || switching()
-                          ? "Loading…"
-                          : engineState() === "ready"
-                          ? `Switch to ${selectedModel() === "m5" ? "M5" : "Qwen4"}`
-                          : `Load ${selectedModel() === "m5" ? "Mistral 5" : "Qwen4"}`
-                      }
-                      variant="primary"
-                      compact={true}
-                      disabled={engineState() === "loading" || switching() || !selectedReady()}
-                      onPress={() => loadModel(selectedModel())}
-                    />
-                  </View>
-                }
-              >
-                <View style={{ flex: 1 }}>
-                  <ActionButton
-                    label="Unload GPU"
-                    variant="danger"
-                    compact={true}
-                    onPress={unloadModel}
-                  />
-                </View>
-              </If>
-              <If when={engineState() === "loading"}>
-                <ActionButton label="Stop" variant="danger" compact={true} onPress={unloadModel} />
-              </If>
-            </View>
-
-            <If when={!selectedReady()}>
-              <Button onPress={() => page.set("models")} style={{ paddingVertical: 2 }}>
-                <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, color: C.amber }}>
-                  Files missing → Download or locate in Models
-                </Text>
-              </Button>
-            </If>
-
-            <If when={Boolean(actionError())}>
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, color: C.red, numberOfLines: 3 }}>
-                {actionError()}
-              </Text>
-            </If>
-
-            {/* Local OpenAI API Pill */}
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                paddingHorizontal: 9,
-                paddingVertical: 6,
-                borderRadius: 7,
-                backgroundColor: C.bgInput,
-                borderWidth: 1,
-                borderColor: C.border,
-              }}
-            >
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, color: C.textSub, numberOfLines: 1 }}>
-                {openAiUrl().replace("http://", "")}
-              </Text>
-              <Button onPress={copyApiEndpoint}>
-                <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, fontWeight: 700, color: C.mint }}>
-                  {copiedApi() ? "COPIED" : "COPY"}
-                </Text>
-              </Button>
-            </View>
-          </View>
-        </View>
-
-        {/* Bottom Live Hardware Monitor */}
         <View
           style={{
-            backgroundColor: C.bgCard,
-            borderRadius: 11,
-            borderWidth: 1,
-            borderColor: C.border,
-            padding: 12,
-            gap: 10,
+            width: Math.max(sidebarW(), TOP_CLUSTER_W),
+            paddingLeft: 12,
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 2,
+            flexShrink: 0,
           }}
         >
-          <Text style={{ fontFamily: FONT_MONO, fontSize: 10, letterSpacing: 1.2, color: C.textMuted }}>
-            HARDWARE TELEMETRY
-          </Text>
-
-          <If
-            when={(uiState()?.gpus?.length ?? 0) > 0}
-            else={
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: C.textMuted }}>
-                {hostReady() ? "Polling NVIDIA GPUs…" : "Starting bundled server…"}
-              </Text>
-            }
+          <Button
+            accessibilityLabel="Modelator home"
+            onPress={() => navigate("overview")}
+            hoverStyle={{ backgroundColor: hoverChrome() }}
+            style={{ height: 26, paddingHorizontal: 3, borderRadius: RADIUS.sm, justifyContent: "center", marginRight: 6 }}
           >
-            <View style={{ gap: 9 }}>
-              <Each of={uiState()?.gpus ?? []} key={(g) => String(g.index)}>
-                {(gpu) => {
-                  const pct = () => (gpu().mem_total_mb > 0 ? (100 * gpu().mem_used_mb) / gpu().mem_total_mb : 0);
-                  const shortName = () => gpu().name.replace("NVIDIA GeForce ", "");
-                  const color = () => (gpu().index === 0 ? C.mint : C.blue);
-                  return (
-                    <MetricBar
-                      label={shortName()}
-                      rightText={`${fmtMbToGb(gpu().mem_used_mb)} / ${fmtMbToGb(gpu().mem_total_mb)}`}
-                      pct={pct()}
-                      color={color()}
-                      subText={`Compute ${Math.round(gpu().util)}%${gpu().temp_c != null ? ` · ${Math.round(gpu().temp_c!)}°C` : ""}`}
-                    />
-                  );
-                }}
-              </Each>
-            </View>
-          </If>
+            <Image src={appIcon} style={{ width: 20, height: 20, borderRadius: 5 }} />
+          </Button>
+          <ChromeIconBtn
+            icon={sidebarIcon}
+            label={sidebarCollapsed() ? "Expand sidebar" : "Collapse sidebar"}
+            onPress={() => sidebarCollapsed.set(!sidebarCollapsed())}
+          />
+          <ChromeIconBtn icon={arrowLeftIcon} label="Back" disabled={!canBack()} onPress={() => goHistory(-1)} />
+          <ChromeIconBtn icon={arrowRightIcon} label="Forward" disabled={!canFwd()} onPress={() => goHistory(1)} />
+          <ChromeIconBtn icon={searchIcon} label="Search (Ctrl+K)" active={paletteOpen()} onPress={() => paletteOpen.set(true)} />
+        </View>
 
-          <If when={Boolean(uiState()?.ram)}>
-            <MetricBar
-              label="System RAM"
-              rightText={`${fmtMbToGb((uiState()?.ram?.total_mb ?? 0) - (uiState()?.ram?.free_mb ?? 0))} / ${fmtMbToGb(uiState()?.ram?.total_mb ?? 0)}`}
-              pct={
-                uiState()?.ram?.total_mb
-                  ? (100 * (uiState()!.ram!.total_mb - uiState()!.ram!.free_mb)) / uiState()!.ram!.total_mb
-                  : 0
-              }
-              color={C.purple}
-              subText={
-                uiState()?.engine_ram_mb != null
-                  ? `Engine process: ${fmtMbToGb(uiState()!.engine_ram_mb!)}`
-                  : "Engine idle"
-              }
+        {/* Breadcrumb, aligned with the canvas content */}
+        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: sidebarCollapsed() ? 8 : 25 }}>
+          <Each of={crumbs()} key={(c) => `${c.label}:${c.to ?? ""}`}>
+            {(c, i) => (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <If when={i() > 0}>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 13, color: P()["fg-4"] }}>/</Text>
+                </If>
+                <If
+                  when={Boolean(c().to)}
+                  else={
+                    <Text
+                      style={{
+                        fontFamily: c().mono ? FONT_MONO : FONT_SANS,
+                        fontSize: 13,
+                        fontWeight: 500,
+                        color: P().fg,
+                        numberOfLines: 1,
+                      }}
+                    >
+                      {c().label}
+                    </Text>
+                  }
+                >
+                  <Button
+                    onPress={() => navigate(c().to!)}
+                    hoverStyle={{ backgroundColor: hoverChrome() }}
+                    style={{ paddingHorizontal: 6, marginHorizontal: -6, height: 26, borderRadius: RADIUS.sm, justifyContent: "center" }}
+                  >
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 13, color: P()["fg-2"] }}>{c().label}</Text>
+                  </Button>
+                </If>
+              </View>
+            )}
+          </Each>
+        </View>
+
+        {/* Server status + app-drawn compact window controls */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingRight: 8, flexShrink: 0 }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              height: 24,
+              paddingHorizontal: 9,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: P().line,
+            }}
+          >
+            <Dot kind={serverOnline() ? "ok" : overview() ? "err" : "warn"} size={6} />
+            <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+              {serverOnline() ? `Online · ${serverPort()}` : overview() ? "Offline" : "Connecting…"}
+            </Text>
+            <View style={{ width: 1, height: 12, backgroundColor: P().line }} />
+            <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"], fontVariant: TABULAR }}>
+              {`v${versionText()}`}
+            </Text>
+          </View>
+          <ChromeIconBtn
+            icon={themeMode() === "dark" ? sunIcon : moonIcon}
+            label={themeMode() === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            onPress={() => setThemeMode(themeMode() === "dark" ? "light" : "dark")}
+          />
+          <View style={{ width: 1, height: 16, backgroundColor: P().line, marginHorizontal: 2 }} />
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+            <WindowControlBtn control="minimize" icon={winMinIcon} label="Minimize" />
+            <WindowControlBtn
+              control="maximize"
+              icon={windowState()?.mode === "maximized" ? winRestoreIcon : winMaxIcon}
+              label={windowState()?.mode === "maximized" ? "Restore" : "Maximize"}
             />
-          </If>
+            <WindowControlBtn control="close" icon={winCloseIcon} label="Close" />
+          </View>
         </View>
       </View>
 
-      {/* Main Content Area */}
-      <View style={{ flex: 1, backgroundColor: C.bg }}>
-        {/* Bundled server boot/error banner */}
+      <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
+        {/* Sidebar: part of the chrome, no borders; collapses to an icon rail */}
+        <View
+          style={{
+            width: sidebarW(),
+            paddingLeft: 10,
+            paddingRight: CANVAS_INSET,
+            paddingTop: 4,
+            paddingBottom: 12,
+            justifyContent: "space-between",
+            gap: 12,
+            flexShrink: 0,
+          }}
+        >
+          <View style={{ gap: 16 }}>
+            <Button
+              accessibilityLabel="New deployment"
+              onPress={() => openNew()}
+              hoverStyle={{ backgroundColor: P()["seg-active"] }}
+              activeStyle={{ opacity: 0.85 }}
+              style={{
+                height: 36,
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: sidebarCollapsed() ? "center" : "flex-start",
+                gap: 10,
+                paddingHorizontal: sidebarCollapsed() ? 0 : 10,
+                borderRadius: RADIUS.md,
+                borderWidth: 1,
+                borderColor: P().line,
+                backgroundColor: mixHex(P()["seg-active"], P()["bg-side"], 0.55),
+                boxShadow: P()["shadow-card"],
+                transitionProperty: "colors",
+                transitionDuration: MOTION.dur_ms,
+              }}
+            >
+              <Image src={plusIcon} style={{ width: 16, height: 16, tintColor: P().fg }} />
+              <If when={!sidebarCollapsed()}>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 500, color: P().fg }}>New deployment</Text>
+              </If>
+            </Button>
+
+            <View style={{ gap: 2 }}>
+              <NavBtn id="overview" label="Overview" icon={overviewIcon} />
+              <NavBtn id="deployments" label="Deployments" icon={deploymentsIcon} count={overview() ? allDeps().length : undefined} />
+              <NavBtn id="sessions" label="Sessions" icon={sessionsIcon} count={totalSessions() > 0 ? totalSessions() : undefined} />
+              <NavBtn id="playground" label="Playground" icon={playgroundIcon} />
+            </View>
+
+            <View style={{ gap: 2 }}>
+              <NavGroupLabel text="Library" />
+              <NavBtn id="models" label="Models" icon={modelsIcon} />
+            </View>
+          </View>
+
+          <View style={{ gap: 12 }}>
+            {/* Live deployments, only while something is serving */}
+            <If when={servingDeps().length > 0 && !sidebarCollapsed()}>
+              <View style={{ gap: 2 }}>
+                <NavGroupLabel text="Serving" />
+                <Each of={servingDeps()} key={(d) => d.name}>
+                  {(d) => {
+                    const s = () => depStateInfo(d());
+                    const rt = () =>
+                      s().key === "live"
+                        ? `${fmtNum(d().status.decode_tps ?? 0, 0)} tok/s`
+                        : s().key === "idle"
+                        ? "Idle"
+                        : `${s().label}…`;
+                    return (
+                      <Button
+                        onPress={() => openDeployment(d().name)}
+                        hoverStyle={{ backgroundColor: hoverChrome() }}
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          paddingHorizontal: 11,
+                          height: 30,
+                          borderRadius: RADIUS.md,
+                          transitionProperty: "colors",
+                          transitionDuration: MOTION.dur_ms,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flex: 1, minWidth: 0 }}>
+                          <View style={{ width: 16, alignItems: "center" }}>
+                            <Dot kind={s().dot} size={7} />
+                          </View>
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg, numberOfLines: 1, flexShrink: 1 }}>
+                            {d().name}
+                          </Text>
+                        </View>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"], fontVariant: TABULAR, flexShrink: 0 }}>
+                          {rt()}
+                        </Text>
+                      </Button>
+                    );
+                  }}
+                </Each>
+              </View>
+            </If>
+
+            {/* Hardware meters: the one place GPU and memory usage lives (click for the System page) */}
+            <If
+              when={
+                !sidebarCollapsed() &&
+                ((overview()?.gpus?.length ?? 0) > 0 || Boolean(overview()?.ram?.total_mb))
+              }
+            >
+              <View style={{ gap: 2 }}>
+                <NavGroupLabel text="Hardware" />
+                <Button
+                  accessibilityLabel="Hardware details"
+                  onPress={() => navigate("system")}
+                  hoverStyle={{ backgroundColor: hoverChrome() }}
+                  style={{
+                    gap: 10,
+                    paddingHorizontal: 11,
+                    paddingVertical: 8,
+                    borderRadius: RADIUS.md,
+                    transitionProperty: "colors",
+                    transitionDuration: MOTION.dur_ms,
+                  }}
+                >
+                  <Each of={overview()?.gpus ?? []} key={(g) => String(g.index)}>
+                    {(g) => (
+                      <MeterBar
+                        label={shortGpu(g().name)}
+                        rightText={`${fmtGbNum(g().mem_used_mb)} / ${fmtGbNum(g().mem_total_mb)} GB`}
+                        segments={gpuMeterSegments(g())}
+                        height={4}
+                      />
+                    )}
+                  </Each>
+                  <If when={Boolean(overview()?.ram?.total_mb)}>
+                    <MeterBar
+                      label="Memory"
+                      rightText={`${fmtGbNum(overview()!.ram!.total_mb - overview()!.ram!.free_mb)} / ${fmtGbNum(overview()!.ram!.total_mb)} GB`}
+                      segments={ramMeterSegments()}
+                      height={4}
+                    />
+                  </If>
+                </Button>
+              </View>
+            </If>
+
+            <View style={{ gap: 2 }}>
+              <NavBtn id="settings" label="Settings" icon={settingsIcon} />
+              <NavBtn id="system" label="System" icon={systemIcon} />
+            </View>
+          </View>
+        </View>
+
+        {/* Main canvas: inset, rounded, lifted off the chrome */}
+        <View
+          style={{
+            flex: 1,
+            minWidth: 0,
+            marginRight: CANVAS_INSET,
+            marginBottom: CANVAS_INSET,
+            borderRadius: RADIUS.lg,
+            borderWidth: 1,
+            borderColor: P().line,
+            overflow: "hidden",
+            boxShadow: P()["shadow-card"],
+            backgroundColor: P().bg,
+            backgroundImage: `linear-gradient(180deg, ${P().wash} 0%, transparent 42%)`,
+          }}
+        >
         <If when={Boolean(hostError())}>
-          <View
-            style={{
-              paddingHorizontal: 20,
-              paddingVertical: 10,
-              backgroundColor: C.redBg,
-              borderBottomWidth: 1,
-              borderColor: "rgba(248,81,73,0.35)",
-              flexDirection: "row",
-              justifyContent: "space-between",
-              alignItems: "center",
-            }}
-          >
-            <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: C.red }}>
-              {`Bundled server error: ${hostError()}`}
-            </Text>
-            <ActionButton label="Retry Start" compact={true} onPress={bootHost} />
+          <View style={{ padding: 12, borderBottomWidth: 1, borderColor: P().line }}>
+            <Banner
+              tone="err"
+              text={`Bundled server error: ${hostError()}`}
+              right={<Btn label="Retry" variant="secondary" compact={true} onPress={bootHost} />}
+            />
           </View>
         </If>
 
-        <If when={page() === "chat"}>
-          <ChatView
+        <If when={page() === "overview"}>
+          <PageEnter>
+          <OverviewView
             api={api}
-            uiState={uiState}
-            activeModel={selectedModel}
-            onLoadModel={(m) => loadModel(m)}
-            onGoModels={() => page.set("models")}
+            ov={overview}
+            schema={schema}
+            sessions={sessions}
+            serverError={serverError}
+            onRefresh={() => pollTick()}
+            onNavigate={(p) => {
+              if (p === "new") openNew();
+              else if (p === "settings") openSettings("keys");
+              else navigate(p);
+            }}
+            onOpenDeployment={(n, tab) => openDeployment(n, tab ?? "overview")}
+            onChatDeployment={(n) => openPlayground(n)}
+            onOpenSettingsTab={(t) => openSettings(t)}
           />
+          </PageEnter>
         </If>
+
+        <If when={page() === "deployments"}>
+          <PageEnter>
+          <DeploymentsView
+            api={api}
+            ov={overview}
+            schema={schema}
+            serverError={serverError}
+            onRefresh={() => pollTick()}
+            onNew={() => openNew()}
+            onModels={() => navigate("models")}
+            onOpenDeployment={(n, tab) => openDeployment(n, tab ?? "overview")}
+            onChatDeployment={(n) => openPlayground(n)}
+          />
+          </PageEnter>
+        </If>
+
+        <If when={page() === "deployment"}>
+          <PageEnter>
+          <DeploymentDetailView
+            api={api}
+            name={detailName}
+            initialTab={detailTab()}
+            ov={overview}
+            schema={schema}
+            sessions={sessions}
+            onBack={() => navigate("deployments")}
+            onRefresh={() => pollTick()}
+            onRenamed={(next) => detailName.set(next)}
+            onDeleted={() => navigate("deployments")}
+            onChat={(n) => openPlayground(n)}
+          />
+          </PageEnter>
+        </If>
+
+        <If when={page() === "new"}>
+          <PageEnter>
+          <NewDeploymentView
+            api={api}
+            ov={overview}
+            schema={schema}
+            preselectVariantKey={newVariantKey()}
+            onCancel={() => navigate("deployments")}
+            onModels={() => navigate("models")}
+            onCreated={(name) => openDeployment(name, "overview")}
+            onRefresh={() => pollTick()}
+          />
+          </PageEnter>
+        </If>
+
+        <If when={page() === "sessions"}>
+          <PageEnter>
+          <SessionsView
+            ov={overview}
+            sessions={sessions}
+            onOpenPlayground={(dep) => openPlayground(dep)}
+          />
+          </PageEnter>
+        </If>
+
+        <If when={page() === "playground"}>
+          <PageEnter>
+          <PlaygroundView
+            api={api}
+            ov={overview}
+            sessions={sessions}
+            initialDeployment={playgroundDep()}
+            onRefresh={() => pollTick()}
+          />
+          </PageEnter>
+        </If>
+
         <If when={page() === "models"}>
+          <PageEnter>
           <ModelsView
             api={api}
-            catalog={catalog}
-            uiState={uiState}
-            configValues={configValues}
-            onRefresh={() => {
-              refreshStatic();
-              pollTick();
-            }}
-            onLoadModel={(id) => {
-              loadModel(id);
-              page.set("chat");
-            }}
+            ov={overview}
+            onDeployVariant={(key) => openNew(key)}
+            onChangeStorage={() => openSettings("storage")}
+            onRefreshOverview={() => pollTick()}
           />
+          </PageEnter>
         </If>
+
         <If when={page() === "settings"}>
+          <PageEnter>
           <SettingsView
             api={api}
-            schema={schema}
-            configValues={configValues}
-            uiState={uiState}
-            onRefresh={() => {
-              refreshStatic();
-              pollTick();
-            }}
-            onReloadModel={(m) => loadModel(m)}
+            initialTab={settingsTab()}
+            onRefreshOverview={() => pollTick()}
           />
+          </PageEnter>
         </If>
-        <If when={page() === "telemetry"}>
-          <TelemetryView uiState={uiState} stats={stats} />
+
+        <If when={page() === "system"}>
+          <PageEnter>
+          <SystemView
+            api={api}
+            ov={overview}
+            onRestartHost={restartHost}
+          />
+          </PageEnter>
         </If>
-        <If when={page() === "diagnostics"}>
-          <DiagnosticsView api={api} uiState={uiState} onRestartHost={restartHost} />
-        </If>
+        </View>
       </View>
+
+      <CommandPalette
+        open={paletteOpen()}
+        items={paletteItems()}
+        onSelect={runPalette}
+        onClose={() => paletteOpen.set(false)}
+      />
+      <ConflictModal api={api} onAfter={() => pollTick()} />
+      <ToastHost />
     </View>
   );
 }
 
-setColorScheme("dark");
+setThemeMode("dark");
 
 mount(() => (
   <Window
     id="main"
-    title="Modelator — Dual-GPU Local LLM Engine"
-    defaultSize={{ width: 1400, height: 880 }}
-    minSize={{ width: 1080, height: 700 }}
+    title="Modelator"
+    // Hidden system title bar with app-drawn compact window controls (see WindowControlBtn).
+    titleBar={{ style: "hidden", height: TITLEBAR_H, controls: "app" }}
+    defaultSize={{ width: 1380, height: 860 }}
+    minSize={{ width: 1080, height: 680 }}
     defaultPosition="center"
     restoreBounds={true}
     onClosePress={() => {

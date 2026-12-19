@@ -1,404 +1,637 @@
 import { computed, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { ServerHost } from "modelator-native";
-import { ApiClient, SchemaResp, SettingDef, UiState } from "../api";
-import { ActionButton, ChoiceChips, Pill, SectionCard, ToggleSwitch } from "../components/Ui";
-import { C, FONT_MONO, FONT_SANS } from "../theme";
+import { ApiClient, KeysResp, WorkspaceResp } from "../api";
+import { showToast } from "../components/Shared";
+import {
+  Banner,
+  Btn,
+  CopyBtn,
+  EmptyState,
+  PageTop,
+  Panel,
+  PanelHead,
+  ToggleSwitch,
+} from "../components/Ui";
+import {
+  fmtAgo,
+  fmtGbNum,
+  FONT_MONO,
+  FONT_SANS,
+  MOTION,
+  P,
+  RADIUS,
+  TABULAR,
+} from "../theme";
 
-type TabId = "m5" | "drafting" | "context" | "gpus" | "server" | "files";
-
-const TABS: { id: TabId; label: string; groups: string[]; accent: string }[] = [
-  { id: "m5", label: "Mistral 5 Nano", groups: ["m5"], accent: C.mint },
-  { id: "drafting", label: "Drafting (MTP)", groups: ["drafting"], accent: C.blue },
-  { id: "context", label: "Context & Cache", groups: ["context"], accent: C.purple },
-  { id: "gpus", label: "GPUs & MoE", groups: ["gpus", "moe"], accent: C.orange },
-  { id: "server", label: "Server & API", groups: ["server"], accent: C.green },
-  { id: "files", label: "Paths & Kernels", groups: ["files", "kernels"], accent: C.amber },
-];
+export type SettingsTab = "keys" | "network" | "storage";
 
 export function SettingsView(props: {
   api: () => ApiClient;
-  schema: () => SchemaResp | null;
-  configValues: () => Record<string, any>;
-  uiState: () => UiState | null;
-  onRefresh: () => void;
-  onReloadModel: (m?: "qwen4" | "m5") => void;
+  initialTab?: SettingsTab;
+  onRefreshOverview: () => void;
 }) {
-  const activeTab = signal<TabId>("m5");
-  const showAdvanced = signal(false);
-  const edits = signal<Record<string, any>>({});
-  const saving = signal(false);
-  const notice = signal<{ tone: "mint" | "red" | "blue"; text: string } | null>(null);
+  const tab = signal<SettingsTab>(props.initialTab ?? "keys");
+  const ws = signal<WorkspaceResp | null>(null);
+  const keysData = signal<KeysResp | null>(null);
+  const loadErr = signal("");
+  const statusMsg = signal("");
+  const statusErr = signal("");
+  const restartNeeded = signal(false);
 
-  const dirtyCount = computed(() => Object.keys(edits()).length);
+  // API keys state
+  const showAddKey = signal(false);
+  const newKeyLabel = signal("");
+  const newKeyCustom = signal("");
+  const newSecret = signal<{ label: string; secret: string } | null>(null);
 
-  const visibleSettings = computed<SettingDef[]>(() => {
-    const sc = props.schema();
-    if (!sc) return [];
-    const tab = TABS.find((t) => t.id === activeTab()) ?? TABS[0];
-    return sc.settings.filter((s) => {
-      if (!tab.groups.includes(s.group)) return false;
-      if (s.advanced && !showAdvanced()) return false;
-      return true;
-    });
-  });
+  // Network form
+  const endpointPort = signal("8092");
+  const uiPort = signal("8093");
+  const allowedHosts = signal("");
 
-  const presetList = computed(() => {
-    const ps = props.schema()?.presets ?? {};
-    return Object.entries(ps).map(([id, p]) => ({ id, ...p }));
-  });
+  // Storage form
+  const modelsDir = signal("");
+  const sessionCacheGb = signal("10");
+  const hfToken = signal("");
+  const hfTouched = signal(false);
 
-  function setField(key: string, val: any) {
-    edits.set({ ...edits(), [key]: val });
+  function syncForms(w: WorkspaceResp) {
+    endpointPort.set(String(w.engine_port ?? 8092));
+    uiPort.set(String(w.ui_port ?? 8093));
+    allowedHosts.set((w.allowed_hosts || []).join(", "));
+    modelsDir.set(w.models_dir || "");
+    sessionCacheGb.set(String(w.session_cache_gb ?? 10));
+    hfToken.set("");
+    hfTouched.set(false);
   }
 
-  function applyPreset(values: Record<string, any>, label: string) {
-    edits.set({ ...edits(), ...values });
-    notice.set({ tone: "blue", text: `Applied preset "${label}" to form. Click Save (or Save & Reload) to persist.` });
-  }
-
-  function discardEdits() {
-    edits.set({});
-    notice.set(null);
-  }
-
-  function buildPayload(): Record<string, any> {
-    const sc = props.schema();
-    const defs = new Map((sc?.settings ?? []).map((s) => [s.key, s]));
-    const out: Record<string, any> = {};
-    const e = edits();
-    for (const key of Object.keys(e)) {
-      const def = defs.get(key);
-      let val = e[key];
-      if (def?.kind === "int") {
-        const n = parseInt(String(val), 10);
-        if (Number.isNaN(n)) throw new Error(`${def.label}: expected an integer`);
-        val = n;
-      } else if (def?.kind === "float") {
-        const n = parseFloat(String(val));
-        if (Number.isNaN(n)) throw new Error(`${def.label}: expected a number`);
-        val = n;
-      }
-      out[key] = val;
-    }
-    return out;
-  }
-
-  async function save(reloadAfter = false) {
-    saving.set(true);
+  async function loadAll() {
     try {
-      const payload = buildPayload();
-      if (Object.keys(payload).length > 0) {
-        await props.api().saveConfig(payload);
-        edits.set({});
-      }
-      props.onRefresh();
-      if (reloadAfter) {
-        notice.set({ tone: "blue", text: "Settings saved. Reloading active engine…" });
-        props.onReloadModel();
-      } else {
-        notice.set({ tone: "mint", text: `Saved ${Object.keys(payload).length || "all"} setting(s) to modelator.json.` });
-      }
+      const [w, k] = await Promise.all([props.api().getWorkspace(), props.api().getKeys()]);
+      ws.set(w);
+      keysData.set(k);
+      syncForms(w);
+      loadErr.set("");
     } catch (e: any) {
-      notice.set({ tone: "red", text: String(e?.message || e) });
-    } finally {
-      saving.set(false);
+      loadErr.set(String(e?.message || e));
     }
   }
 
-  function renderEditor(def: () => SettingDef) {
-    const key = () => def().key;
-    const val = () => {
-      const e = edits();
-      if (key() in e) return e[key()];
-      const v = props.configValues();
-      return key() in v ? v[key()] : def().default;
-    };
+  setTimeout(loadAll, 0);
 
-    if (def().kind === "bool") {
-      return (
-        <ToggleSwitch
-          checked={Boolean(val())}
-          onChange={(checked) => setField(key(), checked)}
-          label={Boolean(val()) ? "Enabled" : "Disabled"}
-        />
-      );
+  async function toggleRequireKey(checked: boolean) {
+    statusErr.set("");
+    try {
+      const res = await props.api().saveWorkspace({ require_api_key: checked });
+      ws.set(res);
+      keysData.update((prev) => (prev ? { ...prev, require_api_key: checked } : prev));
+      showToast(checked ? "API key required for clients" : "API key disabled");
+      props.onRefreshOverview();
+    } catch (e: any) {
+      statusErr.set(String(e?.message || e));
     }
-
-    if (def().kind === "choice" && def().choices) {
-      const opts = () =>
-        (def().choices ?? []).map((c) => ({
-          value: String(c.value),
-          label: c.label,
-        }));
-      return (
-        <ChoiceChips
-          options={opts()}
-          value={String(val() ?? "")}
-          onChange={(v) => {
-            const matched = (def().choices ?? []).find((c) => String(c.value) === v);
-            setField(key(), matched ? matched.value : v);
-          }}
-        />
-      );
-    }
-
-    if (def().kind === "path") {
-      const isFolder = () => key() === "tokenizer" || key() === "m5_model";
-      return (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, width: 420 }}>
-          <Input
-            value={String(val() ?? "")}
-            placeholder="(not set)"
-            onChange={(e) => setField(key(), e.value)}
-            style={{
-              flex: 1,
-              height: 34,
-              paddingHorizontal: 10,
-              borderRadius: 7,
-              backgroundColor: C.bgInput,
-              borderWidth: 1,
-              borderColor: C.borderStrong,
-              color: C.text,
-              fontFamily: FONT_MONO,
-              fontSize: 12,
-            }}
-          />
-          <ActionButton
-            label="Browse…"
-            compact={true}
-            onPress={() => {
-              const cur = String(val() ?? "");
-              const picked = isFolder()
-                ? ServerHost.pickFolder(`Choose ${def().label}`, cur)
-                : ServerHost.pickFile(`Choose ${def().label}`, cur, "Modelator files", "gguf,gguf_file,dll,exe,bin,txt");
-              if (picked) setField(key(), picked);
-            }}
-          />
-        </View>
-      );
-    }
-
-    const isNum = () => def().kind === "int" || def().kind === "float";
-    return (
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <Input
-          value={String(val() ?? "")}
-          masked={key() === "hf_token"}
-          onChange={(e) => setField(key(), e.value)}
-          style={{
-            width: isNum() ? 130 : 320,
-            height: 34,
-            paddingHorizontal: 10,
-            borderRadius: 7,
-            backgroundColor: C.bgInput,
-            borderWidth: 1,
-            borderColor: C.borderStrong,
-            color: C.text,
-            fontFamily: FONT_MONO,
-            fontSize: 12.5,
-          }}
-        />
-        <If when={Boolean(def().unit)}>
-          <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: C.textMuted }}>
-            {def().unit ?? ""}
-          </Text>
-        </If>
-      </View>
-    );
   }
+
+  async function createKey() {
+    const label = newKeyLabel().trim() || "Client key";
+    const custom = newKeyCustom().trim() || undefined;
+    statusErr.set("");
+    try {
+      const rec = await props.api().createKey(label, custom);
+      newSecret.set({ label: rec.label, secret: rec.secret });
+      newKeyLabel.set("");
+      newKeyCustom.set("");
+      showAddKey.set(false);
+      await loadAll();
+      props.onRefreshOverview();
+      showToast("API key created");
+    } catch (e: any) {
+      statusErr.set(String(e?.message || e));
+    }
+  }
+
+  async function revokeKey(id: string) {
+    statusErr.set("");
+    try {
+      await props.api().deleteKey(id);
+      await loadAll();
+      props.onRefreshOverview();
+      showToast("Key revoked");
+    } catch (e: any) {
+      statusErr.set(String(e?.message || e));
+    }
+  }
+
+  async function saveNetwork() {
+    statusMsg.set("");
+    statusErr.set("");
+    try {
+      const hosts = allowedHosts()
+        .split(/[,\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await props.api().saveWorkspace({
+        engine_port: parseInt(endpointPort(), 10) || 8092,
+        ui_port: parseInt(uiPort(), 10) || 8093,
+        allowed_hosts: hosts,
+      });
+      ws.set(res);
+      syncForms(res);
+      restartNeeded.set(Boolean(res.restart_needed));
+      statusMsg.set(res.restart_needed ? "Saved. Restart Modelator to rebind ports or hosts." : "Network settings saved.");
+      showToast("Saved network settings");
+      props.onRefreshOverview();
+    } catch (e: any) {
+      statusErr.set(String(e?.message || e));
+    }
+  }
+
+  async function saveStorage() {
+    statusMsg.set("");
+    statusErr.set("");
+    try {
+      const patch: Record<string, any> = {
+        models_dir: modelsDir().trim(),
+        session_cache_gb: parseFloat(sessionCacheGb()) || 10,
+      };
+      if (hfTouched()) patch.hf_token = hfToken().trim();
+      const res = await props.api().saveWorkspace(patch);
+      ws.set(res);
+      syncForms(res);
+      statusMsg.set("Storage settings saved.");
+      showToast("Saved storage settings");
+    } catch (e: any) {
+      statusErr.set(String(e?.message || e));
+    }
+  }
+
+  function pickModelsFolder() {
+    const picked = ServerHost.pickFolder("Select models folder", modelsDir());
+    if (picked) modelsDir.set(picked);
+  }
+
+  const keysList = computed(() => keysData()?.keys ?? []);
+  const requireKey = computed(() => Boolean(keysData()?.require_api_key ?? ws()?.require_api_key));
+
+  const subTabs: { id: SettingsTab; label: string }[] = [
+    { id: "keys", label: "API keys" },
+    { id: "network", label: "Network" },
+    { id: "storage", label: "Storage" },
+  ];
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: C.bg }} contentStyle={{ padding: 24, gap: 18 }}>
-      {/* Header */}
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-end", flexWrap: "wrap", gap: 14 }}>
-        <View style={{ gap: 4 }}>
-          <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, letterSpacing: 1.5, color: C.mint }}>
-            CONFIGURATION
-          </Text>
-          <Text style={{ fontFamily: FONT_SANS, fontSize: 26, fontWeight: 700, color: C.text }}>
-            Engine Settings
-          </Text>
-          <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: C.textMuted }}>
-            {props.schema()?.config_path ? `Stored in ${props.schema()?.config_path}` : "Loading schema…"}
-          </Text>
-        </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <If when={dirtyCount() > 0}>
-            <ActionButton label={`Discard (${dirtyCount()})`} variant="ghost" compact={true} onPress={discardEdits} />
+    <View style={{ flex: 1, backgroundColor: "transparent" }}>
+      <PageTop title="Settings" />
+
+      <Scroll style={{ flex: 1 }}>
+        <View style={{ padding: 24, gap: 16, maxWidth: 1080, width: "100%", alignSelf: "center" }}>
+          <If when={Boolean(loadErr())}>
+            <Banner tone="err" text={loadErr()} />
           </If>
-          <ActionButton
-            label={saving() ? "Saving…" : dirtyCount() > 0 ? `Save (${dirtyCount()})` : "Save"}
-            variant="secondary"
-            disabled={saving() || dirtyCount() === 0}
-            onPress={() => save(false)}
-          />
-          <ActionButton
-            label="Save & Reload Engine"
-            variant="primary"
-            disabled={saving() || props.uiState()?.engine === "loading"}
-            onPress={() => save(true)}
-          />
-        </View>
-      </View>
+          <If when={Boolean(statusErr())}>
+            <Banner tone="err" text={statusErr()} />
+          </If>
+          <If when={Boolean(statusMsg())}>
+            <Banner tone={restartNeeded() ? "warn" : "ok"} text={statusMsg()} />
+          </If>
 
-      {/* Notice */}
-      <If when={Boolean(notice())}>
-        <View
-          style={{
-            padding: 12,
-            borderRadius: 10,
-            backgroundColor: notice()?.tone === "red" ? C.redBg : notice()?.tone === "blue" ? C.blueBg : C.mintBg,
-            borderWidth: 1,
-            borderColor: notice()?.tone === "red" ? "rgba(248,81,73,0.35)" : C.borderMint,
-            flexDirection: "row",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <Text
-            style={{
-              fontFamily: FONT_MONO,
-              fontSize: 12,
-              color: notice()?.tone === "red" ? C.red : notice()?.tone === "blue" ? C.blue : C.mint,
-            }}
-          >
-            {notice()?.text ?? ""}
-          </Text>
-          <ActionButton label="Dismiss" compact={true} variant="ghost" onPress={() => notice.set(null)} />
-        </View>
-      </If>
-
-      {/* Quick Presets */}
-      <If when={presetList().length > 0}>
-        <SectionCard title="Quick Tuning Presets" padding={14}>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 10 }}>
-            <Each of={presetList()} key={(p) => p.id}>
-              {(preset) => (
-                <Button
-                  onPress={() => applyPreset(preset().values, preset().label)}
-                  style={{
-                    paddingHorizontal: 13,
-                    paddingVertical: 9,
-                    borderRadius: 9,
-                    backgroundColor: C.bgInput,
-                    borderWidth: 1,
-                    borderColor: C.borderStrong,
-                    gap: 3,
-                    maxWidth: 280,
-                  }}
-                >
-                  <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: C.text }}>
-                    {preset().label}
-                  </Text>
-                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: C.textMuted, numberOfLines: 2 }}>
-                    {preset().desc}
-                  </Text>
-                </Button>
-              )}
-            </Each>
-          </View>
-        </SectionCard>
-      </If>
-
-      {/* Tabs + Advanced Toggle */}
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-          <Each of={TABS} key={(t) => t.id}>
-            {(tab) => {
-              const selected = () => activeTab() === tab().id;
-              return (
-                <Button
-                  onPress={() => activeTab.set(tab().id)}
-                  style={{
-                    paddingHorizontal: 13,
-                    paddingVertical: 7,
-                    borderRadius: 8,
-                    backgroundColor: selected() ? C.bgCard2 : "transparent",
-                    borderWidth: 1,
-                    borderColor: selected() ? tab().accent : C.border,
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontFamily: FONT_SANS,
-                      fontSize: 12.5,
-                      fontWeight: selected() ? 700 : 500,
-                      color: selected() ? tab().accent : C.textSub,
-                    }}
-                  >
-                    {tab().label}
-                  </Text>
-                </Button>
-              );
-            }}
-          </Each>
-        </View>
-        <ToggleSwitch
-          checked={showAdvanced()}
-          onChange={(v) => showAdvanced.set(v)}
-          label="Show advanced & kernel switches"
-        />
-      </View>
-
-      {/* Settings List */}
-      <SectionCard
-        title={TABS.find((t) => t.id === activeTab())?.label ?? "Settings"}
-        accent={TABS.find((t) => t.id === activeTab())?.accent ?? C.mint}
-      >
-        <View style={{ gap: 14 }}>
-          <Each of={visibleSettings()} key={(s) => s.key}>
-            {(def) => {
-              const applyTone = () =>
-                def().apply === "live" ? "mint" : def().apply === "server" ? "blue" : "amber";
-              const applyLabel = () =>
-                def().apply === "live" ? "LIVE" : def().apply === "server" ? "SERVER" : "ON LOAD";
-              const isEdited = () => def().key in edits();
-              return (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: 16,
-                    paddingVertical: 10,
-                    paddingHorizontal: 12,
-                    borderRadius: 9,
-                    backgroundColor: isEdited() ? "rgba(69,227,192,0.06)" : C.bgElev,
-                    borderWidth: 1,
-                    borderColor: isEdited() ? C.borderMint : C.border,
-                  }}
-                >
-                  <View style={{ flex: 1, minWidth: 280, gap: 4 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <Text style={{ fontFamily: FONT_SANS, fontSize: 13.5, fontWeight: 600, color: C.text }}>
-                        {def().label}
+          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 24 }}>
+            {/* Subnav */}
+            <View style={{ width: 176, gap: 3, flexShrink: 0 }}>
+              <Each of={subTabs} key={(t) => t.id}>
+                {(t) => {
+                  const on = () => tab() === t().id;
+                  return (
+                    <Button
+                      onPress={() => {
+                        tab.set(t().id);
+                        statusMsg.set("");
+                        statusErr.set("");
+                      }}
+                      hoverStyle={{ backgroundColor: P()["surface-2"] }}
+                      style={{
+                        paddingHorizontal: 12,
+                        height: 32,
+                        borderRadius: RADIUS.md,
+                        backgroundColor: on() ? P()["surface-2"] : "transparent",
+                        justifyContent: "center",
+                        alignItems: "flex-start",
+                        transitionProperty: "background-color",
+                        transitionDuration: MOTION.dur_ms,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontFamily: FONT_SANS,
+                          fontSize: 13,
+                          fontWeight: on() ? 600 : 500,
+                          color: on() ? P().fg : P()["fg-2"],
+                        }}
+                      >
+                        {t().label}
                       </Text>
-                      <Pill label={applyLabel()} tone={applyTone()} />
-                      <If when={Boolean(def().experimental)}>
-                        <Pill label="EXPERIMENTAL" tone="purple" />
-                      </If>
-                      <If when={isEdited()}>
-                        <Pill label="MODIFIED" tone="mint" />
+                    </Button>
+                  );
+                }}
+              </Each>
+            </View>
+
+            {/* Body */}
+            <View style={{ flex: 1, gap: 16, minWidth: 0 }}>
+              {/* ---- API keys ---- */}
+              <If when={tab() === "keys"}>
+                <View style={{ gap: 16 }}>
+                  <If when={newSecret() != null}>
+                    <View
+                      style={{
+                        padding: 16,
+                        borderRadius: RADIUS.lg,
+                        borderWidth: 1,
+                        borderColor: P()["accent-line"],
+                        backgroundColor: P()["accent-soft"],
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 13.5, fontWeight: 600, color: P().fg }}>
+                          {`Key created: "${newSecret()!.label}"`}
+                        </Text>
+                        <Btn label="Dismiss" variant="ghost" compact={true} onPress={() => newSecret.set(null)} />
+                      </View>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>
+                        Copy this secret now. For security, it will not be shown in full again.
+                      </Text>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          paddingHorizontal: 12,
+                          paddingVertical: 8,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: P().input,
+                          borderWidth: 1,
+                          borderColor: P()["line-strong"],
+                        }}
+                      >
+                        <Text style={{ flex: 1, fontFamily: FONT_MONO, fontSize: 12.5, color: P().fg, userSelect: "text" }}>
+                          {newSecret()!.secret}
+                        </Text>
+                        <CopyBtn text={() => newSecret()!.secret} label="Copy" compact={true} onCopied={() => showToast("Copied API key")} />
+                      </View>
+                    </View>
+                  </If>
+
+                  <Panel>
+                    <PanelHead
+                      title="API keys"
+                      sub="Single gate enforced on the OpenAI endpoint"
+                      right={
+                        <Btn
+                          label="Add key"
+                          glyph="+"
+                          variant="primary"
+                          compact={true}
+                          onPress={() => showAddKey.update((v) => !v)}
+                        />
+                      }
+                    />
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        paddingHorizontal: 16,
+                        paddingVertical: 13,
+                        borderBottomWidth: 1,
+                        borderColor: P().line,
+                      }}
+                    >
+                      <View style={{ gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 500, color: P().fg }}>
+                          Require an API key
+                        </Text>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
+                          Require Authorization: Bearer on /v1/* and remote /api/* requests.
+                        </Text>
+                      </View>
+                      <ToggleSwitch checked={requireKey()} onChange={toggleRequireKey} />
+                    </View>
+
+                    <If when={showAddKey()}>
+                      <View
+                        style={{
+                          padding: 16,
+                          gap: 10,
+                          backgroundColor: P()["surface-2"],
+                          borderBottomWidth: 1,
+                          borderColor: P().line,
+                        }}
+                      >
+                        <View style={{ flexDirection: "row", gap: 10 }}>
+                          <View style={{ flex: 1, gap: 4 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"] }}>Label</Text>
+                            <Input
+                              value={newKeyLabel()}
+                              onChange={(e) => newKeyLabel.set(e.value)}
+                              placeholder="e.g. Laptop CLI"
+                              style={{
+                                height: 32,
+                                paddingHorizontal: 10,
+                                borderRadius: RADIUS.md,
+                                backgroundColor: P().input,
+                                borderWidth: 1,
+                                borderColor: P()["line-strong"],
+                                color: P().fg,
+                                placeholderColor: P()["fg-3"],
+                                fontFamily: FONT_SANS,
+                                fontSize: 12.5,
+                              }}
+                            />
+                          </View>
+                          <View style={{ flex: 1.2, gap: 4 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"] }}>
+                              Custom key (optional)
+                            </Text>
+                            <Input
+                              value={newKeyCustom()}
+                              onChange={(e) => newKeyCustom.set(e.value)}
+                              placeholder="Leave blank to generate mdl_…"
+                              style={{
+                                height: 32,
+                                paddingHorizontal: 10,
+                                borderRadius: RADIUS.md,
+                                backgroundColor: P().input,
+                                borderWidth: 1,
+                                borderColor: P()["line-strong"],
+                                color: P().fg,
+                                placeholderColor: P()["fg-3"],
+                                fontFamily: FONT_MONO,
+                                fontSize: 12,
+                              }}
+                            />
+                          </View>
+                        </View>
+                        <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+                          <Btn label="Cancel" variant="ghost" compact={true} onPress={() => showAddKey.set(false)} />
+                          <Btn label="Create key" variant="primary" compact={true} onPress={createKey} />
+                        </View>
+                      </View>
+                    </If>
+
+                    <If
+                      when={keysList().length > 0}
+                      else={
+                        <EmptyState
+                          compact={true}
+                          title="No API keys yet"
+                          desc="Add a key to protect remote access over Tailscale or your local network."
+                        />
+                      }
+                    >
+                      <Each of={keysList()} key={(k) => k.id}>
+                        {(k, idx) => (
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 12,
+                              paddingHorizontal: 16,
+                              paddingVertical: 11,
+                              borderBottomWidth: idx() < keysList().length - 1 ? 1 : 0,
+                              borderColor: P().line,
+                            }}
+                          >
+                            <View style={{ flex: 1, gap: 2 }}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 500, color: P().fg }}>
+                                {k().label || "API key"}
+                              </Text>
+                              <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["fg-3"] }}>
+                                {k().masked}
+                              </Text>
+                            </View>
+                            <Text style={{ width: 96, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
+                              {fmtAgo(k().created)}
+                            </Text>
+                            <Btn label="Revoke" variant="danger" compact={true} onPress={() => revokeKey(k().id)} />
+                          </View>
+                        )}
+                      </Each>
+                    </If>
+                  </Panel>
+                </View>
+              </If>
+
+              {/* ---- Network ---- */}
+              <If when={tab() === "network"}>
+                <Panel>
+                  <PanelHead title="Network" sub="Ports and allowed hostnames" />
+                  <View style={{ padding: 16, gap: 14 }}>
+                    <View style={{ flexDirection: "row", gap: 14 }}>
+                      <View style={{ flex: 1, gap: 5 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>Endpoint port (/v1)</Text>
+                        <Input
+                          value={endpointPort()}
+                          onChange={(e) => endpointPort.set(e.value)}
+                          style={{
+                            height: 32,
+                            paddingHorizontal: 10,
+                            borderRadius: RADIUS.md,
+                            backgroundColor: P().input,
+                            borderWidth: 1,
+                            borderColor: P()["line-strong"],
+                            color: P().fg,
+                            fontFamily: FONT_MONO,
+                            fontSize: 12,
+                            fontVariant: TABULAR,
+                          }}
+                        />
+                      </View>
+                      <View style={{ flex: 1, gap: 5 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>Console port</Text>
+                        <Input
+                          value={uiPort()}
+                          onChange={(e) => uiPort.set(e.value)}
+                          style={{
+                            height: 32,
+                            paddingHorizontal: 10,
+                            borderRadius: RADIUS.md,
+                            backgroundColor: P().input,
+                            borderWidth: 1,
+                            borderColor: P()["line-strong"],
+                            color: P().fg,
+                            fontFamily: FONT_MONO,
+                            fontSize: 12,
+                            fontVariant: TABULAR,
+                          }}
+                        />
+                      </View>
+                    </View>
+
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>
+                        Allowed remote hosts
+                      </Text>
+                      <Input
+                        value={allowedHosts()}
+                        onChange={(e) => allowedHosts.set(e.value)}
+                        placeholder="e.g. mypc.tail1234.ts.net"
+                        style={{
+                          height: 32,
+                          paddingHorizontal: 10,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: P().input,
+                          borderWidth: 1,
+                          borderColor: P()["line-strong"],
+                          color: P().fg,
+                          placeholderColor: P()["fg-3"],
+                          fontFamily: FONT_MONO,
+                          fontSize: 12,
+                        }}
+                      />
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                        Comma-separated hostnames allowed to access the gateway and console.
+                      </Text>
+                    </View>
+
+                    <View
+                      style={{
+                        padding: 12,
+                        borderRadius: RADIUS.md,
+                        backgroundColor: P().input,
+                        borderWidth: 1,
+                        borderColor: P().line,
+                        gap: 8,
+                      }}
+                    >
+                      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12, fontWeight: 500, color: P()["fg-2"] }}>
+                          Tailscale serve snippet
+                        </Text>
+                        <CopyBtn
+                          text={() => `tailscale serve --bg --https=8443 http://127.0.0.1:${endpointPort() || "8092"}`}
+                          compact={true}
+                          onCopied={() => showToast("Copied command")}
+                        />
+                      </View>
+                      <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["syn-key"], userSelect: "text" }}>
+                        {`tailscale serve --bg --https=8443 http://127.0.0.1:${endpointPort() || "8092"}`}
+                      </Text>
+                    </View>
+
+                    <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                      <Btn label="Save network settings" variant="primary" onPress={saveNetwork} />
+                    </View>
+                  </View>
+                </Panel>
+              </If>
+
+              {/* ---- Storage ---- */}
+              <If when={tab() === "storage"}>
+                <Panel>
+                  <PanelHead title="Storage" sub="Downloads, Hugging Face token, and session budget" />
+                  <View style={{ padding: 16, gap: 14 }}>
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>Models folder</Text>
+                      <View style={{ flexDirection: "row", gap: 8 }}>
+                        <Input
+                          value={modelsDir()}
+                          onChange={(e) => modelsDir.set(e.value)}
+                          placeholder="D:\\Models"
+                          style={{
+                            flex: 1,
+                            height: 32,
+                            paddingHorizontal: 10,
+                            borderRadius: RADIUS.md,
+                            backgroundColor: P().input,
+                            borderWidth: 1,
+                            borderColor: P()["line-strong"],
+                            color: P().fg,
+                            placeholderColor: P()["fg-3"],
+                            fontFamily: FONT_MONO,
+                            fontSize: 12,
+                          }}
+                        />
+                        <Btn label="Browse…" variant="secondary" onPress={pickModelsFolder} />
+                      </View>
+                      <If when={ws()?.models_dir_free_mb != null}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"], fontVariant: TABULAR }}>
+                          {`${fmtGbNum(ws()!.models_dir_free_mb!, 0)} GB free on this drive`}
+                        </Text>
                       </If>
                     </View>
-                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: C.textSub }}>
-                      {def().help}
-                    </Text>
-                    <If when={def().lo != null || def().hi != null}>
-                      <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, color: C.textMuted }}>
-                        {`Range: ${def().lo ?? "—"} .. ${def().hi ?? "—"} · Default: ${String(def().default)}`}
+
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>
+                        Hugging Face token
                       </Text>
+                      <Input
+                        value={hfToken()}
+                        masked={true}
+                        onChange={(e) => {
+                          hfToken.set(e.value);
+                          hfTouched.set(true);
+                        }}
+                        placeholder={ws()?.hf_token_set ? `Saved (${ws()!.hf_token_masked})` : "hf_… (required for gated repos)"}
+                        style={{
+                          height: 32,
+                          paddingHorizontal: 10,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: P().input,
+                          borderWidth: 1,
+                          borderColor: P()["line-strong"],
+                          color: P().fg,
+                          placeholderColor: P()["fg-3"],
+                          fontFamily: FONT_MONO,
+                          fontSize: 12,
+                        }}
+                      />
+                    </View>
+
+                    <View style={{ gap: 5 }}>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>
+                        Session cache budget (GB)
+                      </Text>
+                      <Input
+                        value={sessionCacheGb()}
+                        onChange={(e) => sessionCacheGb.set(e.value)}
+                        style={{
+                          width: 120,
+                          height: 32,
+                          paddingHorizontal: 10,
+                          borderRadius: RADIUS.md,
+                          backgroundColor: P().input,
+                          borderWidth: 1,
+                          borderColor: P()["line-strong"],
+                          color: P().fg,
+                          fontFamily: FONT_MONO,
+                          fontSize: 12,
+                          fontVariant: TABULAR,
+                        }}
+                      />
+                    </View>
+
+                    <If when={Boolean(ws()?.config_path)}>
+                      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingTop: 4, borderTopWidth: 1, borderColor: P().line }}>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["fg-3"], numberOfLines: 1, flexShrink: 1 }}>
+                          {ws()!.config_path}
+                        </Text>
+                        <CopyBtn text={() => ws()!.config_path} compact={true} onCopied={() => showToast("Copied config path")} />
+                      </View>
                     </If>
+
+                    <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
+                      <Btn label="Save storage settings" variant="primary" onPress={saveStorage} />
+                    </View>
                   </View>
-                  <View>{renderEditor(def)}</View>
-                </View>
-              );
-            }}
-          </Each>
+                </Panel>
+              </If>
+            </View>
+          </View>
         </View>
-      </SectionCard>
-    </Scroll>
+      </Scroll>
+    </View>
   );
 }

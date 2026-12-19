@@ -1,461 +1,581 @@
-import { Scroll, signal, Text, View } from "nsh";
-import { Button, Input, Progress } from "nsh/base";
+import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
+import { Input } from "nsh/base";
 import { ServerHost } from "modelator-native";
-import { ApiClient, ModelCatalogItem, ModelsCatalog, UiState } from "../api";
-import { ActionButton, Pill, SectionCard, ToggleSwitch } from "../components/Ui";
-import { C, FONT_MONO, FONT_SANS, fmtBytes, fmtEta, fmtSpeed } from "../theme";
+import {
+  ApiClient,
+  DownloadJob,
+  LibraryAddon,
+  LibraryVariant,
+  ModelsLibraryResp,
+  OverviewResp,
+} from "../api";
+import { showToast } from "../components/Shared";
+import {
+  Badge,
+  Banner,
+  Btn,
+  Dot,
+  EmptyState,
+  MeterBar,
+  PageTop,
+  Panel,
+  SectionTitle,
+  Segmented,
+} from "../components/Ui";
+import {
+  fmtBytes,
+  fmtDuration,
+  fmtGbNum,
+  fmtSpeed,
+  FONT_MONO,
+  FONT_SANS,
+  P,
+  RADIUS,
+  shortGpu,
+  TABULAR,
+} from "../theme";
+
+type LibFilter = "all" | "installed" | "available";
+
+function isActiveDownload(dl: DownloadJob | null | undefined): boolean {
+  if (!dl) return false;
+  const st = dl.status || dl.state || "";
+  return st === "downloading" || st === "preparing" || st === "queued" || st === "running";
+}
+
+function dlPct(dl: DownloadJob): number {
+  if (dl.progress != null) return Math.max(0, Math.min(100, Math.round(dl.progress <= 1 && !dl.percent ? dl.progress * 100 : dl.progress)));
+  if (dl.percent != null) return Math.max(0, Math.min(100, Math.round(dl.percent)));
+  const done = dl.downloaded_bytes ?? dl.bytes ?? 0;
+  const tot = dl.total_bytes ?? 0;
+  if (tot > 0) return Math.max(0, Math.min(100, Math.round((100 * done) / tot)));
+  return 0;
+}
 
 export function ModelsView(props: {
   api: () => ApiClient;
-  catalog: () => ModelsCatalog | null;
-  uiState: () => UiState | null;
-  configValues: () => Record<string, any>;
-  onRefresh: () => void;
-  onLoadModel: (id: "qwen4" | "m5") => void;
+  ov: () => OverviewResp | null;
+  onDeployVariant: (variantKey: string) => void;
+  onChangeStorage: () => void;
+  onRefreshOverview: () => void;
 }) {
-  const defaultBase = ServerHost.defaultModelsDir();
-  const qwenDest = signal(`${defaultBase}\\qwen4`);
-  const m5Dest = signal(`${defaultBase}\\mistral5-nano`);
-  const includeVision = signal(true);
-  const hfToken = signal("");
-  const showToken = signal(false);
-  const notice = signal<{ tone: "mint" | "red" | "blue"; text: string } | null>(null);
-  const scanning = signal(false);
+  const library = signal<ModelsLibraryResp | null>(null);
+  const loadErr = signal("");
+  const actionMsg = signal("");
+  const actionErr = signal("");
+  const filter = signal<LibFilter>("all");
+  const query = signal("");
 
-  function setNotice(tone: "mint" | "red" | "blue", text: string) {
-    notice.set({ tone, text });
-  }
-
-  async function pickAndScanExisting() {
-    const dir = ServerHost.pickFolder("Select folder containing existing Qwen4 or Mistral 5 Nano models", defaultBase);
-    if (!dir) return;
-    scanning.set(true);
+  async function load() {
     try {
-      const res = await props.api().scanFolder(dir, true);
-      const applied = Object.keys(res.applied || {});
-      if (applied.length > 0) {
-        setNotice("mint", `Detected & linked ${applied.join(", ")} from ${dir}`);
-      } else {
-        setNotice("blue", `Scanned ${dir} — no Qwen4 GGUF or Mistral 5 safetensors index found.`);
-      }
-      props.onRefresh();
+      const data = await props.api().getModels();
+      library.set(data);
+      loadErr.set("");
     } catch (e: any) {
-      setNotice("red", String(e?.message || e));
-    } finally {
-      scanning.set(false);
+      loadErr.set(String(e?.message || e));
     }
   }
 
-  async function pickModelFile(key: string, title: string, isFolder: boolean, exts = "") {
-    const cur = props.configValues()[key] || defaultBase;
-    const picked = isFolder
-      ? ServerHost.pickFolder(title, cur)
-      : ServerHost.pickFile(title, cur, "Model files", exts);
+  setTimeout(load, 0);
+
+  const hasDl = computed(() => {
+    for (const f of library()?.families ?? []) {
+      for (const m of f.models ?? []) {
+        if (m.variants.some((v) => isActiveDownload(v.download))) return true;
+        if (m.addons.some((a) => isActiveDownload(a.download))) return true;
+      }
+    }
+    return false;
+  });
+
+  const poll = setInterval(() => {
+    if (hasDl()) load();
+  }, 1500);
+  cleanup(() => clearInterval(poll));
+
+  const counts = computed(() => {
+    let total = 0;
+    let inst = 0;
+    for (const f of library()?.families ?? []) {
+      for (const m of f.models ?? []) {
+        for (const v of m.variants ?? []) {
+          total++;
+          if (v.installed) inst++;
+        }
+      }
+    }
+    return { total, inst, avail: Math.max(0, total - inst) };
+  });
+
+  const filteredFamilies = computed(() => {
+    const f = filter();
+    const q = query().trim().toLowerCase();
+    const out: {
+      id: string;
+      label: string;
+      models: {
+        id: string;
+        label: string;
+        meta: string;
+        description: string;
+        variants: LibraryVariant[];
+        addons: LibraryAddon[];
+      }[];
+    }[] = [];
+
+    for (const fam of library()?.families ?? []) {
+      const models = [];
+      for (const m of fam.models ?? []) {
+        const variants = m.variants.filter((v) => {
+          if (f === "installed" && !v.installed) return false;
+          if (f === "available" && v.installed) return false;
+          if (!q) return true;
+          return [fam.label, m.label, m.publisher, v.label, v.format, ...v.engines.map((e) => e.label)]
+            .join(" ")
+            .toLowerCase()
+            .includes(q);
+        });
+        const addons = f === "available" ? m.addons.filter((a) => !a.installed) : f === "installed" ? m.addons.filter((a) => a.installed) : m.addons;
+        if (variants.length === 0) continue;
+        const meta = [m.publisher || fam.publisher, m.license, m.params, (m.modalities || []).join(" + ")]
+          .filter(Boolean)
+          .join(" · ");
+        models.push({ id: m.id, label: m.label, meta, description: m.description, variants, addons });
+      }
+      if (models.length > 0) out.push({ id: fam.id, label: fam.label, models });
+    }
+    return out;
+  });
+
+  async function addFromFolder() {
+    const picked = ServerHost.pickFolder("Select folder containing model files", library()?.hardware.models_dir || "");
+    if (!picked) return;
+    actionMsg.set("");
+    actionErr.set("");
+    try {
+      const res = await props.api().addModelsFolder(picked);
+      if (res.registered.length > 0) {
+        showToast(`Added ${res.registered.length} model${res.registered.length === 1 ? "" : "s"}`);
+        actionMsg.set(`Registered ${res.registered.join(", ")}.`);
+      } else if (res.found.length > 0) {
+        actionErr.set(`Found files, but incomplete: ${res.found.map((x) => `${x.label}: ${x.problems.join(", ")}`).join("; ")}`);
+      } else {
+        actionErr.set("No supported model files were found in that folder.");
+      }
+      await load();
+      props.onRefreshOverview();
+    } catch (e: any) {
+      actionErr.set(String(e?.message || e));
+    }
+  }
+
+  async function startDownload(v: LibraryVariant) {
+    let dest = library()?.hardware.models_dir || "";
+    if (!dest) {
+      const suggested = ServerHost.defaultModelsDir();
+      dest = ServerHost.pickFolder("Choose models folder for download", suggested);
+      if (!dest) return;
+    }
+    actionMsg.set("");
+    actionErr.set("");
+    try {
+      await props.api().startDownload({ variant: v.key, dest_dir: dest });
+      showToast(`Downloading ${v.label}`);
+      await load();
+    } catch (e: any) {
+      actionErr.set(String(e?.message || e));
+    }
+  }
+
+  async function cancelDownload(key: string, addonId?: string) {
+    try {
+      await props.api().cancelDownload(key, addonId);
+      showToast("Download cancelled");
+      await load();
+    } catch (e: any) {
+      actionErr.set(String(e?.message || e));
+    }
+  }
+
+  async function changeModelsFolder() {
+    const picked = ServerHost.pickFolder("Select default models folder", library()?.hardware.models_dir || "");
     if (!picked) return;
     try {
-      await props.api().saveConfig({ [key]: picked });
-      setNotice("mint", `Saved ${key}: ${picked}`);
-      props.onRefresh();
+      await props.api().saveWorkspace({ models_dir: picked });
+      showToast("Updated models folder");
+      await load();
     } catch (e: any) {
-      setNotice("red", String(e?.message || e));
+      actionErr.set(String(e?.message || e));
     }
   }
 
-  async function saveToken() {
-    try {
-      await props.api().saveConfig({ hf_token: hfToken().trim() });
-      setNotice("mint", hfToken().trim() ? "Hugging Face token saved to modelator.json." : "Cleared Hugging Face token.");
-      props.onRefresh();
-    } catch (e: any) {
-      setNotice("red", String(e?.message || e));
-    }
-  }
-
-  async function triggerDownload(id: "qwen4" | "m5") {
-    const dest = (id === "qwen4" ? qwenDest() : m5Dest()).trim();
-    if (!dest) {
-      setNotice("red", "Choose a destination folder first.");
-      return;
-    }
-    try {
-      await props.api().startDownload({
-        model_id: id,
-        dest_dir: dest,
-        include_vision: id === "qwen4" ? includeVision() : false,
-        hf_token: hfToken().trim() || undefined,
-        save_token: hfToken().trim().length > 0,
-      });
-      setNotice("blue", `Started resumable Hugging Face download for ${id === "m5" ? "Mistral 5 Nano" : "Qwen4-35B-A3B"} → ${dest}`);
-      props.onRefresh();
-    } catch (e: any) {
-      setNotice("red", String(e?.message || e));
-    }
-  }
-
-  async function cancelDl(id: "qwen4" | "m5") {
-    try {
-      await props.api().cancelDownload(id);
-      setNotice("blue", `Paused/cancelled download for ${id}. Partial .part files are kept for instant resume.`);
-      props.onRefresh();
-    } catch (e: any) {
-      setNotice("red", String(e?.message || e));
-    }
-  }
-
-  function renderModelCard(item: () => ModelCatalogItem) {
-    const isM5 = () => item().id === "m5";
-    const destSig = () => (isM5() ? m5Dest : qwenDest);
-    const dl = () => item().download;
-    const isDownloading = () => dl()?.status === "downloading" || dl()?.status === "preparing";
-    const pct = () => {
-      const d = dl();
-      if (!d || !d.total_bytes) return 0;
-      return Math.min(100, (d.downloaded_bytes / d.total_bytes) * 100);
-    };
-    const needGb = () => item().size_gb + (!isM5() && includeVision() ? item().vision_gb : 0);
-    const freeGb = () => ServerHost.driveFreeGb(destSig()());
-    const lowDisk = () => freeGb() >= 0 && freeGb() < needGb();
-    const isLoaded = () => props.uiState()?.engine === "ready" && props.uiState()?.loaded_model === item().id;
-
-    return (
-      <SectionCard
-        title={isM5() ? "Mistral 5 Nano · 95B-A7B (m5 engine)" : "Qwen4-35B-A3B (modelator engine)"}
-        accent={isM5() ? C.mint : C.blue}
-        right={
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            <Pill
-              label={
-                isDownloading()
-                  ? `DOWNLOADING ${pct().toFixed(1)}%`
-                  : isLoaded()
-                  ? "LOADED & READY"
-                  : item().ready
-                  ? "READY TO LOAD"
-                  : "FILES NEEDED"
-              }
-              tone={isDownloading() ? "blue" : isLoaded() ? "mint" : item().ready ? "green" : "amber"}
-              dot={true}
-            />
-            <ActionButton
-              label={isLoaded() ? "Loaded" : "Load Model"}
-              variant={item().ready && !isLoaded() ? "primary" : "secondary"}
-              disabled={!item().ready || isLoaded() || props.uiState()?.engine === "loading"}
-              compact={true}
-              onPress={() => props.onLoadModel(item().id)}
-            />
-          </View>
-        }
-      >
-        <View style={{ gap: 16 }}>
-          {/* Summary */}
-          <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-            <View style={{ gap: 3 }}>
-              <Text style={{ fontFamily: FONT_SANS, fontSize: 14, fontWeight: 600, color: C.text }}>
-                {item().subtitle}
-              </Text>
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: C.textMuted }}>
-                {`Format: ${item().format} · ~${item().size_gb.toFixed(1)} GB`}
-              </Text>
-            </View>
-            <Button
-              onPress={() =>
-                ServerHost.openUrl(
-                  isM5()
-                    ? "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview"
-                    : "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
-                )
-              }
-              style={{
-                paddingHorizontal: 10,
-                paddingVertical: 5,
-                borderRadius: 7,
-                backgroundColor: C.bgCard2,
-                borderWidth: 1,
-                borderColor: C.border,
-              }}
-            >
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: C.blue }}>
-                Open on Hugging Face ↗
-              </Text>
-            </Button>
-          </View>
-
-          {/* Local File Locations */}
-          <View style={{ backgroundColor: C.bgInput, borderRadius: 10, borderWidth: 1, borderColor: C.border, padding: 14, gap: 10 }}>
-            <Text style={{ fontFamily: FONT_MONO, fontSize: 11, letterSpacing: 1.2, color: C.textSub }}>
-              LOCAL MODEL LOCATION (CHOOSE EXISTING FILES)
-            </Text>
-
-            <If
-              when={isM5()}
-              else={
-                <View style={{ gap: 8 }}>
-                  <Each
-                    of={[
-                      { key: "model", label: "Weights GGUF", ok: item().checks.model, folder: false, exts: "gguf", path: item().paths.model },
-                      { key: "ngram", label: "N-gram Engram", ok: item().checks.ngram, folder: false, exts: "gguf_file,gguf", path: item().paths.ngram },
-                      { key: "tokenizer", label: "Tokenizer Folder", ok: item().checks.tokenizer, folder: true, exts: "", path: item().paths.tokenizer },
-                      { key: "mmproj", label: "Vision (Optional)", ok: item().checks.vision, folder: false, exts: "gguf", path: item().paths.mmproj },
-                    ]}
-                    key={(r) => r.key}
-                  >
-                    {(row) => (
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                        <View
-                          style={{
-                            width: 8,
-                            height: 8,
-                            borderRadius: 4,
-                            backgroundColor: row().ok ? C.green : row().key === "mmproj" ? C.textMuted : C.amber,
-                          }}
-                        />
-                        <Text style={{ width: 122, fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 600, color: C.textSub }}>
-                          {row().label}
-                        </Text>
-                        <Text
-                          style={{ flex: 1, fontFamily: FONT_MONO, fontSize: 11.5, color: row().path ? C.text : C.textMuted, numberOfLines: 1 }}
-                        >
-                          {row().path || "(not set)"}
-                        </Text>
-                        <ActionButton
-                          label="Browse…"
-                          compact={true}
-                          onPress={() => pickModelFile(row().key, `Choose ${row().label}`, row().folder, row().exts)}
-                        />
-                        <If when={Boolean(row().path)}>
-                          <ActionButton
-                            label="Open"
-                            compact={true}
-                            variant="ghost"
-                            onPress={() => ServerHost.openFolder(row().path)}
-                          />
-                        </If>
-                      </View>
-                    )}
-                  </Each>
-                </View>
-              }
-            >
-              <View style={{ gap: 8 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-                  <View
-                    style={{
-                      width: 8,
-                      height: 8,
-                      borderRadius: 4,
-                      backgroundColor: item().checks.safetensors && item().checks.tekken ? C.green : C.amber,
-                    }}
-                  />
-                  <Text style={{ width: 138, fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 600, color: C.textSub }}>
-                    Safetensors Folder
-                  </Text>
-                  <Text
-                    style={{ flex: 1, fontFamily: FONT_MONO, fontSize: 11.5, color: item().paths.m5_model ? C.text : C.textMuted, numberOfLines: 1 }}
-                  >
-                    {item().paths.m5_model || "(not set — choose folder with consolidated.safetensors.index.json & tekken.json)"}
-                  </Text>
-                  <ActionButton
-                    label="Choose Folder…"
-                    compact={true}
-                    onPress={() => pickModelFile("m5_model", "Choose Mistral 5 Nano safetensors folder", true)}
-                  />
-                  <If when={Boolean(item().paths.m5_model)}>
-                    <ActionButton
-                      label="Open"
-                      compact={true}
-                      variant="ghost"
-                      onPress={() => ServerHost.openFolder(item().paths.m5_model)}
-                    />
-                  </If>
-                </View>
-                <View style={{ flexDirection: "row", gap: 14, paddingLeft: 18 }}>
-                  <Pill label={item().checks.safetensors ? "safetensors index OK" : "safetensors missing"} tone={item().checks.safetensors ? "green" : "amber"} />
-                  <Pill label={item().checks.tekken ? "tekken.json OK" : "tekken.json missing"} tone={item().checks.tekken ? "green" : "amber"} />
-                  <Pill label={item().checks.dll ? "m5.dll OK" : "m5.dll missing"} tone={item().checks.dll ? "green" : "red"} />
-                </View>
-              </View>
-            </If>
-          </View>
-
-          {/* Direct Hugging Face Download Panel */}
-          <View style={{ backgroundColor: C.bgInput, borderRadius: 10, borderWidth: 1, borderColor: C.border, padding: 14, gap: 12 }}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 11, letterSpacing: 1.2, color: C.textSub }}>
-                DOWNLOAD DIRECTLY FROM HUGGING FACE (RESUMABLE)
-              </Text>
-              <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: lowDisk() ? C.amber : C.textSub }}>
-                {freeGb() >= 0
-                  ? `${freeGb().toFixed(1)} GB free on target drive (needs ~${needGb().toFixed(1)} GB)`
-                  : `Needs ~${needGb().toFixed(1)} GB`}
-              </Text>
-            </View>
-
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-              <Input
-                value={destSig()()}
-                placeholder="Destination folder for model files…"
-                onChange={(e) => destSig().set(e.value)}
-                style={{
-                  flex: 1,
-                  height: 36,
-                  paddingHorizontal: 11,
-                  borderRadius: 8,
-                  backgroundColor: C.bgCard,
-                  borderWidth: 1,
-                  borderColor: C.borderStrong,
-                  color: C.text,
-                  fontFamily: FONT_MONO,
-                  fontSize: 12,
-                }}
-              />
-              <ActionButton
-                label="Choose Folder…"
-                compact={true}
-                onPress={() => {
-                  const p = ServerHost.pickFolder("Choose download destination folder", destSig()());
-                  if (p) destSig().set(p);
-                }}
-              />
-              <If
-                when={isDownloading()}
-                else={
-                  <ActionButton
-                    label={dl()?.status === "cancelled" || dl()?.status === "error" ? "Resume Download" : "Download"}
-                    variant="primary"
-                    compact={true}
-                    onPress={() => triggerDownload(item().id)}
-                  />
-                }
-              >
-                <ActionButton label="Pause / Cancel" variant="danger" compact={true} onPress={() => cancelDl(item().id)} />
-              </If>
-            </View>
-
-            <If when={!isM5()}>
-              <ToggleSwitch
-                checked={includeVision()}
-                onChange={(v) => includeVision.set(v)}
-                label="Include vision encoder (mmproj-BF16.gguf, +0.9 GB) for image input in Chat"
-              />
-            </If>
-
-            {/* Live Download Progress */}
-            <If when={Boolean(dl())}>
-              <View style={{ gap: 8, paddingTop: 4 }}>
-                <Progress
-                  value={pct()}
-                  indeterminate={dl()?.status === "preparing"}
-                  trackStyle={{ height: 8, borderRadius: 4, backgroundColor: "rgba(255,255,255,0.08)" }}
-                  indicatorStyle={{
-                    height: 8,
-                    borderRadius: 4,
-                    backgroundColor:
-                      dl()?.status === "error" ? C.red : dl()?.status === "completed" ? C.green : C.mint,
-                  }}
-                />
-                <View style={{ flexDirection: "row", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                  <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: C.text }}>
-                    {`${dl()?.current_file || ""} (${dl()?.files_done ?? 0}/${dl()?.files_total ?? 0} files)`}
-                  </Text>
-                  <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: C.mint }}>
-                    {`${fmtBytes(dl()?.downloaded_bytes ?? 0)} / ${fmtBytes(dl()?.total_bytes ?? 0)} · ${fmtSpeed(dl()?.speed_bps ?? 0)} · ETA ${fmtEta(dl()?.eta_s)}`}
-                  </Text>
-                </View>
-                <If when={Boolean(dl()?.error)}>
-                  <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: C.red }}>
-                    {`Download error: ${dl()?.error ?? ""}`}
-                  </Text>
-                </If>
-              </View>
-            </If>
-          </View>
-        </View>
-      </SectionCard>
-    );
-  }
+  const gpus = computed(() => library()?.hardware.gpus ?? props.ov()?.gpus ?? []);
+  const gpuTotMb = computed(() => gpus().reduce((a, g) => a + (g.mem_total_mb || 0), 0));
+  const gpuNames = computed(() => gpus().map((g) => shortGpu(g.name)).join(" + "));
+  const ram = computed(() => library()?.hardware.ram ?? props.ov()?.ram ?? null);
+  const modelsDir = computed(() => library()?.hardware.models_dir || "Not set");
+  const freeMb = computed(() => library()?.hardware.models_dir_free_mb ?? null);
 
   return (
-    <Scroll style={{ flex: 1, backgroundColor: C.bg }} contentStyle={{ padding: 24, gap: 18 }}>
-      <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "flex-end", gap: 16 }}>
-        <View style={{ gap: 4 }}>
-          <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, letterSpacing: 1.5, color: C.mint }}>
-            MODEL MANAGER
-          </Text>
-          <Text style={{ fontFamily: FONT_SANS, fontSize: 26, fontWeight: 700, color: C.text }}>
-            Models &amp; Downloads
-          </Text>
-          <Text style={{ fontFamily: FONT_SANS, fontSize: 13.5, color: C.textSub }}>
-            Download official weights straight from Hugging Face or point Modelator to your existing local folders.
-          </Text>
-        </View>
-        <ActionButton
-          label={scanning() ? "Scanning…" : "Scan Existing Folder…"}
-          variant="primary"
-          disabled={scanning()}
-          onPress={pickAndScanExisting}
-        />
-      </View>
+    <View style={{ flex: 1, backgroundColor: "transparent" }}>
+      <PageTop
+        title="Models"
+        right={
+          <Btn label="Add from folder" variant="secondary" onPress={addFromFolder} />
+        }
+      />
 
-      <If when={Boolean(notice())}>
-        <View
-          style={{
-            padding: 12,
-            borderRadius: 10,
-            backgroundColor: notice()?.tone === "red" ? C.redBg : notice()?.tone === "blue" ? C.blueBg : C.mintBg,
-            borderWidth: 1,
-            borderColor: notice()?.tone === "red" ? "rgba(248,81,73,0.35)" : C.borderMint,
-            flexDirection: "row",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <Text
-            style={{
-              fontFamily: FONT_MONO,
-              fontSize: 12,
-              color: notice()?.tone === "red" ? C.red : notice()?.tone === "blue" ? C.blue : C.mint,
-            }}
-          >
-            {notice()?.text ?? ""}
-          </Text>
-          <ActionButton label="Dismiss" compact={true} variant="ghost" onPress={() => notice.set(null)} />
-        </View>
-      </If>
-
-      {/* Model Cards (Mistral 5 Nano first, then Qwen4-35B-A3B) */}
-      <Each of={[...(props.catalog()?.models ?? [])].reverse()} key={(m) => m.id}>
-        {(item) => renderModelCard(item)}
-      </Each>
-
-      {/* Hugging Face Access Token Card */}
-      <SectionCard title="Hugging Face Authentication (Optional)">
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-          <Input
-            value={hfToken()}
-            masked={!showToken()}
-            placeholder={props.configValues().hf_token ? "Token saved in modelator.json (enter new token to replace)" : "hf_... (optional; only needed for gated repos or higher rate limits)"}
-            onChange={(e) => hfToken.set(e.value)}
-            style={{
-              flex: 1,
-              height: 36,
-              paddingHorizontal: 11,
-              borderRadius: 8,
-              backgroundColor: C.bgInput,
-              borderWidth: 1,
-              borderColor: C.borderStrong,
-              color: C.text,
-              fontFamily: FONT_MONO,
-              fontSize: 12,
-            }}
+      <Scroll style={{ flex: 1 }}>
+        <View style={{ padding: 24, gap: 16, maxWidth: 1220, width: "100%", alignSelf: "center" }}>
+          <SectionTitle
+            title=""
+            desc="Supported models and their variants, checked against this machine. Installed variants can be deployed as many times as you need."
           />
-          <ActionButton
-            label={showToken() ? "Hide" : "Show"}
-            compact={true}
-            onPress={() => showToken.set(!showToken())}
-          />
-          <ActionButton label="Save Token" compact={true} variant="secondary" onPress={saveToken} />
+
+          <If when={Boolean(loadErr())}>
+            <Banner tone="err" text={loadErr()} />
+          </If>
+          <If when={Boolean(actionMsg())}>
+            <Banner tone="ok" text={actionMsg()} />
+          </If>
+          <If when={Boolean(actionErr())}>
+            <Banner tone="err" text={actionErr()} />
+          </If>
+
+          {/* Machine summary bar */}
+          <Panel>
+            <View style={{ flexDirection: "row", alignItems: "center" }}>
+              <View style={{ flex: 1.1, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>GPU memory</Text>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR, numberOfLines: 1 }}>
+                  {gpuTotMb() > 0 ? `${fmtGbNum(gpuTotMb())} GB${gpuNames() ? ` · ${gpuNames()}` : ""}` : "—"}
+                </Text>
+              </View>
+              <View style={{ flex: 0.65, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>System memory</Text>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                  {ram()?.total_mb ? `${fmtGbNum(ram()!.total_mb)} GB` : "—"}
+                </Text>
+              </View>
+              <View style={{ flex: 1.6, paddingHorizontal: 16, paddingVertical: 12, gap: 2, minWidth: 0 }}>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Models folder</Text>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P().fg, numberOfLines: 1, flexShrink: 1 }}>
+                    {modelsDir()}
+                  </Text>
+                  <If when={freeMb() != null}>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR, flexShrink: 0 }}>
+                      {`· ${fmtGbNum(freeMb()!, freeMb()! >= 102400 ? 0 : 1)} GB free`}
+                    </Text>
+                  </If>
+                </View>
+              </View>
+              <View style={{ paddingHorizontal: 14 }}>
+                <Btn label="Change" variant="ghost" compact={true} onPress={changeModelsFolder} />
+              </View>
+            </View>
+          </Panel>
+
+          {/* Filter + search */}
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+            <Segmented
+              value={filter()}
+              onChange={(v) => filter.set(v as LibFilter)}
+              options={[
+                { value: "all", label: "All", count: counts().total },
+                { value: "installed", label: "Installed", count: counts().inst },
+                { value: "available", label: "Available", count: counts().avail },
+              ]}
+            />
+            <Input
+              value={query()}
+              onChange={(e) => query.set(e.value)}
+              placeholder="Search models"
+              style={{
+                width: 240,
+                height: 30,
+                paddingHorizontal: 10,
+                borderRadius: RADIUS.md,
+                backgroundColor: P().input,
+                borderWidth: 1,
+                borderColor: P()["line-strong"],
+                color: P().fg,
+                placeholderColor: P()["fg-3"],
+                fontFamily: FONT_SANS,
+                fontSize: 12.5,
+              }}
+            />
+          </View>
+
+          {/* Library table */}
+          <Panel>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+                paddingHorizontal: 16,
+                height: 36,
+                borderBottomWidth: 1,
+                borderColor: P().line,
+              }}
+            >
+              <Text style={{ flex: 1.5, minWidth: 180, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                Model / variant
+              </Text>
+              <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                Size
+              </Text>
+              <Text style={{ width: 132, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                Engine
+              </Text>
+              <Text style={{ flex: 1.1, minWidth: 150, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                On this machine
+              </Text>
+              <Text style={{ flex: 1, minWidth: 140, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                Status
+              </Text>
+              <View style={{ width: 96 }} />
+            </View>
+
+            <If
+              when={filteredFamilies().length > 0}
+              else={
+                <EmptyState
+                  compact={true}
+                  title={library() ? "No models match" : "Loading model catalog…"}
+                  desc={library() ? "Try another filter or search query." : undefined}
+                />
+              }
+            >
+              <Each of={filteredFamilies()} key={(f) => f.id}>
+                {(fam) => (
+                  <View>
+                    {/* Family row */}
+                    <View
+                      style={{
+                        paddingHorizontal: 16,
+                        paddingVertical: 7,
+                        backgroundColor: P()["surface-2"],
+                        borderBottomWidth: 1,
+                        borderColor: P().line,
+                      }}
+                    >
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, fontWeight: 600, color: P()["fg-2"] }}>
+                        {fam().label}
+                      </Text>
+                    </View>
+
+                    <Each of={fam().models} key={(m) => m.id}>
+                      {(mod) => (
+                        <View>
+                          {/* Model header row */}
+                          <View
+                            style={{
+                              paddingHorizontal: 16,
+                              paddingVertical: 10,
+                              borderBottomWidth: 1,
+                              borderColor: P().line,
+                              gap: 2,
+                            }}
+                          >
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 13.5, fontWeight: 600, color: P().fg }}>
+                              {mod().label}
+                            </Text>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
+                              {mod().meta}
+                            </Text>
+                          </View>
+
+                          {/* Variant rows */}
+                          <Each of={mod().variants} key={(v) => v.key}>
+                            {(v) => {
+                              const dl = () => v().download;
+                              const downloading = () => isActiveDownload(dl());
+                              const fitLvl = () => v().fit?.level || (v().fit?.fits ? "ok" : "bad");
+                              const fitDot = () => (fitLvl() === "ok" ? "ok" : fitLvl() === "tight" ? "warn" : "err");
+                              return (
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 12,
+                                    paddingLeft: 32,
+                                    paddingRight: 16,
+                                    paddingVertical: 11,
+                                    borderBottomWidth: 1,
+                                    borderColor: P().line,
+                                  }}
+                                >
+                                  <View style={{ flex: 1.5, minWidth: 164, gap: 2 }}>
+                                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg }}>
+                                      {v().label}
+                                    </Text>
+                                    <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: P()["fg-3"] }}>
+                                      {v().format || v().id}
+                                    </Text>
+                                  </View>
+
+                                  <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                                    {v().size_bytes ? fmtBytes(v().size_bytes) : "—"}
+                                  </Text>
+
+                                  <Text style={{ width: 132, fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"], numberOfLines: 1 }}>
+                                    {v().engines.map((e) => e.label).join(", ") || "—"}
+                                  </Text>
+
+                                  <View style={{ flex: 1.1, minWidth: 150, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                    <Dot kind={fitDot()} size={6} />
+                                    <Text
+                                      style={{
+                                        fontFamily: FONT_SANS,
+                                        fontSize: 12,
+                                        color: fitLvl() === "bad" ? P().err : fitLvl() === "tight" ? P().warn : P()["fg-2"],
+                                        numberOfLines: 1,
+                                        flexShrink: 1,
+                                      }}
+                                    >
+                                      {v().fit?.reason || (fitLvl() === "ok" ? "Fits" : "Too large")}
+                                    </Text>
+                                  </View>
+
+                                  <View style={{ flex: 1, minWidth: 140 }}>
+                                    <If
+                                      when={downloading()}
+                                      else={
+                                        <If
+                                          when={v().installed}
+                                          else={
+                                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
+                                              Not installed
+                                            </Text>
+                                          }
+                                        >
+                                          <If
+                                            when={v().used_by.length > 0}
+                                            else={
+                                              <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"] }}>
+                                                Installed · not deployed
+                                              </Text>
+                                            }
+                                          >
+                                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                                              <Each of={v().used_by} key={(n) => n}>
+                                                {(name) => <Badge label={name()} mono={true} />}
+                                              </Each>
+                                            </View>
+                                          </If>
+                                        </If>
+                                      }
+                                    >
+                                      <MeterBar
+                                        rightText={`${dlPct(dl()!)}%${dl()!.speed_bps ? ` · ${fmtSpeed(dl()!.speed_bps)}` : ""}${dl()!.eta_s ? ` · ${fmtDuration(dl()!.eta_s)}` : ""}`}
+                                        segments={[{ key: "dl", pct: dlPct(dl()!), color: P().accent }]}
+                                        height={5}
+                                      />
+                                    </If>
+                                  </View>
+
+                                  <View style={{ width: 96, alignItems: "flex-end" }}>
+                                    <If when={downloading()}>
+                                      <Btn
+                                        label="Cancel"
+                                        variant="danger"
+                                        compact={true}
+                                        onPress={() => cancelDownload(v().key)}
+                                      />
+                                    </If>
+                                    <If when={!downloading() && v().installed}>
+                                      <Btn
+                                        label="Deploy"
+                                        variant="primary"
+                                        compact={true}
+                                        onPress={() => props.onDeployVariant(v().key)}
+                                      />
+                                    </If>
+                                    <If when={!downloading() && !v().installed}>
+                                      <Btn
+                                        label="Download"
+                                        variant="secondary"
+                                        compact={true}
+                                        disabled={fitLvl() === "bad"}
+                                        onPress={() => startDownload(v())}
+                                      />
+                                    </If>
+                                  </View>
+                                </View>
+                              );
+                            }}
+                          </Each>
+
+                          {/* Add-on rows */}
+                          <Each of={mod().addons} key={(a) => a.key}>
+                            {(a) => {
+                              const dl = () => a().download;
+                              const downloading = () => isActiveDownload(dl());
+                              return (
+                                <View
+                                  style={{
+                                    flexDirection: "row",
+                                    alignItems: "center",
+                                    gap: 12,
+                                    paddingLeft: 32,
+                                    paddingRight: 16,
+                                    paddingVertical: 9,
+                                    borderBottomWidth: 1,
+                                    borderColor: P().line,
+                                    opacity: 0.9,
+                                  }}
+                                >
+                                  <View style={{ flex: 1.5, minWidth: 164, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                    <Badge label="Add-on" />
+                                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>
+                                      {a().label}
+                                    </Text>
+                                  </View>
+                                  <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR }}>
+                                    {a().size_bytes ? fmtBytes(a().size_bytes) : "—"}
+                                  </Text>
+                                  <View style={{ width: 132 }} />
+                                  <View style={{ flex: 1.1, minWidth: 150 }} />
+                                  <View style={{ flex: 1, minWidth: 140 }}>
+                                    <If when={downloading()}>
+                                      <MeterBar
+                                        rightText={`${dlPct(dl()!)}%`}
+                                        segments={[{ key: "adl", pct: dlPct(dl()!), color: P().accent }]}
+                                        height={5}
+                                      />
+                                    </If>
+                                    <If when={!downloading()}>
+                                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: a().installed ? P()["fg-2"] : P()["fg-3"] }}>
+                                        {a().installed ? "Installed" : "Not installed"}
+                                      </Text>
+                                    </If>
+                                  </View>
+                                  <View style={{ width: 96, alignItems: "flex-end" }}>
+                                    <If when={downloading()}>
+                                      <Btn
+                                        label="Cancel"
+                                        variant="danger"
+                                        compact={true}
+                                        onPress={() => cancelDownload(mod().id, a().id)}
+                                      />
+                                    </If>
+                                  </View>
+                                </View>
+                              );
+                            }}
+                          </Each>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                )}
+              </Each>
+            </If>
+          </Panel>
         </View>
-      </SectionCard>
-    </Scroll>
+      </Scroll>
+    </View>
   );
 }

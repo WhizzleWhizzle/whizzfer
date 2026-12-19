@@ -1,9 +1,10 @@
-//! Native Windows host integration for the Modelator desktop application:
-//! - Locates & spawns the bundled Python UI/API server (`server/ui_server.py`) with CREATE_NO_WINDOW
-//!   attached to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so all child processes
-//!   (including CUDA engine workers) terminate cleanly when the desktop app closes.
-//! - Native Windows Explorer folder & file pickers (`rfd`), drive free-space queries, clipboard copy,
-//!   and Explorer / browser open helpers.
+//! Native desktop host integration (Windows & Linux) for the Modelator desktop application:
+//! - Locates & spawns the bundled Python UI/API server (`server/ui_server.py`) attached to a
+//!   Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on Windows or a dedicated process
+//!   group + `PR_SET_PDEATHSIG(SIGTERM)` on Linux so all child processes (including CUDA engine
+//!   workers) terminate cleanly when the desktop app closes.
+//! - Native folder & file pickers (`rfd` on Windows/macOS; `zenity`/`kdialog`/`yad` on Linux),
+//!   drive free-space queries, clipboard copy, and file manager / browser open helpers.
 
 use nsh_core::prelude::*;
 use serde::Serialize;
@@ -19,6 +20,8 @@ use std::time::Duration;
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 
 #[native_module("modelator-native")]
 fn native(registry: &mut Registry) {
@@ -50,6 +53,24 @@ impl ManagedServer {
                     );
                 }
                 self.job_handle = 0;
+            }
+        }
+        #[cfg(unix)]
+        {
+            let pgid = self.child.id() as libc::pid_t;
+            if pgid > 0 {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGTERM);
+                }
+                for _ in 0..20 {
+                    if !matches!(self.child.try_wait(), Ok(None)) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
             }
         }
         let _ = self.child.kill();
@@ -111,6 +132,7 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
     // 2. Portable bundle next to current_exe() (or parent directories in dev builds)
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
+        let exe = exe.canonicalize().unwrap_or(exe);
         let mut cur = exe.parent().map(Path::to_path_buf);
         for _ in 0..6 {
             if let Some(dir) = cur {
@@ -129,6 +151,7 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
         }
     }
     // Common repo path fallback for dev runs
+    #[cfg(windows)]
     candidates.push(PathBuf::from(r"D:\Repos\modelator"));
 
     for root in candidates {
@@ -142,39 +165,110 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
 }
 
 fn resolve_config_path(root: &Path) -> PathBuf {
-    let local = root.join("modelator.json");
-    if local.exists() {
-        if std::fs::OpenOptions::new().write(true).open(&local).is_ok() {
-            return local;
-        }
-    } else {
-        let probe = root.join(".modelator_write_probe");
-        if std::fs::write(&probe, b"").is_ok() {
-            let _ = std::fs::remove_file(&probe);
-            return local;
+    if let Ok(env_cfg) = std::env::var("MODELATOR_CONFIG") {
+        if !env_cfg.trim().is_empty() {
+            return PathBuf::from(env_cfg);
         }
     }
-    // Installed in a read-only location (e.g. Program Files): store config in %LOCALAPPDATA%\Modelator
+    let local = root.join("modelator.json");
+    if !root.join(".installed").exists() {
+        if local.exists() {
+            if std::fs::OpenOptions::new().write(true).open(&local).is_ok() {
+                return local;
+            }
+        } else {
+            let probe = root.join(".modelator_write_probe");
+            if std::fs::write(&probe, b"").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return local;
+            }
+        }
+    }
+    // Installed in a read-only location: store config in per-user app data dir
+    #[cfg(windows)]
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         let dir = PathBuf::from(la).join("Modelator");
         let _ = std::fs::create_dir_all(&dir);
         return dir.join("modelator.json");
     }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")));
+        if let Some(b) = base {
+            let dir = b.join("modelator");
+            let _ = std::fs::create_dir_all(&dir);
+            return dir.join("modelator.json");
+        }
+    }
     local
 }
 
 fn find_python_in(root: &Path) -> Option<(PathBuf, bool)> {
-    // Portable bundled Python runtime first
-    let portable = root.join("runtime").join("python").join("python.exe");
-    if portable.exists() {
-        return Some((portable, true));
+    #[cfg(windows)]
+    {
+        // Portable bundled Python runtime first
+        let portable = root.join("runtime").join("python").join("python.exe");
+        if portable.exists() {
+            return Some((portable, true));
+        }
+        if let Ok(env_py) = std::env::var("MODELATOR_PY") {
+            let p = PathBuf::from(env_py);
+            if p.is_file() {
+                return Some((p, false));
+            }
+        }
+        // Repo .venv next
+        let venv = root.join(".venv").join("Scripts").join("python.exe");
+        if venv.exists() {
+            return Some((venv, false));
+        }
+        if let Ok(ve) = std::env::var("VIRTUAL_ENV") {
+            let p = PathBuf::from(ve).join("Scripts").join("python.exe");
+            if p.is_file() {
+                return Some((p, false));
+            }
+        }
+        None
     }
-    // Repo .venv next
-    let venv = root.join(".venv").join("Scripts").join("python.exe");
-    if venv.exists() {
-        return Some((venv, false));
+    #[cfg(not(windows))]
+    {
+        // Portable bundled standalone Python runtime first
+        let portable = root.join("runtime").join("python").join("bin").join("python3");
+        if portable.exists() {
+            return Some((portable, true));
+        }
+        if let Ok(env_py) = std::env::var("MODELATOR_PY") {
+            let p = PathBuf::from(env_py);
+            if p.is_file() {
+                return Some((p, false));
+            }
+        }
+        // Repo .venv next
+        let venv = root.join(".venv").join("bin").join("python3");
+        if venv.exists() {
+            return Some((venv, false));
+        }
+        if let Ok(ve) = std::env::var("VIRTUAL_ENV") {
+            let p = PathBuf::from(ve).join("bin").join("python3");
+            if p.is_file() {
+                return Some((p, false));
+            }
+        }
+        // System python3 on PATH as fallback
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("python3");
+                if cand.is_file() {
+                    return Some((cand, false));
+                }
+            }
+        }
+        None
     }
-    None
 }
 
 #[cfg(windows)]
@@ -245,7 +339,12 @@ impl ServerHost {
     /// Starts the bundled Modelator server (or attaches if already listening on `ui_port`).
     /// Returns JSON `{ ok, url, port, external, bundled, pid, root, python, error }`.
     pub fn start_bundled_server(ui_port: u32) -> String {
-        let port = if ui_port == 0 { 8093 } else { ui_port };
+        // 0 = default: MODELATOR_UI_PORT (dev override, e.g. a fake-engine demo server) or 8093.
+        let port = if ui_port == 0 {
+            std::env::var("MODELATOR_UI_PORT").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(8093)
+        } else {
+            ui_port
+        };
         let url = format!("http://127.0.0.1:{port}");
         let mut st = match state().lock() {
             Ok(g) => g,
@@ -317,6 +416,17 @@ impl ServerHost {
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setpgid(0, 0);
+                #[cfg(target_os = "linux")]
+                {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                }
+                Ok(())
+            });
         }
 
         match cmd.spawn() {
@@ -444,48 +554,161 @@ impl ServerHost {
         "{}".to_owned()
     }
 
-    /// Opens the native Windows folder picker dialog. Returns the selected path or `""` if cancelled.
+    /// Opens the native folder picker dialog. Returns the selected path or `""` if cancelled.
     pub fn pick_folder(title: String, initial_dir: String) -> String {
-        let mut dlg = rfd::FileDialog::new();
-        if !title.is_empty() {
-            dlg = dlg.set_title(&title);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut dlg = rfd::FileDialog::new();
+            if !title.is_empty() {
+                dlg = dlg.set_title(&title);
+            }
+            if !initial_dir.is_empty() && Path::new(&initial_dir).is_dir() {
+                dlg = dlg.set_directory(&initial_dir);
+            }
+            dlg.pick_folder()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
         }
-        if !initial_dir.is_empty() && Path::new(&initial_dir).is_dir() {
-            dlg = dlg.set_directory(&initial_dir);
-        }
-        dlg.pick_folder()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default()
-    }
-
-    /// Opens the native Windows file picker dialog. `exts` is comma-separated (e.g. `"gguf,gguf_file"`).
-    pub fn pick_file(title: String, initial_dir: String, filter_name: String, exts: String) -> String {
-        let mut dlg = rfd::FileDialog::new();
-        if !title.is_empty() {
-            dlg = dlg.set_title(&title);
-        }
-        if !initial_dir.is_empty() {
-            let p = Path::new(&initial_dir);
-            if p.is_dir() {
-                dlg = dlg.set_directory(p);
-            } else if let Some(parent) = p.parent() {
-                if parent.is_dir() {
-                    dlg = dlg.set_directory(parent);
+        #[cfg(target_os = "linux")]
+        {
+            let start_dir = if !initial_dir.is_empty() && Path::new(&initial_dir).is_dir() {
+                Some(initial_dir)
+            } else {
+                None
+            };
+            for prog in ["zenity", "yad"] {
+                let mut cmd = Command::new(prog);
+                cmd.args(["--file-selection", "--directory"]);
+                if !title.is_empty() {
+                    cmd.arg(format!("--title={title}"));
+                }
+                if let Some(ref d) = start_dir {
+                    let with_slash = if d.ends_with('/') { d.clone() } else { format!("{d}/") };
+                    cmd.arg(format!("--filename={with_slash}"));
+                }
+                if let Ok(out) = cmd.stderr(Stdio::null()).output() {
+                    return if out.status.success() {
+                        String::from_utf8_lossy(&out.stdout)
+                            .trim_end_matches(&['\r', '\n'][..])
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
                 }
             }
+            let mut cmd = Command::new("kdialog");
+            cmd.arg("--getexistingdirectory");
+            cmd.arg(start_dir.as_deref().unwrap_or("."));
+            if !title.is_empty() {
+                cmd.args(["--title", &title]);
+            }
+            if let Ok(out) = cmd.stderr(Stdio::null()).output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout)
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_owned();
+                }
+            }
+            String::new()
         }
-        let ext_list: Vec<&str> = exts
-            .split(',')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !ext_list.is_empty() {
+    }
+
+    /// Opens the native file picker dialog. `exts` is comma-separated (e.g. `"gguf,gguf_file"`).
+    pub fn pick_file(title: String, initial_dir: String, filter_name: String, exts: String) -> String {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut dlg = rfd::FileDialog::new();
+            if !title.is_empty() {
+                dlg = dlg.set_title(&title);
+            }
+            if !initial_dir.is_empty() {
+                let p = Path::new(&initial_dir);
+                if p.is_dir() {
+                    dlg = dlg.set_directory(p);
+                } else if let Some(parent) = p.parent() {
+                    if parent.is_dir() {
+                        dlg = dlg.set_directory(parent);
+                    }
+                }
+            }
+            let ext_list: Vec<&str> = exts
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !ext_list.is_empty() {
+                let label = if filter_name.is_empty() { "Files" } else { &filter_name };
+                dlg = dlg.add_filter(label, &ext_list);
+            }
+            dlg.pick_file()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let start_dir: Option<String> = if !initial_dir.is_empty() {
+                let p = Path::new(&initial_dir);
+                if p.is_dir() {
+                    Some(p.to_string_lossy().to_string())
+                } else {
+                    p.parent()
+                        .filter(|par| par.is_dir())
+                        .map(|par| par.to_string_lossy().to_string())
+                }
+            } else {
+                None
+            };
+            let ext_list: Vec<&str> = exts
+                .split(',')
+                .map(|s| s.trim().trim_start_matches('.'))
+                .filter(|s| !s.is_empty())
+                .collect();
             let label = if filter_name.is_empty() { "Files" } else { &filter_name };
-            dlg = dlg.add_filter(label, &ext_list);
+
+            for prog in ["zenity", "yad"] {
+                let mut cmd = Command::new(prog);
+                cmd.arg("--file-selection");
+                if !title.is_empty() {
+                    cmd.arg(format!("--title={title}"));
+                }
+                if let Some(ref d) = start_dir {
+                    let with_slash = if d.ends_with('/') { d.clone() } else { format!("{d}/") };
+                    cmd.arg(format!("--filename={with_slash}"));
+                }
+                if !ext_list.is_empty() {
+                    let pats: Vec<String> = ext_list.iter().map(|e| format!("*.{e}")).collect();
+                    cmd.arg(format!("--file-filter={label} | {}", pats.join(" ")));
+                    cmd.arg("--file-filter=All files | *");
+                }
+                if let Ok(out) = cmd.stderr(Stdio::null()).output() {
+                    return if out.status.success() {
+                        String::from_utf8_lossy(&out.stdout)
+                            .trim_end_matches(&['\r', '\n'][..])
+                            .to_owned()
+                    } else {
+                        String::new()
+                    };
+                }
+            }
+            let mut cmd = Command::new("kdialog");
+            cmd.arg("--getopenfilename");
+            cmd.arg(start_dir.as_deref().unwrap_or("."));
+            if !ext_list.is_empty() {
+                let pats: Vec<String> = ext_list.iter().map(|e| format!("*.{e}")).collect();
+                cmd.arg(format!("{label} ({})", pats.join(" ")));
+            }
+            if !title.is_empty() {
+                cmd.args(["--title", &title]);
+            }
+            if let Ok(out) = cmd.stderr(Stdio::null()).output() {
+                if out.status.success() {
+                    return String::from_utf8_lossy(&out.stdout)
+                        .trim_end_matches(&['\r', '\n'][..])
+                        .to_owned();
+                }
+            }
+            String::new()
         }
-        dlg.pick_file()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default()
     }
 
     /// Copies UTF-8 text to the Windows clipboard.
@@ -523,12 +746,34 @@ impl ServerHost {
         }
         #[cfg(not(windows))]
         {
-            let _ = text;
+            use std::io::Write;
+            let tools: &[(&str, &[&str])] = &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("pbcopy", &[]),
+            ];
+            for (prog, args) in tools {
+                if let Ok(mut child) = Command::new(prog)
+                    .args(*args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    if matches!(child.wait(), Ok(s) if s.success()) {
+                        return true;
+                    }
+                }
+            }
             false
         }
     }
 
-    /// Opens a directory (or parent of a file) in Windows Explorer.
+    /// Opens a directory (or parent of a file) in the system file manager.
     pub fn open_folder(path: String) -> bool {
         let p = Path::new(&path);
         let dir = if p.is_file() {
@@ -543,10 +788,19 @@ impl ServerHost {
         {
             Command::new("explorer.exe").arg(dir).spawn().is_ok()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            let _ = dir;
-            false
+            Command::new("open").arg(dir).spawn().is_ok()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Command::new("xdg-open")
+                .arg(dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
         }
     }
 
@@ -562,13 +816,23 @@ impl ServerHost {
             cmd.creation_flags(0x0800_0000);
             cmd.spawn().is_ok()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            false
+            Command::new("open").arg(&url).spawn().is_ok()
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            Command::new("xdg-open")
+                .arg(&url)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
         }
     }
 
-    /// Returns free disk space in gigabytes for the drive containing `path` (or -1.0 if unknown).
+    /// Returns free disk space in gigabytes for the drive/mount containing `path` (or -1.0 if unknown).
     pub fn drive_free_gb(path: String) -> f64 {
         #[cfg(windows)]
         {
@@ -594,35 +858,68 @@ impl ServerHost {
             }
             -1.0
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
-            let _ = path;
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let mut target = PathBuf::from(&path);
+            while !target.exists() {
+                if !target.pop() {
+                    break;
+                }
+            }
+            let target = if target.as_os_str().is_empty() {
+                PathBuf::from("/")
+            } else {
+                target
+            };
+            let Ok(cstr) = CString::new(target.as_os_str().as_bytes()) else {
+                return -1.0;
+            };
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            if unsafe { libc::statvfs(cstr.as_ptr(), &mut st) } == 0 {
+                let bytes = (st.f_bavail as f64) * (st.f_frsize as f64);
+                return bytes / (1024.0 * 1024.0 * 1024.0);
+            }
             -1.0
         }
     }
 
-    /// Suggests a sensible default destination folder for model downloads (picks existing LLM dir or largest free drive).
+    /// Suggests a sensible default destination folder for model downloads.
     pub fn default_models_dir() -> String {
-        for cand in [r"F:\LLM", r"E:\LLM", r"D:\LLM"] {
-            if Path::new(cand).is_dir() {
-                return cand.to_owned();
+        #[cfg(windows)]
+        {
+            for cand in [r"F:\LLM", r"E:\LLM", r"D:\LLM"] {
+                if Path::new(cand).is_dir() {
+                    return cand.to_owned();
+                }
             }
-        }
-        // Pick drive with most free space among D, E, F, C
-        let mut best_drive = String::new();
-        let mut best_gb = -1.0f64;
-        for d in ["E:\\", "F:\\", "D:\\", "C:\\"] {
-            let gb = Self::drive_free_gb(d.to_owned());
-            if gb > best_gb {
-                best_gb = gb;
-                best_drive = format!("{d}Models");
+            // Pick drive with most free space among D, E, F, C
+            let mut best_drive = String::new();
+            let mut best_gb = -1.0f64;
+            for d in ["E:\\", "F:\\", "D:\\", "C:\\"] {
+                let gb = Self::drive_free_gb(d.to_owned());
+                if gb > best_gb {
+                    best_gb = gb;
+                    best_drive = format!("{d}Models");
+                }
             }
+            if !best_drive.is_empty() {
+                return best_drive;
+            }
+            std::env::var("USERPROFILE")
+                .map(|u| format!(r"{u}\Models"))
+                .unwrap_or_else(|_| r"C:\Models".to_owned())
         }
-        if !best_drive.is_empty() {
-            return best_drive;
+        #[cfg(not(windows))]
+        {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_owned());
+            for cand in [format!("{home}/LLM"), format!("{home}/Models"), "/models".to_owned()] {
+                if Path::new(&cand).is_dir() {
+                    return cand;
+                }
+            }
+            format!("{home}/Models")
         }
-        std::env::var("USERPROFILE")
-            .map(|u| format!(r"{u}\Models"))
-            .unwrap_or_else(|_| r"C:\Models".to_owned())
     }
 }
