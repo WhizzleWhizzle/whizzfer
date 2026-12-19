@@ -47,9 +47,9 @@ fi
 NSH_VER="${APP_VERSION%%-*}"
 
 # Verify engine shared libraries exist
-if [ ! -f "$REPO/build/libmodelator.so" ] || [ ! -f "$REPO/build_m5/libm5.so" ]; then
-    echo "[error] Linux CUDA engine binaries not found (build/libmodelator.so and/or build_m5/libm5.so)."
-    echo "        Build them first with: ./build.sh && ./build_m5.sh"
+if [ ! -f "$REPO/build/libmodelator.so" ] || [ ! -f "$REPO/build_m5/libm5.so" ] || [ ! -f "$REPO/build_mg/libmg.so" ]; then
+    echo "[error] Linux CUDA engine binaries not found (build/libmodelator.so, build_m5/libm5.so, and/or build_mg/libmg.so)."
+    echo "        Build them first with: ./build.sh && ./build_m5.sh && ./build_mg.sh"
     exit 1
 fi
 
@@ -103,12 +103,15 @@ tar -C "$REPO/server" \
     --exclude='*.pyo' \
     -cf - . | tar -C "$DIST/server" -xf -
 
-mkdir -p "$DIST/build" "$DIST/build_m5" "$DIST/data"
+mkdir -p "$DIST/build" "$DIST/build_m5" "$DIST/build_mg" "$DIST/data"
 cp -f "$REPO/build/libmodelator.so" "$DIST/build/"
 [ -f "$REPO/build/modelator" ] && cp -f "$REPO/build/modelator" "$DIST/build/" && chmod +x "$DIST/build/modelator"
 
 cp -f "$REPO/build_m5/libm5.so" "$DIST/build_m5/"
 [ -f "$REPO/build_m5/m5" ] && cp -f "$REPO/build_m5/m5" "$DIST/build_m5/" && chmod +x "$DIST/build_m5/m5"
+
+cp -f "$REPO/build_mg/libmg.so" "$DIST/build_mg/"
+[ -f "$REPO/build_mg/mg" ] && cp -f "$REPO/build_mg/mg" "$DIST/build_mg/" && chmod +x "$DIST/build_mg/mg"
 
 [ -f "$REPO/data/m5_hot_counts.bin" ] && cp -f "$REPO/data/m5_hot_counts.bin" "$DIST/data/"
 [ -f "$REPO/data/m5_draft_vocab.bin" ] && cp -f "$REPO/data/m5_draft_vocab.bin" "$DIST/data/"
@@ -275,12 +278,14 @@ env -i PATH=/usr/bin:/bin HOME=/tmp LANG=C.UTF-8 \
     "$PY_BIN" -I -u -c "
 import sys, ctypes
 sys.path.insert(0, '$DIST/server')
-import settings, hf_download, httpguard, serve, serve_m5, ui_server
+import settings, hf_download, httpguard, serve, serve_m5, serve_mg, ui_server
 q = ctypes.CDLL('$DIST/build/libmodelator.so')
 m = ctypes.CDLL('$DIST/build_m5/libm5.so')
+g = ctypes.CDLL('$DIST/build_mg/libmg.so')
 assert q.mdl_version() >= 10, f'unexpected qwen version {q.mdl_version()}'
 assert m.m5_version() >= 2, f'unexpected m5 version {m.m5_version()}'
-print('BUNDLE_VERIFY_OK', 'qwen_api=' + str(q.mdl_version()), 'm5_api=' + str(m.m5_version()))
+assert g.mg_version() >= 1, f'unexpected mg version {g.mg_version()}'
+print('BUNDLE_VERIFY_OK', 'qwen_api=' + str(q.mdl_version()), 'm5_api=' + str(m.m5_version()), 'mg_api=' + str(g.mg_version()))
 "
 
 rm -rf "$STAGE"

@@ -781,7 +781,7 @@ class Manager:
             if probs:
                 raise ValueError("model files missing: " + "; ".join(probs))
             if not FAKE:
-                dll_key = "m5_dll" if d["engine"] == "m5" else "engine_dll"
+                dll_key = {"m5": "m5_dll", "mg": "mg_dll"}.get(d["engine"], "engine_dll")
                 dll_val = self.store.resolve(d).get(dll_key, "")
                 if not os.path.exists(cfg.abspath(dll_val) or "?"):
                     raise ValueError(f"engine DLL not found: {dll_val}")
@@ -1147,6 +1147,16 @@ def setup_report(values):
         else ("not set" if not m5_dir else "missing consolidated.safetensors.index.json or tekken.json"),
     }
     r["files"]["m5_dll"] = file_info(values.get("m5_dll", ""))
+    mg_dir = cfg.abspath(values.get("mg_model", ""))
+    mg_idx = os.path.join(mg_dir, "model.safetensors.index.json") if mg_dir else ""
+    mg_tok = os.path.join(mg_dir, "tokenizer.json") if mg_dir else ""
+    r["files"]["mg_model"] = {
+        "path": mg_dir,
+        "ok": bool(mg_dir and os.path.exists(mg_idx) and os.path.exists(mg_tok)),
+        "problem": None if (mg_dir and os.path.exists(mg_idx) and os.path.exists(mg_tok))
+        else ("not set" if not mg_dir else "missing model.safetensors.index.json or tokenizer.json"),
+    }
+    r["files"]["mg_dll"] = file_info(values.get("mg_dll", ""))
     gl = []
     try:
         q = subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total,memory.used,driver_version,compute_cap",
@@ -1332,6 +1342,11 @@ def legacy_models_catalog(values, dl_mgr):
     m5_tok = bool(m5_dir and os.path.exists(os.path.join(m5_dir, "tekken.json")))
     m5_dll = file_info(values.get("m5_dll", ""))
     m5_ready = m5_idx and m5_tok and m5_dll["ok"]
+    mg_dir = cfg.abspath(values.get("mg_model", ""))
+    mg_idx = bool(mg_dir and os.path.exists(os.path.join(mg_dir, "model.safetensors.index.json")))
+    mg_tok = bool(mg_dir and os.path.exists(os.path.join(mg_dir, "tokenizer.json")))
+    mg_dll = file_info(values.get("mg_dll", ""))
+    mg_ready = mg_idx and mg_tok and mg_dll["ok"]
     return {
         "active_model": values.get("active_model") or "qwen4",
         "models": [
@@ -1343,6 +1358,10 @@ def legacy_models_catalog(values, dl_mgr):
                  paths={"m5_model": m5_dir, "m5_dll": m5_dll["path"]},
                  checks={"safetensors": m5_idx, "tekken": m5_tok, "dll": m5_dll["ok"]},
                  download=dls.get("m5") or dls.get("mistral5-nano/mxfp4")),
+            dict(hfdl.CATALOG_META["mg"], ready=mg_ready, dll_ok=mg_dll["ok"],
+                 paths={"mg_model": mg_dir, "mg_draft": cfg.abspath(values.get("mg_draft", "")), "mg_dll": mg_dll["path"]},
+                 checks={"safetensors": mg_idx, "tokenizer": mg_tok, "dll": mg_dll["ok"]},
+                 download=dls.get("mg") or dls.get("muse-glimmer-1.5-30b/nvfp4")),
         ],
         "downloads": dls,
     }
@@ -1391,6 +1410,18 @@ def _register_scan(store, folder):
         if not probs:
             registered.append(vkey)
             _mirror_legacy_settings(store, m5_paths)
+    if res.get("mg_model"):
+        m, v = catalog.by_legacy("mg")
+        vkey = catalog.key(m["id"], v["id"])
+        mg_paths = {"mg_model": res["mg_model"]}
+        if res.get("mg_draft"):
+            mg_paths["mg_draft"] = res["mg_draft"]
+        store.set_install(vkey, mg_paths)
+        probs = catalog.check_install(v, store.installs().get(vkey) or {}, cfg.abspath)
+        found.append({"key": vkey, "label": f"{m['label']} · {v['label']}", "complete": not probs, "problems": probs, "paths": mg_paths})
+        if not probs:
+            registered.append(vkey)
+            _mirror_legacy_settings(store, mg_paths)
     return {"found": found, "registered": registered, "raw": res}
 
 
@@ -1915,6 +1946,11 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
             # ---- shared / legacy routes
             if p == "/api/schema":
                 return _send_json(self, 200, {"groups": cfg.GROUPS, "settings": [s.schema() for s in cfg.SETTINGS],
+                                              "engine_groups": {
+                                                  "qwen4": ["context", "drafting", "gpus", "moe", "kernels", "server"],
+                                                  "m5": ["m5", "server"],
+                                                  "mg": ["mg", "server"],
+                                              },
                                               "modes": cfg.DRAFT_MODES, "presets": cfg.PRESETS,
                                               "config_path": store.path, "repo": repo_info(),
                                               "engines": catalog.engines()})

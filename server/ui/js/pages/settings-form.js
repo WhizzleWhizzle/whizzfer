@@ -2,11 +2,12 @@
 import { esc, fmt, same, seg, switchEl, rangeEl, ctxShort, icon } from "../components.js";
 
 export const WORKSPACE_KEYS = new Set(["engine_port", "ui_port", "allowed_hosts", "engine_base_port", "hf_token", "models_dir", "session_cache_gb"]);
-const CTX_STEPS = [8192, 16384, 32768, 65536, 102400, 131072];
+const CTX_STEPS = [8192, 16384, 32768, 65536, 102400, 131072, 262144];
 const GROUP_DESC = {
   context: "How much a conversation can hold, and what it costs.",
   drafting: "Speculative decoding with the model's own MTP head. Every setting gives the same text. Only the speed changes.",
   m5: "Settings of the Mistral 5 engine.",
+  mg: "Settings of the Muse Glimmer 1.5 engine (NVFP4 + DFlash-2).",
   server: "Defaults used when a request does not set them.",
 };
 const GROUP_TITLE = { server: "Request defaults", context: "Context and memory" };

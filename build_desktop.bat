@@ -86,6 +86,10 @@ if not exist "%DIST%\build_m5" mkdir "%DIST%\build_m5"
 if exist "%REPO%\build_m5\m5.dll" copy /Y "%REPO%\build_m5\m5.dll" "%DIST%\build_m5\" >nul
 if exist "%REPO%\build_m5\m5.exe" copy /Y "%REPO%\build_m5\m5.exe" "%DIST%\build_m5\" >nul
 
+if not exist "%DIST%\build_mg" mkdir "%DIST%\build_mg"
+if exist "%REPO%\build_mg\mg.dll" copy /Y "%REPO%\build_mg\mg.dll" "%DIST%\build_mg\" >nul
+if exist "%REPO%\build_mg\mg.exe" copy /Y "%REPO%\build_mg\mg.exe" "%DIST%\build_mg\" >nul
+
 if not exist "%DIST%\data" mkdir "%DIST%\data"
 if exist "%REPO%\data\m5_hot_counts.bin" copy /Y "%REPO%\data\m5_hot_counts.bin" "%DIST%\data\" >nul
 if exist "%REPO%\data\m5_draft_vocab.bin" copy /Y "%REPO%\data\m5_draft_vocab.bin" "%DIST%\data\" >nul

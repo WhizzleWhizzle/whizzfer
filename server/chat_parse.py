@@ -58,6 +58,26 @@ def normalize_m5_effort(effort, enable_thinking=None):
     return mapping.get(e, "low")
 
 
+def normalize_mg_effort(effort, enable_thinking=None):
+    """Map OpenAI/common reasoning_effort spellings to Muse Glimmer 1.5's ('low', 'medium', 'high', 'xhigh')."""
+    if enable_thinking is False:
+        return "low"
+    if not effort:
+        return None
+    e = str(effort).strip().lower()
+    mapping = {
+        "none": "low",
+        "minimal": "low",
+        "off": "low",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "xhigh",
+    }
+    return mapping.get(e, "medium")
+
+
 def _parse_args_to_dict(raw):
     """OpenAI tool_calls[].function.arguments (JSON string or dict) -> dict for Qwen4 jinja template."""
     if isinstance(raw, dict):
@@ -128,6 +148,30 @@ def normalize_qwen4_messages(messages):
                 ntcs.append(ntc)
             nm["tool_calls"] = ntcs
         out.append(nm)
+    return out
+
+
+def normalize_mg_messages(messages):
+    """Template-safe copy of OpenAI messages for Muse Glimmer 1.5's chat_template.jinja.
+
+    - Converts tool_calls[].function.arguments JSON strings -> dicts (required by render_atem).
+    - Guarantees every role='tool' message resolves to a non-empty tool name (prevents template raise_exception).
+    """
+    out = normalize_qwen4_messages(messages)
+    known_ids = {}
+    for m in out:
+        if not isinstance(m, dict):
+            continue
+        for tc in m.get("tool_calls") or ():
+            if isinstance(tc, dict) and tc.get("id"):
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                if fn.get("name"):
+                    known_ids[str(tc["id"])] = str(fn["name"])
+    for m in out:
+        if isinstance(m, dict) and (m.get("role") or "").lower() == "tool":
+            if not m.get("name"):
+                tcid = str(m.get("tool_call_id") or "")
+                m["name"] = known_ids.get(tcid) or (tcid if tcid else "tool")
     return out
 
 
@@ -248,6 +292,47 @@ def _parse_qwen4_tool_block(inner, schemas):
     return results
 
 
+_ATEM_INVOKE_RE = re.compile(r'<atem:invoke\s+name="([^"]+)"\s*>(.*?)(?:</atem:invoke>|$)', re.DOTALL)
+_ATEM_PARAM_RE = re.compile(r'<atem:parameter\s+name="([^"]+)"\s*>(.*?)</atem:parameter>', re.DOTALL)
+
+
+def _unescape_xml_attr(s):
+    return (s.replace("&quot;", '"')
+             .replace("&#39;", "'")
+             .replace("&lt;", "<")
+             .replace("&gt;", ">")
+             .replace("&amp;", "&"))
+
+
+def _parse_atem_tool_block(body, schemas, default_name=None):
+    """Parse Muse Glimmer 1.5 `<atem:function_calls>...</atem:function_calls>` -> list of (name, args_json_str).
+    Preserves whitespace in string parameter values verbatim (per chat_template.jinja spec)."""
+    results = []
+    for im in _ATEM_INVOKE_RE.finditer(body):
+        name = _unescape_xml_attr(im.group(1)).strip()
+        ibody = im.group(2)
+        prop_map = schemas.get(name) or {}
+        args = {}
+        for pm in _ATEM_PARAM_RE.finditer(ibody):
+            pname = _unescape_xml_attr(pm.group(1)).strip()
+            pval_raw = pm.group(2)  # DO NOT strip spaces/newlines!
+            args[pname] = _coerce_param(pval_raw, prop_map.get(pname))
+        if name:
+            results.append((name, json.dumps(args, ensure_ascii=False)))
+    if results:
+        return results
+    # Fallback: raw JSON object if recipient was a known tool name
+    s = body.strip()
+    if default_name and s.startswith("{"):
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return [(default_name, json.dumps(obj, ensure_ascii=False))]
+        except ValueError:
+            pass
+    return results
+
+
 def _find_json_end(text, start):
     """Return index immediately after a balanced JSON value starting at `start` ('{' or '['), or -1 if incomplete."""
     if start >= len(text) or text[start] not in "{[":
@@ -316,14 +401,26 @@ class ChatStreamParser:
             self.think_close = "[/THINK]"
             self.tc_open = "[TOOL_CALLS]"
             self.tc_close = None
+        elif fmt == "mg":
+            self.think_open = ""
+            self.think_close = ""
+            self.tc_open = "<atem:function_calls>"
+            self.tc_close = "</atem:function_calls>"
         else:
             self.think_open = "<think>"
             self.think_close = "</think>"
             self.tc_open = "<tool_call>"
             self.tc_close = "</tool_call>"
 
-        # State: "think" | "text" | "tool"
-        self.state = "think" if in_think else "text"
+        # State: "think" | "text" | "tool" | "mg_header" | "mg_body"
+        if fmt == "mg":
+            self.state = "mg_header"
+            self.mg_recipient = "user"
+            self.mg_tool_buf = []
+            self.mg_eot = False
+            self.mg_need_sep = False
+        else:
+            self.state = "think" if in_think else "text"
         self.buf = ""
         self.leading_ws_after_think = in_think  # strip leading whitespace before first visible text after </think>
         self.saw_any_output = in_think
@@ -382,6 +479,8 @@ class ChatStreamParser:
         return self._drain(eof=True)
 
     def _drain(self, eof=False):
+        if self.fmt == "mg":
+            return self._drain_mg(eof=eof)
         events = []
         while self.buf and not self.stopped:
             if self.state == "think":
@@ -470,6 +569,153 @@ class ChatStreamParser:
                     progressed = self._drain_qwen4_tool(events, eof)
                     if not progressed:
                         break
+        return events
+
+    def _drain_mg(self, eof=False):
+        """Streaming state machine for Muse Glimmer 1.5 recipient-routed messages:
+          [prompt ends with <|start|>assistant]
+           to=self<|message|>...<|eom|>
+          <|start|>assistant to=commentary<|message|>...<|eom|>
+          <|start|>assistant to=TOOL<|message|><atem:function_calls>...</atem:function_calls><|eom|>/<|eot|>
+          <|start|>assistant to=user<|message|>...<|eot|>
+        """
+        events = []
+        MSG_TAG = "<|message|>"
+        EOM_TAG = "<|eom|>"
+        EOT_TAGS = ("<|eot|>", "<|end_of_text|>")
+        END_MARKERS = (EOM_TAG,) + EOT_TAGS
+
+        while self.buf and not self.stopped and not self.mg_eot:
+            if self.state == "mg_header":
+                # Check if an EOT arrived right after EOM
+                for et in EOT_TAGS:
+                    ei = self.buf.find(et)
+                    if ei >= 0 and (self.buf.find(MSG_TAG) < 0 or ei < self.buf.find(MSG_TAG)):
+                        self.buf = ""
+                        self.mg_eot = True
+                        break
+                if self.mg_eot:
+                    break
+                mi = self.buf.find(MSG_TAG)
+                if mi >= 0:
+                    hdr = self.buf[:mi]
+                    self.buf = self.buf[mi + len(MSG_TAG):]
+                    # Extract recipient from "... to=<recipient>"
+                    to_m = re.search(r"\bto=([^\s<]+)", hdr)
+                    rec = to_m.group(1).strip() if to_m else "user"
+                    self.mg_recipient = rec
+                    self.mg_tool_buf = []
+                    self.mg_need_sep = (rec in ("user", "commentary") and bool(self.content_parts)
+                                        and not self.content_parts[-1].endswith("\n"))
+                    self.state = "mg_body"
+                    continue
+                if eof:
+                    # Fallback if model never emitted <|message|>
+                    clean = self.buf.replace("<|start|>assistant", "").strip()
+                    if clean and not re.fullmatch(r"to=[^\s<]+", clean):
+                        self._emit_content(clean, events)
+                    self.buf = ""
+                    break
+                # Wait for <|message|> (if header gets absurdly long > 256 chars with no <|message|>, fall back to user content)
+                if len(self.buf) > 256:
+                    self.mg_recipient = "user"
+                    self.state = "mg_body"
+                    continue
+                break
+
+            if self.state == "mg_body":
+                rec = self.mg_recipient
+                is_self = (rec == "self")
+                is_visible = (rec in ("user", "commentary"))
+
+                # Find earliest protocol boundary (<|eom|>, <|eot|>, <|end_of_text|>)
+                end_i = -1
+                end_tag = None
+                for m in END_MARKERS:
+                    idx = self.buf.find(m)
+                    if idx >= 0 and (end_i < 0 or idx < end_i):
+                        end_i = idx
+                        end_tag = m
+
+                # For visible text, also check user-supplied stop sequences
+                stop_i = self._earliest_stop(self.buf) if is_visible else -1
+                if stop_i >= 0 and (end_i < 0 or stop_i <= end_i):
+                    if stop_i > 0:
+                        self._emit_content(self.buf[:stop_i], events)
+                    self.buf = ""
+                    self.stopped = True
+                    break
+
+                if end_i >= 0:
+                    seg = self.buf[:end_i]
+                    self.buf = self.buf[end_i + len(end_tag):]
+                    if is_self:
+                        if seg:
+                            self._emit_reasoning(seg, events)
+                    elif is_visible:
+                        if seg:
+                            if self.mg_need_sep:
+                                seg = "\n\n" + seg
+                                self.mg_need_sep = False
+                            self._emit_content(seg, events)
+                    else:
+                        self.mg_tool_buf.append(seg)
+                        full_body = "".join(self.mg_tool_buf)
+                        self.mg_tool_buf = []
+                        parsed = _parse_atem_tool_block(full_body, self.schemas, default_name=rec)
+                        if parsed:
+                            for name, args_json in parsed:
+                                events.append(self._make_tc(name, args_json))
+                        elif full_body.strip():
+                            self._emit_content(full_body, events)
+                    if end_tag in EOT_TAGS:
+                        self.mg_eot = True
+                        self.buf = ""
+                        break
+                    # <|eom|> -> next message header!
+                    self.state = "mg_header"
+                    continue
+
+                if eof:
+                    if is_self:
+                        self._emit_reasoning(self.buf, events)
+                    elif is_visible:
+                        seg = self.buf
+                        if seg and self.mg_need_sep:
+                            seg = "\n\n" + seg
+                            self.mg_need_sep = False
+                        self._emit_content(seg, events)
+                    else:
+                        self.mg_tool_buf.append(self.buf)
+                        full_body = "".join(self.mg_tool_buf)
+                        self.mg_tool_buf = []
+                        parsed = _parse_atem_tool_block(full_body, self.schemas, default_name=rec)
+                        if parsed:
+                            for name, args_json in parsed:
+                                events.append(self._make_tc(name, args_json))
+                        elif full_body.strip():
+                            self._emit_content(full_body, events)
+                    self.buf = ""
+                    break
+
+                # Streaming flush while inside body
+                if not is_self and not is_visible:
+                    # Tool block: hold until <|eom|>/<|eot|> so we parse complete <atem:function_calls>
+                    break
+                markers = END_MARKERS + (self.stops if is_visible else ())
+                hold = _partial_suffix_len(self.buf, markers)
+                emit_n = len(self.buf) - hold
+                if emit_n > 0:
+                    chunk = self.buf[:emit_n]
+                    self.buf = self.buf[emit_n:]
+                    if is_self:
+                        self._emit_reasoning(chunk, events)
+                    else:
+                        if self.mg_need_sep:
+                            chunk = "\n\n" + chunk
+                            self.mg_need_sep = False
+                        self._emit_content(chunk, events)
+                break
         return events
 
     def _drain_qwen4_tool(self, events, eof):

@@ -56,6 +56,8 @@ QWEN4_VISION_FILE = {
 }
 
 M5_REPO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+MG_REPO = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+MG_DRAFT_REPO = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
 
 CATALOG_META = {
     "qwen4": {
@@ -76,6 +78,16 @@ CATALOG_META = {
         "size_gb": 63.0,
         "vision_gb": 0.0,
         "format": "Official Safetensors (MXFP4 experts · MXFP8 dense · 12.25-bit lossless BF16)",
+        "gated": False,
+    },
+    "mg": {
+        "id": "mg",
+        "name": "Muse Glimmer 1.5 (30B NVFP4)",
+        "subtitle": "30B Dense · Official NVFP4 + DFlash-2 16-tok drafter · 128K-256K ctx (3.7 KB/tok KV)",
+        "source": f"{MG_REPO} + {MG_DRAFT_REPO}",
+        "size_gb": 19.3,
+        "vision_gb": 0.0,
+        "format": "Official Safetensors (W4A16 NVFP4 + DFlash-2 NVFP4)",
         "gated": False,
     },
 }
@@ -179,6 +191,42 @@ def resolve_manifest(model_id, include_vision=True, token=None, tokenizer_only=F
         # Download metadata/tokenizer first, then shards in sorted order
         out.sort(key=lambda x: (x["path"].endswith(".safetensors"), x["path"]))
         return out
+    if model_id == "mg":
+        out = []
+        tree = _hf_tree(MG_REPO, token=token)
+        for entry in tree:
+            if entry.get("type") != "file":
+                continue
+            p = entry.get("path", "")
+            is_meta = p in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
+                            "model.safetensors.index.json", "generation_config.json")
+            is_shard = p.startswith("model-") and p.endswith(".safetensors")
+            if tokenizer_only:
+                if p not in ("config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja"):
+                    continue
+            elif not (is_meta or is_shard):
+                continue
+            sz = int((entry.get("lfs") or {}).get("size") or entry.get("size") or 0)
+            out.append({"repo": MG_REPO, "path": p, "rel_dest": p, "role": "mg", "size": sz})
+        if not tokenizer_only:
+            try:
+                dtree = _hf_tree(MG_DRAFT_REPO, token=token)
+                for entry in dtree:
+                    if entry.get("type") != "file":
+                        continue
+                    p = entry.get("path", "")
+                    if p not in ("config.json", "model.safetensors"):
+                        continue
+                    sz = int((entry.get("lfs") or {}).get("size") or entry.get("size") or 0)
+                    out.append({"repo": MG_DRAFT_REPO, "path": p,
+                                "rel_dest": os.path.join("..", "muse-glimmer-1.5-nvfp4-assistant", p),
+                                "role": "mg_draft", "size": sz})
+            except Exception:
+                pass
+        if not out:
+            raise RuntimeError(f"No model files found in {MG_REPO}")
+        out.sort(key=lambda x: (x["path"].endswith(".safetensors"), x["path"]))
+        return out
     raise ValueError(f"unknown model_id: {model_id!r}")
 
 
@@ -189,6 +237,8 @@ def scan_folder(root, max_depth=4):
         raise ValueError(f"not a folder: {root}")
     qwen = {"model": "", "ngram": "", "mmproj": "", "tokenizer": ""}
     m5_dirs = []
+    mg_dirs = []
+    mg_draft_dirs = []
     ggufs = []
     tokenizers = []
     base_depth = root.rstrip("\\/").count(os.sep)
@@ -203,10 +253,29 @@ def scan_folder(root, max_depth=4):
             shards = [f for f in files if f.endswith(".safetensors")]
             total_mb = sum(os.path.getsize(os.path.join(d, f)) for f in shards) / (1024 * 1024)
             m5_dirs.append({"path": d, "tekken": has_tekken, "shards": len(shards), "size_mb": round(total_mb, 1)})
+        if "model.safetensors.index.json" in fs and "config.json" in fs:
+            try:
+                with open(os.path.join(d, "config.json"), "r", encoding="utf-8") as cf:
+                    mt = (json.load(cf).get("model_type") or "").lower()
+            except Exception:
+                mt = ""
+            if "muse_glimmer" in mt:
+                shards = [f for f in files if f.endswith(".safetensors")]
+                total_mb = sum(os.path.getsize(os.path.join(d, f)) for f in shards) / (1024 * 1024)
+                mg_dirs.append({"path": d, "tokenizer": "tokenizer.json" in fs, "shards": len(shards), "size_mb": round(total_mb, 1)})
+        if "model.safetensors" in fs and "config.json" in fs:
+            try:
+                with open(os.path.join(d, "config.json"), "r", encoding="utf-8") as cf:
+                    cobj = json.load(cf)
+                archs = cobj.get("architectures") or []
+            except Exception:
+                archs = []
+            if any("DFlash2" in str(a) for a in archs):
+                mg_draft_dirs.append({"path": d, "size_mb": round(os.path.getsize(os.path.join(d, "model.safetensors")) / (1024 * 1024), 1)})
         if "tokenizer.json" in fs:
             has_tpl = "chat_template.jinja" in fs
             tokenizers.append({"path": d, "template": has_tpl})
-            if not qwen["tokenizer"] or has_tpl:
+            if not any(md["path"] == d for md in mg_dirs) and (not qwen["tokenizer"] or has_tpl):
                 qwen["tokenizer"] = d
         for f in files:
             fl = f.lower()
@@ -229,6 +298,9 @@ def scan_folder(root, max_depth=4):
         "qwen4": qwen,
         "m5_dirs": m5_dirs,
         "m5_model": m5_dirs[0]["path"] if m5_dirs else "",
+        "mg_dirs": mg_dirs,
+        "mg_model": mg_dirs[0]["path"] if mg_dirs else "",
+        "mg_draft": mg_draft_dirs[0]["path"] if mg_draft_dirs else "",
         "gguf": ggufs[:200],
         "tokenizers": tokenizers[:50],
     }

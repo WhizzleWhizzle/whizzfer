@@ -5,7 +5,7 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATH = os.path.join(HERE, "catalog.json")
-SCRIPTS = {"qwen4": "serve.py", "m5": "serve_m5.py"}  # engine registry (llamacpp: reserved, not implemented)
+SCRIPTS = {"qwen4": "serve.py", "m5": "serve_m5.py", "mg": "serve_mg.py"}  # engine registry (llamacpp: reserved, not implemented)
 
 _cache = {"mtime": None, "data": None}
 
@@ -126,6 +126,15 @@ def estimate(v, eid, values, with_addons=()):
         # m5 uses elastic hot experts on GPU 0 that automatically yield room to KV cache;
         # dense weights + MTP + scratch need ~8.5 GiB base on GPU 0 before hot experts fill the rest.
         main = max(8500 + kv_mb, mem["weights_mb"] - second_w + mem.get("main_fixed_mb", 0))
+    elif eid == "mg":
+        # mg dynamically splits 52 layers across GPU 0 and GPU 1 so total weights + KV fit across both GPUs.
+        if not values.get("mg_kv_fp4", True):
+            per_tok = 13312
+            kv_mb = (per_tok * ctx + fixed) / 2 ** 20
+        df_mb = 0 if values.get("mg_dflash", True) else 1700
+        total_w = mem["weights_mb"] - df_mb + kv_mb + mem.get("main_fixed_mb", 0)
+        main = min(total_w, 14600)
+        second_w = max(0, total_w - main)
     else:
         main = mem["weights_mb"] - second_w + mem.get("main_fixed_mb", 0) + kv_mb
     if eid == "qwen4" and not values.get("mtp", True):

@@ -42,6 +42,8 @@ def _guess_models_dir(s):
         cands.append(os.path.dirname(os.path.dirname(os.path.dirname(s["model"]))))
     if s.get("m5_model"):  # <dir>/mistral5-nano
         cands.append(os.path.dirname(s["m5_model"].rstrip("/\\")))
+    if s.get("mg_model"):  # <dir>/muse-glimmer-1.5-nvfp4
+        cands.append(os.path.dirname(s["mg_model"].rstrip("/\\")))
     return cands[0].replace("\\", "/") if cands else ""
 
 
@@ -64,6 +66,14 @@ def migrate(raw):
             installs.setdefault("mistral5-nano/mxfp4", {"m5_model": s["m5_model"]})
             deps.append({"name": "mistral5-nano", "model": "mistral5-nano", "variant": "mxfp4", "engine": "m5",
                          "preset": None, "settings": {}, "gpus": "auto", "autostart": active == "m5",
+                         "created": now})
+        if s.get("mg_model"):
+            mg_inst = {"mg_model": s["mg_model"]}
+            if s.get("mg_draft"):
+                mg_inst["mg_draft"] = s["mg_draft"]
+            installs.setdefault("muse-glimmer-1.5-30b/nvfp4", mg_inst)
+            deps.append({"name": "muse-glimmer-1.5", "model": "muse-glimmer-1.5-30b", "variant": "nvfp4", "engine": "mg",
+                         "preset": None, "settings": {}, "gpus": "auto", "autostart": active == "mg",
                          "created": now})
         raw["deployments"] = deps
         raw["installs"] = installs
@@ -250,7 +260,7 @@ class Store:
             if errs:
                 raise ValueError("; ".join(errs))
             v.update(o)
-        if d["engine"] in ("qwen4", "m5"):
+        if d["engine"] in ("qwen4", "m5", "mg"):
             v["active_model"] = d["engine"]
         return v
 
@@ -271,7 +281,7 @@ class Store:
         the default deployment of a model that has none"""
         def fn(raw):
             out = []
-            for legacy, keys in (("qwen4", QWEN_FILES), ("m5", ("m5_model",))):
+            for legacy, keys in (("qwen4", QWEN_FILES), ("m5", ("m5_model",)), ("mg", ("mg_model", "mg_draft"))):
                 m, v = catalog.by_legacy(legacy)
                 upd = {k: values[k] for k in keys if k in values}
                 if not v or not upd:

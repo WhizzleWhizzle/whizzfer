@@ -5,6 +5,8 @@
               "legacy_model_id": "qwen4-35b-a3b"},
     "m5": {"label": "Modelator Mistral 5", "script": "serve_m5.py", "available": true, "ctx_key": "m5_ctx",
            "legacy_model_id": "mistral5-nano"},
+    "mg": {"label": "Modelator Muse Glimmer 1.5", "script": "serve_mg.py", "available": true, "ctx_key": "mg_ctx",
+           "legacy_model_id": "muse-glimmer-1.5-30b"},
     "llamacpp": {"label": "llama.cpp", "script": null, "available": false, "ctx_key": "ctx",
                  "reason": "Not built yet: reserved for generic GGUF models."}
   },
@@ -67,6 +69,35 @@
                          "second_fixed_mb": 300, "kv_bytes_per_token": 6320, "kv_fixed_bytes": 33187020,
                          "ram_mb": 42000},
               "default_deployment": {"name": "mistral5-nano", "settings": {}},
+              "addons": []
+            }
+          ],
+          "addons": []
+        }
+      ]
+    },
+    {
+      "id": "muse-glimmer", "label": "Muse Glimmer", "publisher": "Meta",
+      "models": [
+        {
+          "id": "muse-glimmer-1.5-30b", "label": "Muse Glimmer 1.5 (30B)", "publisher": "Meta", "license": "Apache-2.0",
+          "modalities": ["text"], "params": "30B Dense (NVFP4 + DFlash-2)", "context_max": 262144,
+          "description": "30B dense agentic/coding model reading official QAT NVFP4 safetensors directly with 5-layer DFlash-2 16-token block speculative decoding and unit-scale NVFP4 global KV cache (3.7 KB/token, 128K-256K+ context).",
+          "variants": [
+            {
+              "id": "nvfp4", "label": "NVFP4 + DFlash-2 (official safetensors)", "format": "Safetensors (W4A16 NVFP4 + DFlash-2 NVFP4)",
+              "engines": ["mg"], "legacy_id": "mg", "dest_subdir": "muse-glimmer-1.5-nvfp4", "hf_manifest": "mg",
+              "size_bytes": 19300000000,
+              "files": [
+                {"repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4", "path": "model-*.safetensors, tokenizer.json, chat_template.jinja, config.json", "size_bytes": 17400000000},
+                {"repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "path": "model.safetensors, config.json", "size_bytes": 1900000000}
+              ],
+              "install": {"mg_model": ".", "mg_draft": "../muse-glimmer-1.5-nvfp4-assistant"},
+              "check": {"mg_model": "dir:model.safetensors.index.json,tokenizer.json,chat_template.jinja"},
+              "memory": {"gpus": 2, "weights_mb": 16550, "second_gpu_weights_mb": 2250, "main_fixed_mb": 450,
+                         "second_fixed_mb": 200, "kv_bytes_per_token": 3744, "kv_fixed_bytes": 215000000,
+                         "ram_mb": 2000},
+              "default_deployment": {"name": "muse-glimmer-1.5", "settings": {}},
               "addons": []
             }
           ],
