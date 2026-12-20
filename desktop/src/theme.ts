@@ -8,8 +8,8 @@ export type ThemeMode = "dark" | "light";
 export type AccentMode = "titanium" | "ice";
 
 export const themeMode = signal<ThemeMode>("dark");
-// "ice" gives primary actions, active nav and live states a real hue; "titanium" is near-white monochrome.
-export const accentMode = signal<AccentMode>("ice");
+// Default to crisp greyscale monochrome ("titanium"), matching the Web UI.
+export const accentMode = signal<AccentMode>("titanium");
 
 // Keep nsh native controls and CSS vars synchronized with our reactive theme mode.
 export function setThemeMode(mode: ThemeMode) {

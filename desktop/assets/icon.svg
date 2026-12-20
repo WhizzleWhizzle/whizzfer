@@ -1,39 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#1E252E"/>
-      <stop offset="55%" stop-color="#141920"/>
-      <stop offset="100%" stop-color="#0B0E12"/>
-    </linearGradient>
-    <linearGradient id="rim" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#586678"/>
-      <stop offset="100%" stop-color="#262D37"/>
-    </linearGradient>
-    <linearGradient id="platinum" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#F2F5F8"/>
-      <stop offset="100%" stop-color="#9BA8B8"/>
-    </linearGradient>
-    <linearGradient id="node" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#E6ECF2"/>
-      <stop offset="100%" stop-color="#768292"/>
-    </linearGradient>
-  </defs>
-  <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#bg)" stroke="url(#rim)" stroke-width="10"/>
-  <!-- Subtle engineering grid -->
-  <g stroke="#9FAAB8" stroke-opacity="0.06" stroke-width="2">
-    <line x1="128" y1="56" x2="128" y2="456"/>
-    <line x1="256" y1="56" x2="256" y2="456"/>
-    <line x1="384" y1="56" x2="384" y2="456"/>
-    <line x1="56" y1="128" x2="456" y2="128"/>
-    <line x1="56" y1="256" x2="456" y2="256"/>
-    <line x1="56" y1="384" x2="456" y2="384"/>
-  </g>
-  <!-- Dual-GPU tensor W emblem -->
-  <path d="M 102 148 L 154 148 L 194 316 L 242 204 L 270 204 L 318 316 L 358 148 L 410 148 L 346 376 L 302 376 L 256 268 L 210 376 L 166 376 Z" fill="url(#platinum)"/>
-  <!-- Speculative MTP pulse nodes -->
-  <circle cx="143" cy="116" r="13" fill="url(#platinum)"/>
-  <circle cx="256" cy="116" r="13" fill="url(#node)"/>
-  <circle cx="369" cy="116" r="13" fill="#6F7D8F"/>
-  <line x1="162" y1="116" x2="237" y2="116" stroke="#DCE3EC" stroke-opacity="0.45" stroke-width="4"/>
-  <line x1="275" y1="116" x2="350" y2="116" stroke="#768292" stroke-opacity="0.45" stroke-width="4"/>
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="#14171C" stroke="#2D333C" stroke-width="10"/>
+  <path d="M120 302 L188 378 L256 312 L324 378 L392 302" fill="none" stroke="#4D525B" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M116 234 L186 312 L256 244 L326 312 L396 234" fill="none" stroke="#8F95A0" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M108 134 L182 230 L256 156 L330 230 L404 134" fill="none" stroke="#F4F4F6" stroke-width="46" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
