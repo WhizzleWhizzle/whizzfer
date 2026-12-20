@@ -1,8 +1,8 @@
 # Whizzfer
 
-Bespoke CUDA inference engines + native desktop app for running frontier open-weight models fast on one consumer PC (**RTX 5070 Ti 16 GB + RTX 3070 8 GB, 64 GB RAM — Windows & Linux x64**).
+Bespoke CUDA inference engines + native desktop app for running frontier open-weight models fast on **multi-GPU, 32 GB+ RAM setups** (Windows & Linux x64).
 
-Reads official weights directly, runs across mismatched GPUs + RAM, supports **128K–256K contexts**, and hits **up to 99.98% KV cache reuse** across coding agents.
+Reads official weights directly, balances across mismatched NVIDIA GPUs + host RAM, supports **128K–256K contexts**, and hits **up to 99.98% KV cache reuse** across coding agents. *(Benchmarks below measured on RTX 5070 Ti 16 GB + RTX 3070 8 GB, 64 GB RAM.)*
 
 | Model | Engine | Peak Decode | vs `llama.cpp` | Context | Weights |
 |---|---|---:|---:|---:|---|
@@ -45,7 +45,7 @@ Same PC (**RTX 5070 Ti + RTX 3070**), same prompts vs `llama.cpp` `b13002` (`--s
 
 - **Official NVFP4 direct:** reads `meta-models/Muse-Glimmer-1.5-30B-NVFP4` + `-assistant` straight off disk in **8.7 s** — zero GGUF conversion.
 - **Exact 16-tok DFlash-2:** up to **6.8×** over plain decode; bit-identical at `T=0` and exact Leviathan sampling at Meta's official `T=1.0, p=0.95, k=64`.
-- **Elastic 2-GPU + RAM:** packs **44/8 layers** onto the 5070 Ti at 128K (**43/9** at 256K) and offloads `embed_tokens` + codebooks to pinned RAM (**-963 MiB VRAM**).
+- **Elastic multi-GPU + RAM:** automatically maximizes fast primary-GPU placement (`44/8` layers at 128K, `43/9` at 256K on 16 + 8 GB) and offloads `embed_tokens` + codebooks to pinned RAM (**-963 MiB VRAM**).
 - **Agent-ready caching:** **99.98%** hit at 123K (`375 ms`), **100%** retry (`14.5 ms`), **98.6%** RAM session swap (`316 ms`), streaming `<atem:function_calls>` parser, verified on real `pi` multi-file coding (**56.3 s**, `73–103 tok/s`, 0 errors).
 
 ---
@@ -65,7 +65,7 @@ A **63 GB MoE** running at **129 tok/s** in **24 GB VRAM + 64 GB RAM** with zero
 
 ![Mistral 5 Nano 3-Processor Split](docs/m5-architecture.png)
 
-- **Split by up/down + heat:** hottest **8,306 experts' `up`** weights sit across 5070 Ti + 3070 (**90%** VRAM hit); all 14,336 column-major `down` matrices stay in RAM where **~85% exact zeros** are skipped on 14 AVX-VNNI CPU threads.
+- **Split by up/down + heat:** hottest **8,306 experts' `up`** weights split across both GPUs (**90%** VRAM hit); all 14,336 column-major `down` matrices stay in RAM where **~85% exact zeros** are skipped on AVX-VNNI CPU threads.
 - **Lossless 12.25-bit BF16:** compresses 133 dense matrices `6.13 → 4.72 GB` with **0 bits lost** (verified on load).
 - **Confidence-gated 3-draft MTP + 3-way prefill:** dual zero-host-sync CUDA graphs (`NT=1..4`) bit-identical across **1,010 / 1,010** logit vectors; CPU steals low-pick cold experts during prefill (**-54% PCIe traffic**).
 
