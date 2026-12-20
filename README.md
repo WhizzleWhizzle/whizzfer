@@ -1,4 +1,4 @@
-# Whizzfer
+# <img src="desktop/assets/icon.svg" alt="Whizzfer" width="32" height="32" align="absmiddle" /> Whizzfer
 
 Bespoke CUDA inference engines + native desktop app for running frontier open-weight models fast on **multi-GPU, 32 GB+ RAM setups** (Windows & Linux x64).
 
