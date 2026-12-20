@@ -21,8 +21,6 @@ Grab a prebuilt portable release from **[GitHub Releases](https://github.com/Whi
 
 Open **Models** to download weights directly from Hugging Face (resumable) or scan a local folder, then point any OpenAI client or coding agent (`pi`, `opencode`, Cursor, etc.) at **`http://127.0.0.1:8092/v1`**.
 
-![Whizzfer Models Hub](docs/desktop-models.png)
-
 ---
 
 ## Muse Glimmer 1.5 (30B NVFP4)
