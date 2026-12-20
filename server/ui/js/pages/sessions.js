@@ -24,7 +24,6 @@ export function mount(root, r) {
       <div class="input-group" style="width:220px;height:30px">${icon("search", "sm faint")}<input id="sQ" placeholder="Filter conversations" aria-label="Filter conversations"></div>
       <button class="btn secondary" id="sEvict" title="Evict all parked sessions from host RAM">Evict idle</button>`,
     body: `<div class="page-head"><div>
-        <h2>Sessions</h2>
         <p>Every conversation keeps its own KV cache, so coming back to one doesn't re-read the prompt. Each deployment runs one session on the GPU at a time. The others wait in memory and swap in within milliseconds.</p>
       </div></div>
       <div id="sBanner"></div>

@@ -4,10 +4,27 @@ import { state, poke, servingNames } from "../store.js";
 import { esc, fmt, gb, icon, sparkline, depState, depColor, duration, shortGpu, confirmDialog, toast } from "../components.js";
 import { depHref, href } from "../router.js";
 
-// ---------------------------------------------------------------- client-side tok/s history per deployment
+// ---------------------------------------------------------------- client-side tok/s history per deployment + rolling live chart
 const hist = {};
+const TOTAL_HIST_LEN = 40;
+const totalHist = [];
+const liveDepHist = {};
+
 export function trackTps(ov) {
-  for (const d of (ov && ov.deployments) || []) {
+  if (!ov) return;
+  let total = 0;
+  for (const d of ov.deployments || []) {
+    const st = d.status || {};
+    const v = st.state === "ready" && st.activity === "generating" ? (st.decode_tps || 0) : 0;
+    total += v;
+    const arr = liveDepHist[d.name] || (liveDepHist[d.name] = []);
+    arr.push(v);
+    if (arr.length > TOTAL_HIST_LEN) arr.shift();
+  }
+  totalHist.push(total);
+  if (totalHist.length > TOTAL_HIST_LEN) totalHist.shift();
+
+  for (const d of ov.deployments || []) {
     const st = d.status || {};
     if (st.state !== "ready" || !st.decode_tps) continue;
     const h = hist[d.name] = hist[d.name] || [];
@@ -16,6 +33,11 @@ export function trackTps(ov) {
   }
 }
 export const tpsHistory = (name) => hist[name] || [];
+export function totalTpsHistory(depName) {
+  const src = depName ? (liveDepHist[depName] || []) : totalHist;
+  const pad = Math.max(0, TOTAL_HIST_LEN - src.length);
+  return [...new Array(pad).fill(0), ...src];
+}
 
 // ---------------------------------------------------------------- labels
 export function gpuShort(index, ov) {
@@ -38,54 +60,56 @@ export const modelLine = (d) => [d.model_label || d.model, d.variant_label || d.
 // ---------------------------------------------------------------- deployment rows (Overview compact, Deployments full)
 function whyStopped(d) {
   const st = d.status || {};
-  if (st.state === "error") return `<div class="why err" title="${esc(st.error || "")}">${esc(firstLine(st.error) || "The engine stopped with an error.")}</div>`;
-  if (d.installed === false) return `<div class="why">Model not installed. <a class="link" href="#/models" style="font-size:12px">Open library</a></div>`;
+  if (st.state === "error") return `<div class="why err" title="${esc(st.error || "")}">${esc(firstLine(st.error) || "Stopped with an error.")}</div>`;
+  if (d.installed === false) return `<div class="why">Model files not installed. <a class="link" href="#/models" style="font-size:12px" data-stop>Open library</a></div>`;
   if (d.blocked && d.blocked.reason) return `<div class="why" title="${esc(d.blocked.reason)}">${esc(d.blocked.reason)}</div>`;
-  return `<div class="why">Stopped. Ready to start.</div>`;
+  return `<div class="why">Stopped</div>`;
 }
 const firstLine = (s) => String(s || "").split(/\r?\n/).filter(Boolean).slice(-1)[0] || "";
 
 function placementChips(d, ov, withRam) {
   const p = d.status && d.status.placement;
-  if (!p || !p.gpus) return `<div class="faint" style="font-size:12px">${d.status && d.status.state === "starting" ? `Loading · ${duration(d.status.uptime_s || 0)}` : "–"}</div>`;
+  if (!p || !p.gpus) return `<div class="faint" style="font-size:12px">${d.status && d.status.state === "starting" ? `Loading · ${duration(d.status.uptime_s || 0)}` : "—"}</div>`;
   return `<div class="place">${p.gpus.filter((g) => g.mb > 0).map((g) => `<span class="chip-gpu">${esc(gpuShort(g.index, ov))} <b class="num">${gb(g.mb)} GB</b></span>`).join("")}${withRam && p.ram_mb ? `<span class="chip-gpu">RAM <b class="num">${gb(p.ram_mb)} GB</b></span>` : ""}</div>`;
 }
 function placementText(d, ov) {
   const p = d.status && d.status.placement;
-  if (!p || !p.gpus || !p.gpus.length) return `<div class="faint" style="font-size:12.5px">${d.status && d.status.state === "starting" ? `Loading · ${duration(d.status.uptime_s || 0)}` : "–"}</div>`;
-  return `<div class="num" style="color:var(--fg-2);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${p.gpus.filter((g) => g.mb > 0).map((g) => `${esc(gpuShort(g.index, ov))} <span style="color:var(--fg)">${gb(g.mb)}</span>`).join(' <span class="faint">·</span> ')} <span class="faint">GB</span></div>`;
+  if (!p || !p.gpus || !p.gpus.length) return `<div class="faint" style="font-size:12px">${d.status && d.status.state === "starting" ? `Loading · ${duration(d.status.uptime_s || 0)}` : "—"}</div>`;
+  return `<div class="num" style="color:var(--fg-2);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${p.gpus.filter((g) => g.mb > 0).map((g) => `${esc(gpuShort(g.index, ov))} ${gb(g.mb)}`).join(" · ")} GB</div>`;
 }
 function speedCell(d, names) {
   const s = depState(d), st = d.status || {};
   if (!s.running) return `<div class="spd faint">—</div>`;
-  if (s.key === "starting" || s.key === "stopping") return `<div class="spd faint"><span class="spinner"></span></div>`;
+  if (s.key === "starting" || s.key === "stopping") return `<div class="spd warnc" style="font-size:12px">${s.key === "starting" ? "Starting…" : "Stopping…"}</div>`;
   const color = s.key === "live" ? depColor(d.name, names) : "var(--fg-3)";
-  const val = s.key === "live" || (st.decode_tps && s.key !== "idle") ? `${fmt(st.decode_tps || 0, 1)} <span class="faint" style="font-size:12px">tok/s</span>` : `<span class="faint">Idle</span>`;
-  return `<div class="spd">${sparkline(tpsHistory(d.name), { color })}<span class="num" style="min-width:58px;text-align:right">${val}</span></div>`;
+  const val = s.key === "live" || (st.decode_tps && s.key !== "idle")
+    ? `${fmt(st.decode_tps || 0, 1)} <span class="faint" style="font-size:12px">tok/s</span>`
+    : `<span class="faint">Idle</span>`;
+  return `<div class="spd">${sparkline(tpsHistory(d.name), { color, w: 44, h: 16 })}<span class="num" style="min-width:58px;text-align:right;font-size:12px;color:${s.key === "live" ? "var(--fg)" : "var(--fg-3)"}">${val}</span></div>`;
 }
 
 export function depRow(d, ov, { compact = false } = {}) {
   const s = depState(d), st = d.status || {}, names = servingNames();
   const running = s.running;
-  const playBtn = d.installed === false ? "" : `<button class="${compact ? "ibtn sm" : "btn secondary sm"}" data-act="start" data-name="${esc(d.name)}" title="Start">${icon("play", "sm fill")}${compact ? "" : "Start"}</button>`;
+  const playBtn = d.installed === false ? "" : `<button type="button" class="btn secondary sm" data-act="start" data-name="${esc(d.name)}" title="Start">${icon("play", "sm fill")}Start</button>`;
   let acts;
-  if (s.key === "starting") acts = `<button class="${compact ? "ibtn sm" : "btn ghost sm"}" data-act="stop" data-name="${esc(d.name)}" title="Cancel start">${compact ? icon("x", "sm") : "Cancel"}</button>`;
+  if (s.key === "starting") acts = `<button type="button" class="btn ghost sm" data-act="stop" data-name="${esc(d.name)}" title="Cancel start">${compact ? icon("x", "sm") : "Cancel"}</button>`;
   else if (s.key === "stopping") acts = "";
   else if (running) acts = compact
-    ? `<a class="ibtn sm" href="${href("playground", d.name)}" title="Chat" data-stop>${icon("chat", "sm")}</a><button class="ibtn sm" data-act="stop" data-name="${esc(d.name)}" title="Stop">${icon("stop", "sm")}</button>`
-    : `<a class="btn ghost sm" href="${href("playground", d.name)}" data-stop>Chat</a><button class="ibtn sm" data-act="stop" data-name="${esc(d.name)}" title="Stop">${icon("stop", "sm")}</button>`;
-  else acts = s.key === "error" ? `<a class="btn ghost sm" href="${depHref(d.name, "logs")}" data-stop>Log</a>${playBtn}` : playBtn;
-  const dot = `<span class="dot ${s.dot}"></span>`;
+    ? `<a class="ibtn sm" href="${href("playground", d.name)}" title="Chat" data-stop>${icon("chat", "sm")}</a><button type="button" class="ibtn sm" data-act="stop" data-name="${esc(d.name)}" title="Stop">${icon("stop", "sm")}</button>`
+    : `<a class="btn ghost sm" href="${href("playground", d.name)}" data-stop>Chat</a><button type="button" class="ibtn sm" data-act="stop" data-name="${esc(d.name)}" title="Stop">${icon("stop", "sm")}</button>`;
+  else acts = !compact && s.key === "error" ? `<a class="btn ghost sm" href="${depHref(d.name, "logs")}" data-stop>Log</a>${playBtn}` : playBtn;
+  const dot = `<span class="dot ${s.dot} flat"></span>`;
   if (compact) {
     return `<div class="dep compact ${running ? "" : "stopped"}" data-href="${depHref(d.name)}" tabindex="0">
       <div style="min-width:0"><div class="dn">${dot}<span class="nm">${esc(d.name)}</span></div><div class="dsub">${esc(d.model_label || d.model)} · ${esc(d.engine_label || d.engine)}</div></div>
-      ${running ? placementText(d, ov) : whyStopped(d)}${speedCell(d, names)}<div class="acts">${acts}</div></div>`;
+      ${running ? placementText(d, ov) : whyStopped(d)}${running ? speedCell(d, names) : ""}<div class="acts">${acts}</div></div>`;
   }
   return `<div class="dep ${running ? "" : "stopped"}" data-href="${depHref(d.name)}" tabindex="0">
-    <div style="min-width:0"><div class="dn">${dot}<span class="nm">${esc(d.name)}</span>${s.key === "idle" || s.key === "live" ? `<span class="faint" style="font-size:12px;white-space:nowrap">Up ${duration(st.uptime_s)}</span>` : s.key === "starting" ? `<span class="faint" style="font-size:12px">Starting…</span>` : ""}</div>
+    <div style="min-width:0"><div class="dn">${dot}<span class="nm">${esc(d.name)}</span>${s.key === "idle" || s.key === "live" ? `<span class="faint num" style="font-size:11.5px;white-space:nowrap">Up ${duration(st.uptime_s)}</span>` : s.key === "starting" ? `<span class="faint" style="font-size:11.5px">Starting…</span>` : ""}</div>
       <div class="dsub">${esc(modelLine(d))} · ${esc(d.engine_label || d.engine)} · ${esc(presetLabel(d))}</div></div>
     ${running ? placementChips(d, ov, true) : whyStopped(d)}${speedCell(d, names)}
-    <div class="num" style="text-align:right">${running && st.sessions != null ? fmt(st.sessions) : '<span class="faint">—</span>'}</div>
+    <div class="num" style="text-align:right;font-size:12.5px;color:${running ? "var(--fg)" : "var(--fg-3)"}">${running && st.sessions != null ? fmt(st.sessions) : "—"}</div>
     <div class="acts">${acts}</div></div>`;
 }
 
@@ -147,8 +171,9 @@ export async function restartDeployment(name, el) {
 }
 
 // ---------------------------------------------------------------- page frame
-export function frame({ top, body, pageCls = "", noScroll = false }) {
-  return `<section class="view"><header class="top">${top}</header>${noScroll ? body : `<div class="scroll"><div class="page ${pageCls}">${body}</div></div>`}</section>`;
+export function frame({ top, body, pageCls = "", topCls = "", noScroll = false }) {
+  const hdrCls = ["top", topCls, noScroll && !topCls ? "bordered" : ""].filter(Boolean).join(" ");
+  return `<section class="view"><header class="${hdrCls}">${top}</header>${noScroll ? body : `<div class="scroll"><div class="page ${pageCls}">${body}</div></div>`}</section>`;
 }
 
 /** an overview-level error / empty banner, or "" */

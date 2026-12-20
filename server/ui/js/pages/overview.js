@@ -1,14 +1,14 @@
-// Overview: the endpoint, what's serving, GPU allocation.
-import { get } from "../api.js";
+// Overview: matches native Desktop OverviewView (Live speed/TTFT hero + rolling chart, Deployments, Connect).
+import { get, getKey } from "../api.js";
 import { state, servingNames, poke } from "../store.js";
-import { esc, fmt, gb, compact, icon, copyBtn, seg, sparkline, depState, depColor, shortGpu, patchHtml, emptyState, menu, $, bytes } from "../components.js";
-import { getKey } from "../api.js";
-import { depRow, bindDepRows, frame, serverDownBanner } from "./shared.js";
+import { esc, fmt, gb, compact, icon, copyBtn, seg, depState, patchHtml, emptyState, menu, $, bytes } from "../components.js";
+import { depRow, bindDepRows, frame, serverDownBanner, totalTpsHistory } from "./shared.js";
 
 let snipLang = localStorage.getItem("mdl-snip") || "curl";
 let snipModel = null;
+let liveFilter = "";
+let showMoreUrls = false;
 let revealed = false;
-const thru = [];
 
 function endpointUrls(ov) {
   const ep = ov.endpoint || {};
@@ -18,7 +18,8 @@ function endpointUrls(ov) {
   const loop = ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname);
   if (!loop) rows.push({ url: `${location.origin}/v1`, label: "This address" });
   for (const h of ep.hosts || []) {
-    const host = typeof h === "string" ? h : h.host, label = typeof h === "string" ? "Remote" : h.label || "Remote";
+    const host = typeof h === "string" ? h : h.host;
+    const label = typeof h === "string" ? "Network" : h.label || "Network";
     if (!loop && host === location.hostname) continue;
     rows.push({ url: `http://${host}:${ep.port || 8092}/v1`, label });
   }
@@ -27,36 +28,93 @@ function endpointUrls(ov) {
 }
 
 function snippet(lang, base, model, keyed) {
-  const S = (t) => `<span class="s">${esc(t)}</span>`, K = (t) => `<span class="k">${t}</span>`;
+  const S = (t) => `<span class="s">${esc(t)}</span>`;
+  const K = (t) => `<span class="k">${t}</span>`;
   const m = model || "my-deployment";
-  if (lang === "py") return `${K("from")} openai ${K("import")} OpenAI\n\nclient = OpenAI(\n    base_url=${S(`"${base}"`)},\n    api_key=${keyed ? `os.environ[${S('"WHIZZFER_API_KEY"')}]` : S('"none"')},\n)\nreply = client.chat.completions.create(\n    model=${S(`"${m}"`)},\n    messages=[{${S('"role"')}: ${S('"user"')}, ${S('"content"')}: ${S('"Hello"')}}],\n)`;
-  if (lang === "js") return `${K("import")} OpenAI ${K("from")} ${S('"openai"')};\n\n${K("const")} client = ${K("new")} OpenAI({\n  baseURL: ${S(`"${base}"`)},\n  apiKey: ${keyed ? "process.env.WHIZZFER_API_KEY" : S('"none"')},\n});\n${K("const")} reply = ${K("await")} client.chat.completions.create({\n  model: ${S(`"${m}"`)},\n  messages: [{ role: ${S('"user"')}, content: ${S('"Hello"')} }],\n});`;
-  return `curl ${esc(base)}/chat/completions \\\n${keyed ? `  -H ${S('"Authorization: Bearer $WHIZZFER_API_KEY"')} \\\n` : ""}  -H ${S('"Content-Type: application/json"')} \\\n  -d ${S(`'{\n    "model": "${m}",\n    "messages": [{"role": "user", "content": "Hello"}]\n  }'`)}`;
+  if (lang === "py") {
+    return `${K("from")} openai ${K("import")} OpenAI\n${keyed ? `${K("import")} os\n` : ""}\nclient = OpenAI(\n    base_url=${S(`"${base}"`)},\n    api_key=${keyed ? `os.environ[${S('"WHIZZFER_API_KEY"')}]` : S('"none"')},\n)\nreply = client.chat.completions.create(\n    model=${S(`"${m}"`)},\n    messages=[{${S('"role"')}: ${S('"user"')}, ${S('"content"')}: ${S('"Hello"')}}],\n)`;
+  }
+  if (lang === "js") {
+    return `${K("import")} OpenAI ${K("from")} ${S('"openai"')};\n\n${K("const")} client = ${K("new")} OpenAI({\n  baseURL: ${S(`"${base}"`)},\n  apiKey: ${keyed ? "process.env.WHIZZFER_API_KEY" : S('"none"')},\n});\n${K("const")} reply = ${K("await")} client.chat.completions.create({\n  model: ${S(`"${m}"`)},\n  messages: [{ role: ${S('"user"')}, content: ${S('"Hello"')} }],\n});`;
+  }
+  return `${K("curl")} ${esc(base)}/chat/completions \\\n${keyed ? `  ${K("-H")} ${S('"Authorization: Bearer $WHIZZFER_API_KEY"')} \\\n` : ""}  ${K("-H")} ${S('"Content-Type: application/json"')} \\\n  ${K("-d")} ${S(`'{\n    "model": "${m}",\n    "messages": [{"role": "user", "content": "Hello"}]\n  }'`)}`;
+}
+
+function liveAreaChart(values, active) {
+  const w = 360, h = 84, padTop = 6, padBot = 6;
+  const n = Math.max(2, values.length);
+  const peak = Math.max(0, ...values);
+  const yMax = peak > 0 ? peak * 1.2 : 1;
+  const pts = values.map((v, i) => {
+    const x = (i / (n - 1)) * w;
+    const y = h - padBot - (Math.max(0, v) / yMax) * (h - padTop - padBot);
+    return [x, y];
+  });
+  let d = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) {
+    const [x0, y0] = pts[i - 1], [x1, y1] = pts[i];
+    const cx = ((x0 + x1) / 2).toFixed(1);
+    d += ` C ${cx} ${y0.toFixed(1)}, ${cx} ${y1.toFixed(1)}, ${x1.toFixed(1)} ${y1.toFixed(1)}`;
+  }
+  const area = `${d} L ${w} ${h} L 0 ${h} Z`;
+  const stroke = active ? "var(--accent)" : "var(--fg-4)";
+  return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="ovLiveFill" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="var(--accent)" stop-opacity="${active ? "0.22" : "0"}"/>
+        <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
+      </linearGradient>
+    </defs>
+    ${active ? `<path d="${area}" fill="url(#ovLiveFill)"/>` : ""}
+    <path d="${d}" fill="none" stroke="${stroke}" stroke-width="2" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+  </svg>`;
 }
 
 export function mount(root) {
   root.innerHTML = frame({
-    top: `<h1>Overview</h1><span class="sp"></span><a class="btn ghost" id="apiRef" target="_blank" rel="noopener" href="https://platform.openai.com/docs/api-reference/chat">${icon("book")}API reference</a><a class="btn primary" href="#/new">${icon("plus")}New deployment</a>`,
+    topCls: "with-sub",
+    top: `<div class="top-title"><h1>Overview</h1><div class="top-sub num" id="ovSub">Connecting to the Whizzfer server…</div></div>`,
     body: `<div id="ovBanner"></div>
-      <div class="panel" id="ovEndpoint"><div class="loading"><span class="spinner"></span>Loading…</div></div>
-      <div class="panel metrics" id="ovMetrics"></div>
-      <div class="two">
-        <div class="panel"><div class="panel-head"><h3>Deployments</h3><span class="sp"></span><a class="link" href="#/deployments">View all${icon("chev-right", "sm")}</a></div><div class="deps" id="ovDeps"></div></div>
-        <div class="panel"><div class="panel-head"><h3>GPU allocation</h3><span class="sp"></span><a class="link" href="#/system">Details${icon("chev-right", "sm")}</a></div><div class="hw" id="ovHw"></div></div>
+      <div class="panel" id="ovLive"></div>
+      <div class="ov-grid">
+        <div class="panel">
+          <div class="panel-head"><h3>Deployments</h3><span class="sub" id="ovDepSub"></span><span class="sp"></span><a class="btn ghost sm" href="#/deployments">View all ›</a></div>
+          <div class="deps" id="ovDeps"></div>
+        </div>
+        <div class="panel" id="ovConnect"></div>
       </div>`,
   });
-  const epEl = $("#ovEndpoint", root);
-  epEl.addEventListener("click", (e) => {
+
+  const liveEl = $("#ovLive", root);
+  liveEl.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-scope]");
+    if (!b) return;
+    liveFilter = b.dataset.scope === "__all" ? "" : b.dataset.scope;
+    update(state.overview);
+  });
+
+  const connEl = $("#ovConnect", root);
+  connEl.addEventListener("click", (e) => {
     const t = e.target.closest("[data-snip]");
     if (t) { snipLang = t.dataset.snip; localStorage.setItem("mdl-snip", snipLang); update(state.overview); return; }
+    if (e.target.closest("#ovMoreUrls")) { showMoreUrls = !showMoreUrls; update(state.overview); return; }
     if (e.target.closest("#snipModel")) {
-      const names = (state.overview.deployments || []).map((d) => d.name);
-      menu(e.target.closest("#snipModel"), names.map((n) => ({ value: n, html: `<span class="mono">${esc(n)}</span>`, checked: n === snipModel, sub: servingNames().includes(n) ? "serving" : "" })), (v) => { snipModel = v; update(state.overview); }, { align: "right" });
+      const names = ((state.overview && state.overview.deployments) || []).map((d) => d.name);
+      if (names.length > 1) {
+        menu(e.target.closest("#snipModel"), names.map((n) => ({
+          value: n,
+          html: `<span class="mono">${esc(n)}</span>`,
+          checked: n === snipModel,
+          sub: servingNames().includes(n) ? "serving" : "",
+        })), (v) => { snipModel = v; update(state.overview); }, { align: "right" });
+      }
       return;
     }
     if (e.target.closest("#reveal")) { revealed = !revealed; update(state.overview); }
   });
+
   bindDepRows($("#ovDeps", root), () => poke());
+
   let sess = null, sessT = 0;
   async function loadSessions() {
     if (Date.now() - sessT < 5000) return;
@@ -69,67 +127,189 @@ export function mount(root) {
     patchHtml($("#ovBanner", root), serverDownBanner());
     if (!ov) return;
     loadSessions();
-    const deps = ov.deployments || [], names = servingNames(), ep = ov.endpoint || {};
-    const serving = deps.filter((d) => depState(d).running && d.status.state === "ready");
+
+    const deps = ov.deployments || [];
+    const names = servingNames();
+    const ep = ov.endpoint || {};
+    if (liveFilter && !deps.some((d) => d.name === liveFilter)) liveFilter = "";
+    const scope = liveFilter;
+    const scopeDeps = scope ? deps.filter((d) => d.name === scope) : deps;
+
+    // 1-line status subtitle under Overview title
+    const gpuFreeMb = (ov.gpus || []).reduce((a, g) => a + Math.max(0, (g.mem_total_mb || 0) - (g.mem_used_mb || 0)), 0);
+    const subParts = [
+      `${deps.length} deployment${deps.length === 1 ? "" : "s"}`,
+      names.length > 0 ? `${names.length} serving` : "None running",
+    ];
+    if ((ov.gpus || []).length > 0) subParts.push(`${gb(gpuFreeMb)} GB GPU memory free`);
+    const totalReqs = (ov.totals && ov.totals.requests) || 0;
+    if (totalReqs > 0) subParts.push(`${fmt(totalReqs)} request${totalReqs === 1 ? "" : "s"} since start`);
+    $("#ovSub", root).textContent = subParts.join("  ·  ");
+
+    // Live hero panel
+    const scopeStates = scopeDeps.map((d) => depState(d));
+    const scopeGen = scopeStates.filter((s) => s.key === "live").length;
+    const scopeTps = scopeDeps.reduce((a, d) => a + (depState(d).key === "live" ? (d.status.decode_tps || 0) : 0), 0);
+    const liveHist = totalTpsHistory(scope || undefined);
+    const livePeak = Math.max(0, ...liveHist);
+    const chartActive = scopeGen > 0 || livePeak > 0;
+
+    let liveDot = "", liveLabel = scope ? "Stopped" : "Nothing running";
+    if (scopeStates.some((s) => s.key === "live")) { liveDot = "live"; liveLabel = "Generating"; }
+    else if (scopeStates.some((s) => s.key === "starting")) { liveDot = "starting"; liveLabel = "Starting"; }
+    else if (scopeStates.some((s) => s.running)) { liveDot = "ok"; liveLabel = "Ready"; }
+
+    let liveFoot;
+    if (scopeGen > 0) liveFoot = livePeak > 0 ? `Peak ${fmt(livePeak, 0)} tok/s recently` : "Generating now";
+    else if (liveDot && livePeak > 0) liveFoot = `Idle · peak ${fmt(livePeak, 0)} tok/s recently`;
+    else if (liveDot) liveFoot = "Waiting for requests";
+    else liveFoot = scope ? "Start this deployment to see its speed" : "Start a deployment to see live speed";
+
+    const rs = ov.request_stats || null;
+    const reqStats = rs ? (scope ? (rs.by_deployment && rs.by_deployment[scope]) || { requests: 0, avg_ttft_ms: null, avg_decode_tps: null } : rs.all) : null;
+    const winMin = Math.round(((rs && rs.window_s) || 900) / 60);
+    const avgTps = reqStats && reqStats.avg_decode_tps != null ? fmt(reqStats.avg_decode_tps, 0) : "—";
+    const ttftMs = reqStats && reqStats.avg_ttft_ms != null ? reqStats.avg_ttft_ms : null;
+    const ttftVal = ttftMs == null ? "—" : (ttftMs >= 1000 ? (ttftMs / 1000).toFixed(2) : fmt(ttftMs, 0));
+    const ttftUnit = ttftMs == null ? "" : (ttftMs >= 1000 ? "s" : "ms");
+    const rsReqs = (reqStats && reqStats.requests) || 0;
+
+    const prefillVals = scopeDeps.filter((d) => depState(d).running && ((d.status && d.status.prefill_tps) || 0) > 0).map((d) => d.status.prefill_tps);
+    const prefillTps = prefillVals.length ? Math.max(...prefillVals) : null;
+
+    const genCount = deps.filter((d) => depState(d).key === "live").length;
+    const idleCount = deps.filter((d) => depState(d).key === "idle").length;
+    const startCount = deps.filter((d) => depState(d).key === "starting").length;
+
+    const ss = sess && sess.sessions ? sess.sessions : null;
+    const kvBytes = ss ? ss.reduce((a, s) => a + (s.kv_bytes || 0), 0) : null;
+    const onGpu = ss ? ss.filter((s) => s.where === "gpu").length : 0;
+    const totalSess = (ov.totals && ov.totals.sessions != null) ? ov.totals.sessions : (ss ? ss.length : 0);
+    const scopeSess = scope ? ((scopeDeps[0] && scopeDeps[0].status && scopeDeps[0].status.sessions) || 0) : totalSess;
+    const scopeReqs = scope ? ((scopeDeps[0] && scopeDeps[0].status && scopeDeps[0].status.requests) || 0) : totalReqs;
+    const scopeTokOut = scope ? ((scopeDeps[0] && scopeDeps[0].status && scopeDeps[0].status.completion_tokens) || 0) : ((ov.totals && ov.totals.completion_tokens) || 0);
+
+    const scopeSeg = deps.length > 1
+      ? seg([{ value: "__all", label: "All" }, ...deps.map((d) => ({ value: d.name, label: d.name }))], scope || "__all", { attr: "data-scope" })
+      : "";
+
+    const servingFoot = scope
+      ? ((scopeDeps[0] && (scopeDeps[0].model_label || scopeDeps[0].model)) || "")
+      : ([genCount ? `${genCount} generating` : "", idleCount ? `${idleCount} idle` : "", startCount ? `${startCount} starting` : ""].filter(Boolean).join(" · ") || `of ${deps.length} deployment${deps.length === 1 ? "" : "s"}`);
+
+    patchHtml(liveEl, `
+      <div class="live-head">
+        <h3>Live</h3>
+        ${scopeSeg}
+        <span class="sp"></span>
+        <div class="live-state">
+          <span class="dot ${liveDot} flat"></span>
+          <span style="color:${liveDot ? "var(--fg)" : "var(--fg-3)"}">${esc(liveLabel)}</span>
+        </div>
+      </div>
+      <div class="live-hero">
+        <div class="live-stat first">
+          <div class="lbl">Decode speed now</div>
+          <div class="big"><span class="n num${scopeGen > 0 ? "" : " nil"}">${fmt(scopeGen > 0 ? scopeTps : 0, 0)}</span><span class="u">tok/s</span></div>
+          <div class="foot">${esc(liveFoot)}</div>
+        </div>
+        <div class="live-vrule"></div>
+        <div class="live-stat">
+          <div class="lbl">Avg decode speed</div>
+          <div class="big"><span class="n num${avgTps === "—" ? " nil" : ""}">${esc(avgTps)}</span>${avgTps !== "—" ? `<span class="u">tok/s</span>` : ""}</div>
+          <div class="foot">While generating · last ${winMin} min</div>
+        </div>
+        <div class="live-vrule"></div>
+        <div class="live-stat">
+          <div class="lbl">Avg time to first token</div>
+          <div class="big"><span class="n num${ttftMs == null ? " nil" : ""}">${esc(ttftVal)}</span>${ttftUnit ? `<span class="u">${esc(ttftUnit)}</span>` : ""}</div>
+          <div class="foot">${rsReqs > 0 ? `${fmt(rsReqs)} request${rsReqs === 1 ? "" : "s"} · last ${winMin} min` : "No requests yet"}</div>
+        </div>
+        <div class="live-chart">
+          <div class="guides"><i></i><i></i></div>
+          ${liveAreaChart(liveHist, chartActive)}
+        </div>
+      </div>
+      <div class="live-metrics">
+        <div class="live-cell">
+          <div class="lbl">${scope ? "Status" : "Serving"}</div>
+          <div class="big"><span class="n num${!liveDot ? " nil" : ""}">${scope ? esc(liveLabel) : fmt(names.length)}</span></div>
+          <div class="foot">${esc(servingFoot)}</div>
+        </div>
+        <div class="live-cell">
+          <div class="lbl">Prompt reading</div>
+          <div class="big"><span class="n num${prefillTps == null ? " nil" : ""}">${prefillTps != null ? fmt(prefillTps, 0) : "—"}</span>${prefillTps != null ? `<span class="u">tok/s</span>` : ""}</div>
+          <div class="foot">${prefillTps != null ? "Last prompt" : "No prompt yet"}</div>
+        </div>
+        <div class="live-cell">
+          <div class="lbl">Sessions</div>
+          <div class="big"><span class="n num${scopeSess === 0 ? " nil" : ""}">${fmt(scopeSess)}</span>${!scope && kvBytes ? `<span class="u num">${bytes(kvBytes)} cached</span>` : ""}</div>
+          <div class="foot">${scope ? "Cached conversations" : (ss ? `${onGpu} on GPU · ${Math.max(0, ss.length - onGpu)} in RAM` : "Cached conversations")}</div>
+        </div>
+        <div class="live-cell">
+          <div class="lbl">Requests</div>
+          <div class="big"><span class="n num${scopeReqs === 0 ? " nil" : ""}">${fmt(scopeReqs)}</span><span class="u">since start</span></div>
+          <div class="foot">${compact(scopeTokOut)} tokens out</div>
+        </div>
+      </div>`);
+
+    // Deployments panel
+    $("#ovDepSub", root).textContent = deps.length > 0 ? `${names.length} of ${deps.length} running` : "";
+    patchHtml($("#ovDeps", root), deps.length
+      ? deps.map((d) => depRow(d, ov, { compact: true })).join("")
+      : emptyState({
+          icon: "rocket",
+          title: "No deployments yet",
+          desc: "A deployment pairs an installed model, its engine, and its settings under one name.",
+          actions: `<a class="btn primary" href="#/new">${icon("plus")}New deployment</a><a class="btn secondary" href="#/models">Browse models</a>`,
+          sm: true,
+        }));
+
+    // Connect panel
     if (!snipModel || !deps.some((d) => d.name === snipModel)) snipModel = names[0] || (deps[0] && deps[0].name) || null;
     const { base, rows } = endpointUrls(ov);
+    const readyCount = deps.filter((d) => depState(d).running && d.status.state === "ready").length;
+    const epDot = ep.error ? "err" : readyCount > 0 ? "ok" : "";
     const myKey = getKey();
     const keyed = !!ep.require_api_key;
     const nKeys = Array.isArray(ep.keys) ? ep.keys.length : ep.keys || 0;
     const mask = (k) => k.slice(0, 4) + "•".repeat(Math.max(4, Math.min(20, k.length - 8))) + k.slice(-4);
     const keyRow = myKey
-      ? `<div class="k">API key</div><div class="v"><span class="mono">${esc(revealed ? myKey : mask(myKey))}</span><span class="badge plain">This browser</span></div><div class="a"><button class="ibtn" id="reveal" title="${revealed ? "Hide" : "Show"}">${icon(revealed ? "eye-off" : "eye")}</button>${copyBtn(myKey, { title: "Copy key" })}</div>`
-      : `<div class="k">API key</div><div class="v"><span class="${keyed ? "" : "faint"}">${keyed ? `Required · ${nKeys} key${nKeys === 1 ? "" : "s"}` : "Not required on this computer"}</span></div><div class="a"><a class="link" href="#/settings/keys">${nKeys ? "Manage" : "Add key"}${icon("chev-right", "sm")}</a></div>`;
-    const html = `<div class="gw-head"><span class="dot ${serving.length ? "ok" : ""}"></span><h3>Endpoint</h3><span class="sub">${ep.error ? `<span class="errc">${esc(ep.error)}</span>` : `One URL for every deployment. Pick a deployment with the <span class="mono">model</span> field.`}</span></div>
-      <div class="gw"><div class="left"><div class="kv">
-        <div class="k">Base URL</div><div class="v"><span class="mono">${esc(base)}</span></div><div class="a">${copyBtn(base, { title: "Copy URL" })}</div>
-        ${rows.map((r) => `<div class="k">Network</div><div class="v"><span class="mono" title="${esc(r.url)}">${esc(r.url)}</span><span class="badge plain">${esc(r.label)}</span></div><div class="a">${copyBtn(r.url, { title: "Copy URL" })}</div>`).join("")}
-        ${keyRow}
-        <div class="k">Models</div><div class="v" style="gap:6px">${names.length ? `<span class="used">${names.map((n) => `<a href="#/deployments/${encodeURIComponent(n)}">${esc(n)}</a>`).join("")}</span><span class="faint" style="font-size:12px">serving</span>` : `<span class="faint">Nothing serving yet</span>`}</div><div class="a"><a class="link" href="#/deployments">Manage${icon("chev-right", "sm")}</a></div>
-      </div></div>
-      <div class="snip"><div class="snip-head">${seg([{ value: "curl", label: "cURL" }, { value: "py", label: "Python" }, { value: "js", label: "Node.js" }], snipLang, { attr: "data-snip" })}<span class="sp"></span>
-        ${snipModel ? `<button class="mini-select" id="snipModel">model <span class="mono">${esc(snipModel)}</span>${icon("chev-down", "sm")}</button>` : ""}
-        <button class="ibtn copy" data-copy="" id="snipCopy" title="Copy snippet">${icon("copy")}</button></div>
-        <pre class="code" id="snipCode">${snippet(snipLang, base, snipModel, keyed)}</pre></div></div>`;
-    if (patchHtml(epEl, html)) $("#snipCopy", epEl)._copy = () => $("#snipCode", epEl).textContent;
+      ? `<div class="connect-row"><span class="ck">API key</span><div class="cv"><span class="val mono">${esc(revealed ? myKey : mask(myKey))}</span><span class="badge plain">This browser</span></div><div class="ca"><button type="button" class="ibtn sm" id="reveal" title="${revealed ? "Hide" : "Show"}">${icon(revealed ? "eye-off" : "eye", "sm")}</button>${copyBtn(myKey, { sm: true, title: "Copy key" })}</div></div>`
+      : `<div class="connect-row"><span class="ck">API key</span><div class="cv"><span class="val">${keyed ? `Required · ${nKeys} key${nKeys === 1 ? "" : "s"}` : "Not required locally"}</span></div><div class="ca"><a class="btn ghost sm" href="#/settings/keys">${nKeys ? "Manage" : "Add key"}</a></div></div>`;
 
-    // metrics
-    const t = ov.totals || {};
-    const gen = deps.filter((d) => depState(d).key === "live").length, idle = deps.filter((d) => depState(d).key === "idle").length, starting = deps.filter((d) => depState(d).key === "starting").length;
-    const tps = t.decode_tps != null ? t.decode_tps : deps.reduce((a, d) => a + (depState(d).key === "live" ? d.status.decode_tps || 0 : 0), 0);
-    if (!thru.length || thru[thru.length - 1] !== tps || gen) { thru.push(tps); if (thru.length > 40) thru.shift(); }
-    const ss = sess && sess.sessions ? sess.sessions : null;
-    const kv = ss ? ss.reduce((a, s) => a + (s.kv_bytes || 0), 0) : null;
-    const onGpu = ss ? ss.filter((s) => s.where === "gpu").length : 0;
-    patchHtml($("#ovMetrics", root), `
-      <div class="metric"><div class="lbl">Serving</div><div class="val num">${fmt(names.length)}</div><div class="foot">${[gen ? `${gen} generating` : "", idle ? `${idle} idle` : "", starting ? `${starting} starting` : ""].filter(Boolean).join(" · ") || "Nothing running"}</div></div>
-      <div class="metric"><div class="lbl">Throughput</div><div class="val num ${gen ? "" : "nil"}">${fmt(tps, 0)}<small>tok/s</small></div><div class="foot">All deployments, right now</div>${sparkline(thru, { w: 80, h: 26 })}</div>
-      <div class="metric"><div class="lbl">Sessions</div><div class="val num">${fmt(t.sessions != null ? t.sessions : ss ? ss.length : 0)}${kv != null ? `<small>${bytes(kv)} cached</small>` : ""}</div><div class="foot">${ss ? `${onGpu} on GPU · ${ss.length - onGpu} in RAM` : "Cached conversations"}</div></div>
-      <div class="metric"><div class="lbl">Requests</div><div class="val num">${fmt(t.requests || 0)}<small>since start</small></div><div class="foot">${compact(t.completion_tokens || 0)} tokens out</div></div>`);
+    const moreToggle = rows.length
+      ? `<button type="button" class="more-urls-btn" id="ovMoreUrls"><span>${showMoreUrls ? "Hide other addresses" : `${rows.length} more address${rows.length === 1 ? "" : "es"} (${rows.map((r) => r.label).join(", ")})`}</span><span class="tri">${showMoreUrls ? "▲" : "▼"}</span></button>`
+      : "";
 
-    // deployments
-    patchHtml($("#ovDeps", root), deps.length ? deps.map((d) => depRow(d, ov, { compact: true })).join("")
-      : emptyState({ icon: "rocket", title: "No deployments yet", desc: "A deployment is an installed model, the engine that runs it and its settings, served under one name.", actions: `<a class="btn primary" href="#/new">${icon("plus")}New deployment</a><a class="btn secondary" href="#/models">Browse models</a>` }));
+    const extraRows = showMoreUrls
+      ? rows.map((r) => `<div class="connect-row"><span class="ck">${esc(r.label)}</span><div class="cv"><span class="val mono" title="${esc(r.url)}">${esc(r.url)}</span></div><div class="ca">${copyBtn(r.url, { sm: true, title: `Copy ${r.label}` })}</div></div>`).join("")
+      : "";
 
-    // GPU allocation
-    let hw = "";
-    const used = new Set();
-    for (const g of ov.gpus || []) {
-      const tot = g.mem_total_mb || 1;
-      let sum = 0;
-      const segs = (g.allocations || []).filter((a) => a.mb > 0).map((a) => { sum += a.mb; used.add(a.deployment); return `<i style="width:${(100 * a.mb) / tot}%;background:${depColor(a.deployment, names)}" title="${esc(a.deployment)} · ${gb(a.mb)} GB"></i>`; }).join("");
-      const other = Math.max(0, (g.mem_used_mb || 0) - sum);
-      hw += `<div class="hw-item"><div class="row"><span class="name">${esc(shortGpu(g.name))}</span><span class="faint num">${gb(g.mem_used_mb)} / ${gb(g.mem_total_mb)} GB${g.util != null ? ` · ${fmt(g.util)}%` : ""}</span></div><div class="bar">${segs}${other > 0 ? `<i class="o" style="width:${(100 * other) / tot}%" title="Other apps${g.others && g.others.length ? ": " + esc(g.others.join(", ")) : ""} · ${gb(other)} GB"></i>` : ""}<i class="free" style="flex:1"></i></div>${g.others && g.others.length ? `<div class="warnline" style="margin-top:8px;color:var(--fg-3)">${icon("alert", "sm")}Also used by ${esc(g.others.slice(0, 3).join(", "))}</div>` : ""}</div>`;
+    const connHtml = `
+      <div class="panel-head"><h3>Connect</h3><span class="sub">OpenAI-compatible API</span><span class="sp"></span><span class="dot ${epDot} flat"></span></div>
+      ${ep.error ? `<div style="padding:0 16px 8px;font-size:12px;color:var(--err)">${esc(ep.error)}</div>` : ""}
+      <div class="connect-kv">
+        <div class="connect-row"><span class="ck">Base URL</span><div class="cv"><span class="val mono" title="${esc(base)}">${esc(base)}</span></div><div class="ca">${copyBtn(base, { sm: true, title: "Copy Base URL" })}</div></div>
+        ${extraRows}
+      </div>
+      ${moreToggle}
+      <div class="connect-kv">${keyRow}</div>
+      <div class="connect-snip">
+        <div class="connect-snip-bar">
+          ${seg([{ value: "curl", label: "cURL" }, { value: "py", label: "Python" }, { value: "js", label: "Node.js" }], snipLang, { attr: "data-snip" })}
+          <div class="connect-snip-right">
+            ${deps.length > 1 && snipModel ? `<button type="button" class="mini-select" id="snipModel"><span class="mono">${esc(snipModel)}</span></button>` : ""}
+            <button type="button" class="ibtn sm copy" data-copy="" id="snipCopy" title="Copy snippet">${icon("copy", "sm")}</button>
+          </div>
+        </div>
+        <pre class="connect-code" id="snipCode">${snippet(snipLang, base, snipModel, keyed)}</pre>
+      </div>`;
+    if (patchHtml(connEl, connHtml)) {
+      const cp = $("#snipCopy", connEl);
+      if (cp) cp._copy = () => $("#snipCode", connEl).textContent;
     }
-    if (ov.ram && ov.ram.total_mb) {
-      const r = ov.ram, tot = r.total_mb, usedMb = tot - r.free_mb;
-      let sum = 0;
-      const segs = (r.allocations || []).filter((a) => a.mb > 0).map((a) => { sum += a.mb; used.add(a.deployment); return `<i style="width:${(100 * a.mb) / tot}%;background:${depColor(a.deployment, names)}" title="${esc(a.deployment)} · ${gb(a.mb)} GB"></i>`; }).join("");
-      hw += `<div class="hw-item"><div class="row"><span class="name">System memory</span><span class="faint num">${gb(usedMb)} / ${gb(tot)} GB</span></div><div class="bar">${segs}<i class="o" style="width:${(100 * Math.max(0, usedMb - sum)) / tot}%"></i><i class="free" style="flex:1"></i></div></div>`;
-    }
-    if (!hw) hw = emptyState({ icon: "cpu", title: "No GPUs found", desc: "nvidia-smi did not answer.", sm: true });
-    else hw += `<div class="legend" style="margin-top:12px">${[...used].map((n) => `<span><i style="background:${depColor(n, names)}"></i><span class="mono">${esc(n)}</span></span>`).join("")}<span><i style="background:var(--fg-3)"></i>Other apps</span></div>`;
-    patchHtml($("#ovHw", root), hw);
   }
+
   return { update };
 }

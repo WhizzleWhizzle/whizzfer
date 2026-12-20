@@ -7,12 +7,12 @@ let filter = "all", query = "";
 
 export function mount(root) {
   root.innerHTML = frame({
-    top: `<h1>Deployments</h1><span class="sp"></span><a class="btn primary" href="#/new">${icon("plus")}New deployment</a>`,
-    body: `<div class="page-head"><div><h2>Deployments</h2><p>A deployment is a model, the engine that runs it and its settings, served under one name. Several can run at once when the GPUs have room. Clients pick one by sending its name as <span class="mono">model</span>.</p></div></div>
+    top: `<h1>Deployments</h1>`,
+    body: `<div class="page-head"><div><p>Each deployment pairs an installed model, its engine, and its settings under one name. Clients pick a deployment with the <span class="mono">model</span> field.</p></div></div>
       <div id="dlBanner"></div>
       <div class="toolbar"><div id="dlSeg"></div><span class="sp"></span>
-        <div class="input-group" style="width:220px;height:30px">${icon("search", "sm faint")}<input id="dlQ" placeholder="Filter deployments" value="${esc(query)}" aria-label="Filter deployments"></div></div>
-      <div class="panel"><div class="dep-head"><span>Deployment</span><span>Placement</span><span style="text-align:right">Decode</span><span style="text-align:right">Sessions</span><span></span></div><div class="deps" id="dlRows">${loadingState()}</div></div>`,
+        <div class="input-group" style="width:240px;height:30px">${icon("search", "sm faint")}<input id="dlQ" placeholder="Search deployments" value="${esc(query)}" aria-label="Search deployments"></div></div>
+      <div class="panel"><div class="dep-head"><span>Deployment</span><span>Placement</span><span style="text-align:right">Decode speed</span><span style="text-align:right">Sessions</span><span></span></div><div class="deps" id="dlRows">${loadingState()}</div></div>`,
   });
   $("#dlSeg", root).addEventListener("click", (e) => { const b = e.target.closest("[data-v]"); if (b) { filter = b.dataset.v; update(state.overview); } });
   $("#dlQ", root).addEventListener("input", (e) => { query = e.target.value.trim().toLowerCase(); update(state.overview); });

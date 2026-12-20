@@ -57,7 +57,6 @@ export function mount(root) {
   root.innerHTML = frame({
     top: `<h1>Models</h1><span class="sp"></span><button type="button" class="btn secondary" id="libAddBtn">${icon("folder")}Add from folder</button>`,
     body: `<div class="page-head"><div>
-        <h2>Models</h2>
         <p>Supported models and their variants. Each one is checked against this machine before you download it. Installed models can be deployed as many times as you like, with different settings.</p>
       </div></div>
       <div id="libBanner"></div>

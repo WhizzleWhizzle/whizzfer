@@ -53,7 +53,7 @@ export function mount(root, r) {
   let fit = null, fitErr = null, fitLoading = false, fitSeq = 0;
 
   root.innerHTML = frame({
-    top: `<span class="crumb"><a href="#/deployments">Deployments</a>${icon("chev-right", "sm")}</span><h1>New deployment</h1><span class="sp"></span><a class="ibtn" href="#/deployments" title="Close" aria-label="Close">${icon("x")}</a>`,
+    top: `<h1>New deployment</h1><span class="sp"></span><a class="ibtn" href="#/deployments" title="Close" aria-label="Close">${icon("x")}</a>`,
     body: `<div id="ndBanner"></div><div id="ndBody">${loadingState("Loading installed models…")}</div>`,
   });
 

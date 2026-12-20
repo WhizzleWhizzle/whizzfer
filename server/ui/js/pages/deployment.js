@@ -47,7 +47,7 @@ export function mount(root, r) {
   let form = {}, meta = {}, showAdv = false, stats = null, logs = null, logTimer = null, detTimer = null, lastRestartNeeded = false, sess = null;
 
   root.innerHTML = frame({
-    top: `<span class="crumb"><a href="#/deployments">Deployments</a>${icon("chev-right", "sm")}</span><h1 class="mono" id="dTitle">${esc(name)}</h1><span class="sp"></span><span id="dActs" style="display:flex;gap:8px;align-items:center"></span>`,
+    top: `<h1 class="mono" id="dTitle">${esc(name)}</h1><span class="sp"></span><span id="dActs" style="display:flex;gap:8px;align-items:center"></span>`,
     body: `<div id="dBody">${loadingState()}</div>`,
   });
   const body = $("#dBody", root);
