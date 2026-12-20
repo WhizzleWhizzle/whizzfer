@@ -4,11 +4,13 @@ Bespoke CUDA inference engines + native desktop app for running frontier open-we
 
 Reads official weights directly, balances across mismatched NVIDIA GPUs + host RAM, supports **128K–256K contexts**, and hits **up to 99.98% KV cache reuse** across coding agents. *(Benchmarks below measured on RTX 5070 Ti 16 GB + RTX 3070 8 GB, 64 GB RAM.)*
 
-| Model | Engine | Peak Decode | vs `llama.cpp` | Context | Weights |
-|---|---|---:|---:|---:|---|
-| **[Muse Glimmer 1.5 (30B)](#muse-glimmer-15-30b-nvfp4)** | `mg` | **183 tok/s** (105–128 code/123K) | **1.25–1.90×** | **256K** (`3.7 KB/t`) | Official Meta NVFP4 + DFlash-2 |
-| **[Mistral 5 Nano (95B-A7B)](#mistral-5-nano-95b-a7b)** | `m5` | **129 tok/s** (`2,456` prefill) | **4.8×** decode / **2.6×** pf | **128K** (`78–88 t/s`) | Official Mistral safetensors (63 GB) |
-| **[Qwen4-35B-A3B](#qwen4-35b-a3b)** | `whizzfer` | **209–254 tok/s** | **1.9–2.2×** | **128K** (`234 t/s`) | Unsloth UD-IQ4_XS + Vision |
+<p align="center">
+  <a href="#muse-glimmer-15-30b-nvfp4"><img src="docs/card-mg.png" alt="Muse Glimmer 1.5 — 183 tok/s (1.9x vs llama.cpp)" width="32%" /></a>
+  &nbsp;
+  <a href="#mistral-5-nano-95b-a7b"><img src="docs/card-m5.png" alt="Mistral 5 Nano — 129 tok/s (4.8x vs llama.cpp)" width="32%" /></a>
+  &nbsp;
+  <a href="#qwen4-35b-a3b"><img src="docs/card-qwen4.png" alt="Qwen4-35B-A3B — 254 tok/s (2.2x vs llama.cpp)" width="32%" /></a>
+</p>
 
 ![Whizzfer Desktop & OpenAI Gateway](docs/desktop-app.png)
 
