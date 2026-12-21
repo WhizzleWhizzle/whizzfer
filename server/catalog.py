@@ -10,7 +10,7 @@ SCRIPTS = {
     "m5": "serve_m5.py",
     "mg": "serve_mg.py",
     "mlx": "serve_mlx.py",
-    "exo": "serve_exo.py",
+    "mlx-cluster": "serve_mlx_cluster.py",
 }  # engine registry (llamacpp: reserved, not implemented)
 
 _cache = {"mtime": None, "data": None}
@@ -159,9 +159,17 @@ def estimate(v, eid, values, with_addons=()):
         return {"main_mb": round(main), "second_mb": 0, "ram_mb": 0, "ctx": ctx or 32768,
                 "gpus": 1, "kv_mb": round(kv_mb), "weights_mb": round(w_mb + draft_mb),
                 "weights_known": w_mb > 0}
-    if eid == "exo":
-        return {"main_mb": 0, "second_mb": 0, "ram_mb": 0, "ctx": ctx or 32768,
-                "gpus": 0, "kv_mb": 0, "weights_mb": 0, "weights_known": False}
+    if eid == "mlx-cluster":
+        w_mb = _dir_weights_mb(values.get("mlx_model"))
+        draft_mb = _dir_weights_mb(values.get("cluster_draft_model") or values.get("mlx_draft_model"))
+        kv_bits = str(values.get("mlx_kv_bits") or "none").lower()
+        per_tok = 16384 if kv_bits == "4" else (32768 if kv_bits == "8" else 65536)
+        eff_ctx = int(values.get("mlx_max_kv_size") or 0) or ctx or 8192
+        kv_mb = (per_tok * min(eff_ctx, ctx or eff_ctx)) / 2 ** 20
+        main = (w_mb + draft_mb) * 1.1 + kv_mb + (512 if w_mb > 0 else 0)
+        return {"main_mb": round(main), "second_mb": 0, "ram_mb": 0, "ctx": ctx or 32768,
+                "gpus": 0, "kv_mb": round(kv_mb), "weights_mb": round(w_mb + draft_mb),
+                "weights_known": w_mb > 0}
     mem = v["memory"]
     per_tok = mem.get("kv_bytes_per_token", 0)
     fixed = mem.get("kv_fixed_bytes", 0)

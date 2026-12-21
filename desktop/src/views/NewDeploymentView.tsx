@@ -3,8 +3,11 @@ import { Button, Input } from "nsh/base";
 import {
   ApiClient,
   ApiError,
+  ClusterMemoryMode,
+  ClusterNode,
+  ClusterPlanResp,
+  ClusterPlanWarning,
   EngineMeta,
-  ExoProbeResp,
   FitResp,
   LibraryModel,
   LibraryVariant,
@@ -61,6 +64,20 @@ function slugName(modelId: string, variant: LibraryVariant): string {
   return raw.replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "deployment";
 }
 
+function nodeIdOf(n: { node_id?: string; id?: string }): string {
+  return n.node_id || n.id || "";
+}
+
+function formatPlanWarning(w: ClusterPlanWarning): string {
+  if (!w) return "";
+  if (typeof w === "string") return w;
+  const parts: string[] = [];
+  if (w.message) parts.push(String(w.message));
+  if (w.detail) parts.push(String(w.detail));
+  if (parts.length === 0 && w.title) parts.push(String(w.title));
+  return parts.join(" — ");
+}
+
 function uniqueName(base: string, existing: string[]): string {
   const set = new Set(existing);
   if (!set.has(base)) return base;
@@ -79,12 +96,14 @@ export function NewDeploymentView(props: {
   preselectVariantKey?: string;
   onCancel: () => void;
   onModels: () => void;
+  onCluster?: () => void;
   onCreated: (name: string) => void;
   onRefresh: () => void;
 }) {
   const installed = signal<InstalledOption[]>([]);
   const mlxModels = signal<MlxModelInfo[]>([]);
-  const sourceMode = signal<"mlx" | "exo" | "catalog">("catalog");
+  const clusterNodes = signal<ClusterNode[]>([]);
+  const sourceMode = signal<"mlx" | "mlx-cluster" | "catalog">("catalog");
   const loading = signal(true);
   const loadErr = signal("");
 
@@ -99,11 +118,16 @@ export function NewDeploymentView(props: {
   const mlxDraftRef = signal("");
   const mlxCtx = signal("32768");
   const mlxKvBits = signal("none");
-  const exoUrl = signal("http://127.0.0.1:52415");
-  const exoModelRef = signal("");
-  const exoSharding = signal("auto");
-  const exoProbe = signal<ExoProbeResp | null>(null);
-  const exoProbing = signal(false);
+
+  const clusterModelRef = signal("");
+  const clusterMemMode = signal<ClusterMemoryMode>("peak_ram");
+  const clusterParallelism = signal<"auto" | "tp" | "pp">("auto");
+  const clusterCtx = signal("32768");
+  const clusterKvBits = signal("none");
+  const selectedNodeIds = signal<string[]>([]);
+  const clusterPlan = signal<ClusterPlanResp | null>(null);
+  const clusterPlanLoading = signal(false);
+  const clusterPlanErr = signal("");
 
   const fit = signal<FitResp | null>(null);
   const fitLoading = signal(false);
@@ -116,7 +140,7 @@ export function NewDeploymentView(props: {
   const canSubmit = computed(() => {
     if (submitting() || Boolean(nameIssue())) return false;
     if (sourceMode() === "mlx") return Boolean(mlxModelRef().trim());
-    if (sourceMode() === "exo") return Boolean(exoModelRef().trim() && exoUrl().trim());
+    if (sourceMode() === "mlx-cluster") return Boolean(clusterModelRef().trim());
     return Boolean(selectedOption() && engine());
   });
 
@@ -125,16 +149,36 @@ export function NewDeploymentView(props: {
     return tail.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "mlx-model";
   }
 
-  async function runExoProbe() {
-    exoProbing.set(true);
+  let planSeq = 0;
+  async function runClusterPlan() {
+    if (sourceMode() !== "mlx-cluster") return;
+    const ref = clusterModelRef().trim();
+    if (!ref) {
+      clusterPlan.set(null);
+      clusterPlanErr.set("");
+      return;
+    }
+    const my = ++planSeq;
+    clusterPlanLoading.set(true);
+    clusterPlanErr.set("");
     try {
-      const res = await props.api().probeExo(exoUrl().trim() || "http://127.0.0.1:52415");
-      exoProbe.set(res);
+      const ids = selectedNodeIds();
+      const res = await props.api().planCluster({
+        model_ref: ref,
+        model: ref,
+        memory_mode: clusterMemMode(),
+        parallelism: clusterParallelism(),
+        node_ids: ids.length > 0 ? ids : undefined,
+        cluster_nodes: ids.length > 0 ? ids : undefined,
+      });
+      if (my === planSeq) clusterPlan.set(res);
     } catch (e: any) {
-      exoProbe.set({ reachable: false, url: exoUrl(), nodes: [], node_count: 0, total_memory_mb: 0, available_memory_mb: 0, instances: [], models: [], error: String(e?.message || e) });
+      if (my === planSeq) {
+        clusterPlan.set(null);
+        clusterPlanErr.set(String(e?.message || e));
+      }
     } finally {
-      exoProbing.set(false);
-      setTimeout(runFit, 0);
+      if (my === planSeq) clusterPlanLoading.set(false);
     }
   }
 
@@ -172,15 +216,23 @@ export function NewDeploymentView(props: {
           mlx_kv_bits: mlxKvBits(),
         },
       };
-    } else if (mode === "exo") {
+    } else if (mode === "mlx-cluster") {
+      setTimeout(runClusterPlan, 0);
+      if (!clusterModelRef().trim()) { fit.set(null); return; }
+      const ids = selectedNodeIds();
       payload = {
-        model: exoModelRef().trim() || "exo-custom",
-        variant: "exo",
-        engine: "exo",
+        model: clusterModelRef().trim(),
+        variant: "mlx-cluster",
+        engine: "mlx-cluster",
+        cluster_nodes: ids.length > 0 ? ids : "auto",
+        parallelism: clusterParallelism(),
+        memory_mode: clusterMemMode(),
         settings: {
-          exo_url: exoUrl().trim() || "http://127.0.0.1:52415",
-          exo_model: exoModelRef().trim(),
-          exo_sharding: exoSharding(),
+          mlx_model: clusterModelRef().trim(),
+          cluster_memory_mode: clusterMemMode(),
+          cluster_parallelism: clusterParallelism(),
+          mlx_ctx: parseInt(clusterCtx(), 10) || 32768,
+          mlx_kv_bits: clusterKvBits(),
         },
       };
     } else {
@@ -225,8 +277,15 @@ export function NewDeploymentView(props: {
     loading.set(true);
     loadErr.set("");
     try {
-      const lib = await props.api().getModels();
+      const [lib, cl] = await Promise.all([
+        props.api().getModels(),
+        props.api().getCluster().catch(() => null),
+      ]);
       mlxModels.set(lib.mlx_models ?? []);
+      const clNodes = cl?.nodes ?? [];
+      clusterNodes.set(clNodes);
+      const onlineIds = clNodes.filter((n) => n.status === "online").map(nodeIdOf).filter(Boolean);
+      selectedNodeIds.set(onlineIds.length > 0 ? onlineIds : clNodes.map(nodeIdOf).filter(Boolean));
       const list: InstalledOption[] = [];
       for (const fam of lib.families || []) {
         for (const m of fam.models || []) {
@@ -253,12 +312,12 @@ export function NewDeploymentView(props: {
         mlxModelRef.set(ref);
         depName.set(uniqueName(genericSlug(ref || "mlx-local"), existingNames()));
         setTimeout(runFit, 0);
-      } else if (pre.startsWith("exo:")) {
-        sourceMode.set("exo");
-        engine.set("exo");
-        const ref = pre.slice(4);
-        exoModelRef.set(ref);
-        depName.set(uniqueName(genericSlug(ref || "exo-cluster"), existingNames()));
+      } else if (pre.startsWith("mlx-cluster:")) {
+        sourceMode.set("mlx-cluster");
+        engine.set("mlx-cluster");
+        const ref = pre.slice("mlx-cluster:".length) || (lib.mlx_models?.[0]?.repo_id || lib.mlx_models?.[0]?.path || "");
+        clusterModelRef.set(ref);
+        depName.set(uniqueName(genericSlug(ref || "mlx-cluster"), existingNames()));
         setTimeout(runFit, 0);
       } else if (list.length === 0 || (lib.platform === "darwin" && !pre)) {
         sourceMode.set("mlx");
@@ -304,16 +363,22 @@ export function NewDeploymentView(props: {
           start,
           stop_conflicts: stopConflicts,
         };
-      } else if (sourceMode() === "exo") {
+      } else if (sourceMode() === "mlx-cluster") {
+        const ids = selectedNodeIds();
         payload = {
           name: depName().trim(),
-          model: exoModelRef().trim(),
-          variant: "exo",
-          engine: "exo",
+          model: clusterModelRef().trim(),
+          variant: "mlx-cluster",
+          engine: "mlx-cluster",
+          cluster_nodes: ids.length > 0 ? ids : "auto",
+          parallelism: clusterParallelism(),
+          memory_mode: clusterMemMode(),
           settings: {
-            exo_url: exoUrl().trim() || "http://127.0.0.1:52415",
-            exo_model: exoModelRef().trim(),
-            exo_sharding: exoSharding(),
+            mlx_model: clusterModelRef().trim(),
+            cluster_memory_mode: clusterMemMode(),
+            cluster_parallelism: clusterParallelism(),
+            mlx_ctx: parseInt(clusterCtx(), 10) || 32768,
+            mlx_kv_bits: clusterKvBits(),
           },
           autostart: autostart(),
           gpus: "auto",
@@ -396,12 +461,12 @@ export function NewDeploymentView(props: {
           <Segmented
             value={sourceMode()}
             onChange={(v) => {
-              const mode = v as "mlx" | "exo" | "catalog";
+              const mode = v as "mlx" | "mlx-cluster" | "catalog";
               sourceMode.set(mode);
-              if (mode === "mlx" || mode === "exo") {
+              if (mode === "mlx" || mode === "mlx-cluster") {
                 engine.set(mode);
                 if (!nameDirty()) {
-                  const ref = mode === "mlx" ? (mlxModelRef() || "mlx-local") : (exoModelRef() || "exo-cluster");
+                  const ref = mode === "mlx" ? (mlxModelRef() || "mlx-local") : (clusterModelRef() || "mlx-cluster");
                   depName.set(uniqueName(genericSlug(ref), existingNames()));
                 }
               } else if (installed().length > 0 && !selectedOption()) {
@@ -411,7 +476,7 @@ export function NewDeploymentView(props: {
             }}
             options={[
               { value: "mlx", label: "Local MLX (macOS)" },
-              { value: "exo", label: "exo Cluster" },
+              { value: "mlx-cluster", label: "Whizzfer Cluster", count: clusterNodes().length > 0 ? clusterNodes().filter((n) => n.status === "online").length : undefined },
               { value: "catalog", label: "CUDA Catalog", count: installed().length },
             ]}
           />
@@ -514,69 +579,204 @@ export function NewDeploymentView(props: {
                     </Panel>
                   </If>
 
-                  <If when={sourceMode() === "exo"}>
+                  <If when={sourceMode() === "mlx-cluster"}>
                     <Panel>
-                      <PanelHead title="1. exo Cluster" sub="Connect to a running exo node over HTTP" />
-                      <View style={{ padding: 16, gap: 12 }}>
+                      <PanelHead
+                        title="1. Whizzfer Cluster"
+                        sub="Distributed Apple Silicon MLX across Thunderbolt 5 RDMA / Ring TCP"
+                        right={
+                          <If when={Boolean(props.onCluster)}>
+                            <Btn label="Manage Cluster" variant="ghost" compact={true} onPress={() => props.onCluster?.()} />
+                          </If>
+                        }
+                      />
+                      <View style={{ padding: 16, gap: 14 }}>
                         <View style={{ gap: 6 }}>
                           <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
-                            exo node URL
+                            Hugging Face MLX repo ID or local path
                           </Text>
-                          <View style={{ flexDirection: "row", gap: 8 }}>
+                          <Input
+                            value={clusterModelRef()}
+                            onChange={(e) => {
+                              clusterModelRef.set(e.value);
+                              if (!nameDirty() && e.value.trim()) depName.set(uniqueName(genericSlug(e.value), existingNames()));
+                              setTimeout(runFit, 180);
+                            }}
+                            placeholder="mlx-community/DeepSeek-V3-4bit"
+                            style={{
+                              height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
+                              backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
+                              color: P().fg, placeholderColor: P()["fg-3"], fontFamily: FONT_MONO, fontSize: 12.5,
+                            }}
+                          />
+                        </View>
+
+                        <If when={mlxModels().length > 0}>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                            <Each of={mlxModels()} key={(m) => m.key}>
+                              {(m) => (
+                                <Btn
+                                  label={m().repo_id || m().name}
+                                  variant={clusterModelRef() === (m().repo_id || m().path) ? "primary" : "secondary"}
+                                  compact={true}
+                                  onPress={() => {
+                                    const ref = m().repo_id || m().path;
+                                    clusterModelRef.set(ref);
+                                    if (!nameDirty()) depName.set(uniqueName(genericSlug(ref), existingNames()));
+                                    setTimeout(runFit, 0);
+                                  }}
+                                />
+                              )}
+                            </Each>
+                          </View>
+                        </If>
+
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                            Memory Mode
+                          </Text>
+                          <Segmented
+                            value={clusterMemMode()}
+                            onChange={(v) => {
+                              clusterMemMode.set(v as ClusterMemoryMode);
+                              setTimeout(runFit, 0);
+                            }}
+                            options={[
+                              { value: "peak_ram", label: "Peak RAM/GPU Mode" },
+                              { value: "ssd_spill", label: "Opt-In SSD Spill Mode" },
+                            ]}
+                          />
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                            {clusterMemMode() === "peak_ram"
+                              ? "Keeps all weights strictly in pooled wired unified RAM for maximum tok/s."
+                              : "Allows overflow layers / cold experts to spill onto NVMe SSD when exceeding pooled RAM."}
+                          </Text>
+                        </View>
+
+                        <If when={clusterMemMode() === "ssd_spill"}>
+                          <Banner
+                            tone="warn"
+                            text="Dense-spill performance warning: Spilling dense weights to NVMe SSD drastically reduces decode speed (often <1–3 tok/s). Prefer Peak RAM/GPU Mode unless the model exceeds pooled wired memory."
+                          />
+                        </If>
+
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                            Parallelism
+                          </Text>
+                          <Segmented
+                            value={clusterParallelism()}
+                            onChange={(v) => {
+                              clusterParallelism.set(v as "auto" | "tp" | "pp");
+                              setTimeout(runFit, 0);
+                            }}
+                            options={[
+                              { value: "auto", label: "Auto" },
+                              { value: "tp", label: "Tensor Parallel (TP)" },
+                              { value: "pp", label: "Asymmetric Pipeline (PP)" },
+                            ]}
+                          />
+                        </View>
+
+                        <View style={{ flexDirection: "row", gap: 12 }}>
+                          <View style={{ flex: 1, gap: 6 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                              Context length
+                            </Text>
                             <Input
-                              value={exoUrl()}
-                              onChange={(e) => exoUrl.set(e.value)}
-                              placeholder="http://127.0.0.1:52415"
+                              value={clusterCtx()}
+                              onChange={(e) => { clusterCtx.set(e.value); setTimeout(runFit, 180); }}
+                              placeholder="32768"
                               style={{
-                                flex: 1, height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
+                                height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
                                 backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
                                 color: P().fg, fontFamily: FONT_MONO, fontSize: 12.5,
                               }}
                             />
-                            <Btn label={exoProbing() ? "Probing…" : "Probe cluster"} variant="secondary" compact={true} onPress={runExoProbe} />
+                          </View>
+                          <View style={{ flex: 1, gap: 6 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                              KV cache quantization
+                            </Text>
+                            <Segmented
+                              value={clusterKvBits()}
+                              onChange={(v) => { clusterKvBits.set(v); setTimeout(runFit, 0); }}
+                              options={[
+                                { value: "none", label: "FP16" },
+                                { value: "8", label: "8-bit" },
+                                { value: "4", label: "4-bit" },
+                              ]}
+                            />
                           </View>
                         </View>
-                        <If when={exoProbe() != null}>
-                          <Banner
-                            tone={exoProbe()!.reachable ? "ok" : "warn"}
-                            text={
-                              exoProbe()!.reachable
-                                ? `Online · ${exoProbe()!.node_count} node(s) · ${fmtGbNum(exoProbe()!.total_memory_mb)} GB total`
-                                : `Offline (${exoProbe()!.error || "unreachable"})`
+
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                            {`Cluster Nodes (${selectedNodeIds().length} selected)`}
+                          </Text>
+                          <If
+                            when={clusterNodes().length > 0}
+                            else={
+                              <Banner
+                                tone="warn"
+                                text="No cluster nodes found yet. Pair Secondary Macs in the Cluster tab."
+                                right={
+                                  <If when={Boolean(props.onCluster)}>
+                                    <Btn label="Open Cluster" variant="secondary" compact={true} onPress={() => props.onCluster?.()} />
+                                  </If>
+                                }
+                              />
                             }
-                          />
-                        </If>
-                        <View style={{ gap: 6 }}>
-                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
-                            Model ID on exo
-                          </Text>
-                          <Input
-                            value={exoModelRef()}
-                            onChange={(e) => {
-                              exoModelRef.set(e.value);
-                              if (!nameDirty() && e.value.trim()) depName.set(uniqueName(genericSlug(e.value), existingNames()));
-                            }}
-                            placeholder="mlx-community/Mistral-5-Nano-95B-MLX-4bit"
-                            style={{
-                              height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
-                              backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
-                              color: P().fg, fontFamily: FONT_MONO, fontSize: 12.5,
-                            }}
-                          />
-                        </View>
-                        <View style={{ gap: 6 }}>
-                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
-                            Sharding
-                          </Text>
-                          <Segmented
-                            value={exoSharding()}
-                            onChange={(v) => exoSharding.set(v)}
-                            options={[
-                              { value: "auto", label: "Auto" },
-                              { value: "pipeline", label: "Pipeline" },
-                              { value: "tensor", label: "Tensor" },
-                            ]}
-                          />
+                          >
+                            <View style={{ gap: 6 }}>
+                              <Each of={clusterNodes()} key={(n, i) => nodeIdOf(n) || String(i)}>
+                                {(node) => {
+                                  const nid = () => nodeIdOf(node());
+                                  const checked = () => selectedNodeIds().includes(nid());
+                                  const ramGb = () => Number(node().hardware?.ram_gb || 0);
+                                  const pct = () => Number(node().ram_pct ?? 75);
+                                  const capGb = () => (ramGb() > 0 ? ((ramGb() * pct()) / 100).toFixed(0) : String(node().hardware?.wired_limit_gb ?? "—"));
+                                  return (
+                                    <Button
+                                      onPress={() => {
+                                        const id = nid();
+                                        selectedNodeIds.update((prev) =>
+                                          prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+                                        );
+                                        setTimeout(runFit, 0);
+                                      }}
+                                      hoverStyle={{ backgroundColor: checked() ? P()["accent-soft"] : P()["surface-2"] }}
+                                      style={{
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        gap: 10,
+                                        paddingHorizontal: 12,
+                                        paddingVertical: 9,
+                                        borderRadius: RADIUS.md,
+                                        backgroundColor: checked() ? P()["accent-soft"] : "transparent",
+                                        borderWidth: 1,
+                                        borderColor: checked() ? P()["accent-line"] : P().line,
+                                      }}
+                                    >
+                                      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+                                        <Dot kind={node().status === "online" ? "ok" : "err"} size={6} />
+                                        <View style={{ gap: 1, minWidth: 0 }}>
+                                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 600, color: P().fg }}>
+                                            {`${node().name || nid()} (${node().role})`}
+                                          </Text>
+                                          <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                                            {`${node().hardware?.chip || "Apple Silicon"} · ${capGb()} GB wired cap · ${node().hardware?.rdma_ready ? "TB5 RDMA" : "Ring TCP"}`}
+                                          </Text>
+                                        </View>
+                                      </View>
+                                      <Badge label={checked() ? "Selected" : "Off"} tone={checked() ? "accent" : "plain"} />
+                                    </Button>
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          </If>
                         </View>
                       </View>
                     </Panel>
@@ -758,10 +958,90 @@ export function NewDeploymentView(props: {
                 <View style={{ flex: 0.9, minWidth: 300 }}>
                   <Panel>
                     <PanelHead
-                      title="Resources"
-                      sub={fitLoading() ? "Checking…" : "Live fit estimate"}
+                      title={sourceMode() === "mlx-cluster" ? "Cluster Plan & Resources" : "Resources"}
+                      sub={fitLoading() || clusterPlanLoading() ? "Checking…" : "Live fit estimate"}
                     />
                     <View style={{ padding: 16, gap: 14 }}>
+                      <If when={sourceMode() === "mlx-cluster"}>
+                        <View style={{ gap: 10 }}>
+                          <If when={Boolean(clusterPlanErr())}>
+                            <Banner tone="err" text={clusterPlanErr()} />
+                          </If>
+                          <If when={clusterPlan() != null}>
+                            <View style={{ gap: 8 }}>
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <Badge label={clusterPlan()!.backend || "jaccl"} tone="accent" />
+                                <Badge label={clusterPlan()!.mode || clusterPlan()!.parallelism || clusterParallelism()} tone="plain" />
+                                <If when={Boolean(clusterPlan()!.split)}>
+                                  <Badge label={clusterPlan()!.split!} tone="plain" mono={true} />
+                                </If>
+                                <If when={(clusterPlan()!.pooled_wired_gb ?? clusterPlan()!.pooled_ram_gb) != null}>
+                                  <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["fg-3"] }}>
+                                    {`${fmtNum(clusterPlan()!.pooled_wired_gb ?? clusterPlan()!.pooled_ram_gb, 1)} GB pooled`}
+                                  </Text>
+                                </If>
+                              </View>
+                              <If when={((clusterPlan()!.per_node ?? clusterPlan()!.ranks)?.length ?? 0) > 0}>
+                                <View style={{ gap: 5 }}>
+                                  <Each
+                                    of={clusterPlan()!.per_node ?? clusterPlan()!.ranks ?? []}
+                                    key={(pn, i) => pn.node_id || pn.id || String(pn.rank ?? i)}
+                                  >
+                                    {(pn) => {
+                                      const splitStr = () => {
+                                        const ly = pn().layers;
+                                        if (Array.isArray(ly)) return `layers [${ly[0]}..${ly[1]}]`;
+                                        if (ly) return String(ly);
+                                        if (pn().layer_start != null && pn().layer_end != null) {
+                                          return `layers [${pn().layer_start}..${pn().layer_end}]`;
+                                        }
+                                        return pn().shard || pn().split || (pn().rank != null ? `rank ${pn().rank}` : "shard");
+                                      };
+                                      const wiredGb = () => pn().wired_gb ?? pn().ram_gb ?? pn().budget_gb;
+                                      const label = () => pn().name || pn().node_id || pn().id || (pn().rank != null ? `Rank ${pn().rank}` : "Node");
+                                      return (
+                                        <View
+                                          style={{
+                                            flexDirection: "row",
+                                            justifyContent: "space-between",
+                                            alignItems: "center",
+                                            paddingHorizontal: 9,
+                                            paddingVertical: 6,
+                                            borderRadius: RADIUS.sm,
+                                            backgroundColor: P()["surface-2"],
+                                            borderWidth: 1,
+                                            borderColor: P().line,
+                                          }}
+                                        >
+                                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12, fontWeight: 500, color: P().fg }}>
+                                            {label()}
+                                          </Text>
+                                          <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["fg-3"] }}>
+                                            {`${splitStr()}${wiredGb() != null ? ` · ${fmtNum(wiredGb(), 1)} GB` : ""}${pn().spill_gb ? ` + ${fmtNum(pn().spill_gb, 1)} GB SSD` : ""}`}
+                                          </Text>
+                                        </View>
+                                      );
+                                    }}
+                                  </Each>
+                                </View>
+                              </If>
+                              <If when={(clusterPlan()!.warnings?.map(formatPlanWarning).filter(Boolean).length ?? 0) > 0}>
+                                <Banner
+                                  tone={
+                                    clusterPlan()!.warnings!.some(
+                                      (w) => typeof w === "object" && w != null && (w.level === "err" || w.level === "error"),
+                                    )
+                                      ? "err"
+                                      : "warn"
+                                  }
+                                  text={clusterPlan()!.warnings!.map(formatPlanWarning).filter(Boolean).join(" ")}
+                                />
+                              </If>
+                            </View>
+                          </If>
+                        </View>
+                      </If>
+
                       <If when={Boolean(fitErr())}>
                         <Banner tone="err" text={fitErr()} />
                       </If>

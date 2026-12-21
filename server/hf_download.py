@@ -231,7 +231,7 @@ def inspect_mlx_dir(path, repo_id=None):
         "shards": len(shards),
         "size_bytes": total_bytes,
         "size_mb": round(total_bytes / (1024 * 1024), 1),
-        "engines": ["mlx", "exo"],
+        "engines": ["mlx", "mlx-cluster"],
     }
 
 

@@ -33,7 +33,7 @@ M5_LIVE = ["m5_max_drafts", "m5_draft_thresh", "m5_draft_joint", "m5_draft1_thre
 MG_LIVE = ["mg_max_drafts", "mg_effort", "mg_temperature", "mg_top_p", "mg_top_k"]
 MLX_LIVE = ["mlx_num_draft_tokens", "mlx_kv_bits", "mlx_kv_group_size", "mlx_max_kv_size",
             "mlx_temp", "mlx_top_p", "mlx_top_k", "mlx_min_p", "mlx_repeat_penalty"]
-EXO_LIVE = ["exo_temp", "exo_top_p"]
+MLX_CLUSTER_LIVE = MLX_LIVE + ["cluster_chunk_size", "cluster_spec_mode", "cluster_kv_park_ssd"]
 QWEN_LIVE = ["drafts", "p_draft", "p_verify"]
 
 
@@ -56,9 +56,10 @@ def canon(m):
 
 
 class Fake:
-    def __init__(self, v, engine, model_id):
+    def __init__(self, v, engine, model_id, cluster_plan=None):
         self.v, self.engine, self.model_id = dict(v), engine, model_id
-        ctx_map = {"m5": "m5_ctx", "mg": "mg_ctx", "mlx": "mlx_ctx", "exo": "exo_ctx"}
+        self.cluster_plan = dict(cluster_plan) if isinstance(cluster_plan, dict) else None
+        ctx_map = {"m5": "m5_ctx", "mg": "mg_ctx", "mlx": "mlx_ctx", "mlx-cluster": "mlx_ctx"}
         self.ctx = int(v.get(ctx_map.get(engine, "ctx"), 32768))
         self.lock = threading.Lock()       # one request at a time, like the real engines
         self.state_lock = threading.Lock()
@@ -79,8 +80,9 @@ class Fake:
             return "dflash2" if int(self.v.get("mg_max_drafts", 15)) > 0 else "off"
         if self.engine == "mlx":
             return "spec" if (self.v.get("mlx_draft_model") and int(self.v.get("mlx_num_draft_tokens", 0)) > 0) else "plain"
-        if self.engine == "exo":
-            return "exo"
+        if self.engine == "mlx-cluster":
+            par = (self.cluster_plan or {}).get("mode") or self.v.get("cluster_parallelism") or "tp"
+            return f"cluster-{par}"
         return cfg.mode_of(self.v)
 
     def drafts(self):
@@ -90,7 +92,9 @@ class Fake:
             return int(self.v.get("mg_max_drafts", 15))
         if self.engine == "mlx":
             return int(self.v.get("mlx_num_draft_tokens", 0)) if self.v.get("mlx_draft_model") else 0
-        if self.engine == "exo":
+        if self.engine == "mlx-cluster":
+            if self.v.get("cluster_draft_model") or self.v.get("mlx_draft_model"):
+                return int(self.v.get("mlx_num_draft_tokens", 3))
             return 0
         return int(self.v["drafts"])
 
@@ -156,14 +160,35 @@ class Fake:
                         can_switch=has_draft, totals=dict(self.totals),
                         engine_features={"mlx": True, "vision": True, "draft_model": has_draft,
                                          "responses_api": True, "kv_cache": True})
-        if self.engine == "exo":
-            return dict(base, engine="ready", model=self.model_id, backend="exo", mtp=False,
-                        can_switch=False, totals=dict(self.totals),
-                        engine_features={"exo": True, "distributed": True, "responses_api": True},
-                        exo_cluster={"url": self.v.get("exo_url", "http://127.0.0.1:52415"), "reachable": True,
-                                     "nodes": [{"id": "fake-node-0", "name": "Fake Mac Node", "memory_mb": 24576}],
-                                     "node_count": 1, "total_memory_mb": 24576, "available_memory_mb": 18432,
-                                     "instance_id": "fake-inst-1", "sharding": self.v.get("exo_sharding", "auto")})
+        if self.engine == "mlx-cluster":
+            plan = self.cluster_plan or {}
+            ranks = plan.get("ranks") or [
+                {"rank": 0, "node_id": "fake-primary", "name": "Fake M4 Pro (Primary)", "role": "primary",
+                 "effective_ram_gb": 17.5, "est_ram_gb": 9.2, "layer_range": [16, 32], "num_layers": 16,
+                 "kv_park_bytes": 4 * 1024 ** 3, "shard_files": ["model-00002-of-00002.safetensors"]},
+                {"rank": 1, "node_id": "fake-worker-1", "name": "Fake M4 Pro (Worker)", "role": "worker",
+                 "effective_ram_gb": 17.5, "est_ram_gb": 9.2, "layer_range": [0, 16], "num_layers": 16,
+                 "kv_park_bytes": 4 * 1024 ** 3, "shard_files": ["model-00001-of-00002.safetensors"]},
+            ]
+            has_draft = bool(self.v.get("cluster_draft_model") or self.v.get("mlx_draft_model"))
+            return dict(base, engine="ready", model=self.model_id, backend="mlx-cluster", mtp=has_draft,
+                        can_switch=has_draft, totals=dict(self.totals),
+                        engine_features={"mlx": True, "distributed": True, "cluster": True,
+                                         "draft_model": has_draft, "responses_api": True, "kv_cache": True},
+                        cluster={
+                            "mode": plan.get("mode") or self.v.get("cluster_parallelism") or "tp",
+                            "backend": plan.get("backend") or "jaccl",
+                            "transport": plan.get("transport") or "tb5_rdma_mesh",
+                            "world_size": len(ranks),
+                            "rank": 0,
+                            "memory_mode": plan.get("memory_mode") or self.v.get("cluster_memory_mode") or "peak_ram",
+                            "fast_synch": bool(plan.get("fast_synch", True)),
+                            "degraded": False,
+                            "degraded_reason": None,
+                            "pooled_ram_gb": plan.get("pooled_ram_gb") or sum(r.get("effective_ram_gb", 0) for r in ranks),
+                            "ranks": ranks,
+                            "kv_park": {"sessions_parked": 0, "used_bytes": 0, "max_bytes": 4 * 1024 ** 3},
+                        })
         return dict(base, loaded=True, p_draft=self.v["p_draft"], p_verify=self.v["p_verify"], mtp=self.v["mtp"],
                     can_switch=self.v["mtp"], checkpoints=0,
                     modes={k: m["label"] for k, m in cfg.DRAFT_MODES.items()},
@@ -221,7 +246,7 @@ def make_handler(fk, port, hosts):
             if p == "/api/status":
                 return self._json(200, fk.status())
             if p == "/api/settings":
-                live_map = {"m5": M5_LIVE, "mg": MG_LIVE, "mlx": MLX_LIVE, "exo": EXO_LIVE}
+                live_map = {"m5": M5_LIVE, "mg": MG_LIVE, "mlx": MLX_LIVE, "mlx-cluster": MLX_CLUSTER_LIVE}
                 return self._json(200, {"values": fk.v, "live": live_map.get(fk.engine, QWEN_LIVE),
                                         "mode": fk.mode()})
             if p == "/api/stats":
@@ -272,7 +297,7 @@ def make_handler(fk, port, hosts):
                     else:
                         fk.v.update(drafts=m["drafts"], p_draft=m["p_draft"], p_verify=m["p_verify"])
                 else:
-                    live_map = {"m5": M5_LIVE, "mg": MG_LIVE, "mlx": MLX_LIVE, "exo": EXO_LIVE}
+                    live_map = {"m5": M5_LIVE, "mg": MG_LIVE, "mlx": MLX_LIVE, "mlx-cluster": MLX_CLUSTER_LIVE}
                     live = live_map.get(fk.engine, QWEN_LIVE)
                     extra = [k for k in body if k not in live]
                     if extra:
@@ -452,7 +477,13 @@ def main():
     ap.add_argument("--settings-file", default=None)
     ap.add_argument("--config", default=None)
     ap.add_argument("--model-id", default=None)
-    ap.add_argument("--engine", default=None, choices=["qwen4", "m5", "mg", "mlx", "exo"])
+    ap.add_argument("--engine", default=None, choices=["qwen4", "m5", "mg", "mlx", "mlx-cluster"])
+    ap.add_argument("--cluster-plan", default=None)
+    ap.add_argument("--control-url", default=None)
+    ap.add_argument("--deploy-id", default=None)
+    ap.add_argument("--memory-mode", default=None)
+    ap.add_argument("--parallelism", default=None)
+    ap.add_argument("--worker-rank", type=int, default=0)
     a = ap.parse_args()
     over = {}
     if a.settings_file:
@@ -460,13 +491,27 @@ def main():
             over.update(json.load(f))
     if a.port:
         over["engine_port"] = a.port
+    if a.memory_mode:
+        over["cluster_memory_mode"] = a.memory_mode
+    if a.parallelism:
+        over["cluster_parallelism"] = a.parallelism
+    plan_obj = None
+    if a.cluster_plan:
+        try:
+            if os.path.isfile(a.cluster_plan):
+                with open(a.cluster_plan, encoding="utf-8") as pf:
+                    plan_obj = json.load(pf)
+            else:
+                plan_obj = json.loads(a.cluster_plan)
+        except Exception:
+            plan_obj = None
     v = cfg.resolve(over, a.config)
     engine = a.engine or v.get("active_model") or "qwen4"
     model_id = a.model_id or ("mistral5-nano" if engine == "m5" else "muse-glimmer-1.5-30b" if engine == "mg" else "qwen4-35b-a3b")
     t0 = time.time()
     print(f"fake {engine} engine: loading {model_id} (no GPU used)", flush=True)
     time.sleep(float(os.environ.get("WHIZZFER_FAKE_LOAD_S") or 1.5))
-    fk = Fake(v, engine, model_id)
+    fk = Fake(v, engine, model_id, cluster_plan=plan_obj)
     fk.loaded_s = time.time() - t0
     port = int(v["engine_port"])
     srv = Server(("127.0.0.1", port), make_handler(fk, port, cfg.allowed_hosts(v)))

@@ -23,6 +23,13 @@ use std::os::windows::process::CommandExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn whizzfer_bonjour_start() -> std::os::raw::c_int;
+    fn whizzfer_bonjour_poll_json() -> *mut std::os::raw::c_char;
+    fn whizzfer_bonjour_free_str(ptr: *mut std::os::raw::c_char);
+}
+
 #[native_module("whizzfer-native")]
 fn native(registry: &mut Registry) {
     registry.module::<ServerHost>();
@@ -913,6 +920,70 @@ impl ServerHost {
     /// Returns the host OS name ("macos", "windows", "linux").
     pub fn os_name() -> String {
         std::env::consts::OS.to_owned()
+    }
+
+    /// Starts native macOS Bonjour (`NWBrowser`) discovery for `_whizzfer._tcp` peers.
+    /// Returns JSON `{ ok, supported, error? }`.
+    pub fn start_bonjour_scan() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            let rc = unsafe { whizzfer_bonjour_start() };
+            if rc != 0 {
+                r#"{"ok":true,"supported":true}"#.to_owned()
+            } else {
+                r#"{"ok":false,"supported":true,"error":"Failed to start NWBrowser"}"#.to_owned()
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            r#"{"ok":false,"supported":false,"denied":false,"peers":[],"error":"NWBrowser Bonjour discovery is only available on macOS"}"#.to_owned()
+        }
+    }
+
+    /// Polls discovered `_whizzfer._tcp` peers and macOS Local Network Privacy denial status.
+    /// Returns JSON `{ ok, supported, running?, denied, peers, error? }`.
+    pub fn poll_bonjour_peers() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            unsafe {
+                let ptr = whizzfer_bonjour_poll_json();
+                if ptr.is_null() {
+                    return r#"{"ok":false,"supported":true,"denied":false,"peers":[],"error":"null response"}"#.to_owned();
+                }
+                let out = std::ffi::CStr::from_ptr(ptr)
+                    .to_string_lossy()
+                    .into_owned();
+                whizzfer_bonjour_free_str(ptr);
+                out
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            r#"{"ok":false,"supported":false,"denied":false,"peers":[]}"#.to_owned()
+        }
+    }
+
+    /// Opens macOS System Settings -> Privacy & Security -> Local Network (no-op on other OSes).
+    pub fn open_local_network_settings() -> String {
+        #[cfg(target_os = "macos")]
+        {
+            match Command::new("open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")
+                .spawn()
+            {
+                Ok(_) => r#"{"ok":true,"supported":true}"#.to_owned(),
+                Err(e) => serde_json::json!({
+                    "ok": false,
+                    "supported": true,
+                    "error": format!("failed to open System Settings: {e}"),
+                })
+                .to_string(),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            r#"{"ok":false,"supported":false}"#.to_owned()
+        }
     }
 
     /// Suggests a sensible default destination folder for model downloads.

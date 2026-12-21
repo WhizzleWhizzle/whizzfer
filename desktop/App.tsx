@@ -5,6 +5,7 @@ import { Application, Window, windowState } from "nsh/desktop";
 import { ServerHost } from "whizzfer-native";
 import overviewIcon from "./assets/icons/overview.svg";
 import deploymentsIcon from "./assets/icons/deployments.svg";
+import clusterIcon from "./assets/icons/cluster.svg";
 import sessionsIcon from "./assets/icons/sessions.svg";
 import playgroundIcon from "./assets/icons/playground.svg";
 import modelsIcon from "./assets/icons/models.svg";
@@ -49,6 +50,7 @@ import {
   TABULAR,
   themeMode,
 } from "./src/theme";
+import { ClusterView } from "./src/views/ClusterView";
 import { DeploymentDetailView, DetailTab } from "./src/views/DeploymentDetailView";
 import { DeploymentsView } from "./src/views/DeploymentsView";
 import { ModelsView } from "./src/views/ModelsView";
@@ -64,6 +66,7 @@ type PageId =
   | "deployments"
   | "deployment"
   | "new"
+  | "cluster"
   | "sessions"
   | "playground"
   | "models"
@@ -328,6 +331,7 @@ export function WhizzferApp() {
     deployments: "Deployments",
     deployment: "Deployments",
     new: "Deployments",
+    cluster: "Cluster",
     sessions: "Sessions",
     playground: "Playground",
     models: "Models",
@@ -355,6 +359,7 @@ export function WhizzferApp() {
     const pages: [PageId, string][] = [
       ["overview", "Overview"],
       ["deployments", "Deployments"],
+      ["cluster", "Cluster"],
       ["sessions", "Sessions"],
       ["playground", "Playground"],
       ["models", "Models"],
@@ -702,6 +707,7 @@ export function WhizzferApp() {
             <View style={{ gap: 2 }}>
               <NavBtn id="overview" label="Overview" icon={overviewIcon} />
               <NavBtn id="deployments" label="Deployments" icon={deploymentsIcon} count={overview() ? allDeps().length : undefined} />
+              <NavBtn id="cluster" label="Cluster" icon={clusterIcon} count={(overview()?.cluster?.node_count ?? 0) > 0 ? overview()!.cluster!.online_count : undefined} />
               <NavBtn id="sessions" label="Sessions" icon={sessionsIcon} count={totalSessions() > 0 ? totalSessions() : undefined} />
               <NavBtn id="playground" label="Playground" icon={playgroundIcon} />
             </View>
@@ -901,8 +907,20 @@ export function WhizzferApp() {
             preselectVariantKey={newVariantKey()}
             onCancel={() => navigate("deployments")}
             onModels={() => navigate("models")}
+            onCluster={() => navigate("cluster")}
             onCreated={(name) => openDeployment(name, "overview")}
             onRefresh={() => pollTick()}
+          />
+          </PageEnter>
+        </If>
+
+        <If when={page() === "cluster"}>
+          <PageEnter>
+          <ClusterView
+            api={api}
+            onNewClusterDeployment={() => openNew("mlx-cluster:")}
+            onOpenDeployment={(n) => openDeployment(n, "overview")}
+            onRefreshOverview={() => pollTick()}
           />
           </PageEnter>
         </If>

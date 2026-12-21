@@ -17,6 +17,7 @@ import settings as cfg
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,47}$")
 WORKSPACE_DEFAULTS = {"require_api_key": False, "models_dir": "", "session_cache_gb": 10, "engine_base_port": 8101}
+CLUSTER_DEFAULTS = {"enabled": True, "control_port": 8094, "nodes": {}}
 # settings that belong to the whole workspace, not to a deployment
 MANAGED = ("engine_port", "ui_port", "allowed_hosts", "active_model", "hf_token")
 QWEN_FILES = ("model", "ngram", "tokenizer", "mmproj")
@@ -82,6 +83,30 @@ def migrate(raw):
     for k, d in (("installs", {}), ("mlx_installs", {}), ("api_keys", []), ("workspace", dict(WORKSPACE_DEFAULTS))):
         if k not in raw:
             raw[k] = d
+            changed = True
+    if "cluster" not in raw or not isinstance(raw.get("cluster"), dict):
+        raw["cluster"] = {"enabled": True, "control_port": 8094, "nodes": {}}
+        changed = True
+    else:
+        cl = dict(raw["cluster"])
+        cl_changed = False
+        if "enabled" not in cl:
+            cl["enabled"] = True
+            cl_changed = True
+        if "control_port" not in cl:
+            cl["control_port"] = 8094
+            cl_changed = True
+        if "nodes" not in cl or not isinstance(cl.get("nodes"), dict):
+            if isinstance(cl.get("nodes"), list):
+                cl["nodes"] = {
+                    str(n.get("id") or n.get("node_id") or f"node_{i}"): n
+                    for i, n in enumerate(cl["nodes"]) if isinstance(n, dict)
+                }
+            else:
+                cl["nodes"] = {}
+            cl_changed = True
+        if cl_changed:
+            raw["cluster"] = cl
             changed = True
     raw.setdefault("settings", {})
     return raw, changed
@@ -180,14 +205,14 @@ class Store:
             vals, errs = cfg.validate(sv, partial=True)
             if errs:
                 raise ValueError("settings: " + "; ".join(errs))
-            target_key = "mlx_model" if eng_req == "mlx" else "exo_model"
+            target_key = "mlx_model"
             raw_model = str(d.get("model") or "").strip()
             target_val = str(vals.get(target_key) or "").strip()
-            if not target_val and raw_model and raw_model not in ("mlx-custom", "exo-custom"):
+            if not target_val and raw_model and raw_model not in ("mlx-custom", "mlx-cluster"):
                 target_val = raw_model
             if not target_val:
                 raise ValueError(f"{target_key}: specify a Hugging Face repo ID or local MLX folder")
-            model_id = raw_model if (raw_model and raw_model not in ("mlx-custom", "exo-custom")) else target_val
+            model_id = raw_model if (raw_model and raw_model not in ("mlx-custom", "mlx-cluster")) else target_val
             vals[target_key] = target_val
             variant_id = str(d.get("variant") or eng_req).strip() or eng_req
             preset = d.get("preset") or None
@@ -199,13 +224,29 @@ class Store:
                     isinstance(gpus, list)
                     and len(set(gpus)) == len(gpus)
                     and all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64 for g in gpus)
-                    and ((eng_req == "mlx" and len(gpus) <= 1) or (eng_req == "exo" and len(gpus) == 0))
+                    and len(gpus) <= 1
                 )
                 if not ok_gpus:
-                    raise ValueError(f"gpus: 'auto' or {'[]/[0]' if eng_req == 'mlx' else '[]'} for {eng_req}")
-            return {"name": name, "model": model_id, "variant": variant_id, "engine": eng_req, "preset": preset,
-                    "settings": vals, "gpus": gpus, "autostart": bool(d.get("autostart", False)),
-                    "created": int(d.get("created") or time.time())}
+                    raise ValueError(f"gpus: 'auto' or []/[0] for {eng_req}")
+            rec = {"name": name, "model": model_id, "variant": variant_id, "engine": eng_req, "preset": preset,
+                   "settings": vals, "gpus": gpus, "autostart": bool(d.get("autostart", False)),
+                   "created": int(d.get("created") or time.time())}
+            if eng_req == "mlx-cluster":
+                cnodes = d.get("cluster_nodes", "auto")
+                if cnodes != "auto":
+                    if not isinstance(cnodes, list) or not all(isinstance(x, str) and x.strip() for x in cnodes):
+                        raise ValueError("cluster_nodes: 'auto' or a list of node ID strings")
+                    cnodes = [x.strip() for x in cnodes]
+                par = str(d.get("parallelism") or vals.get("cluster_parallelism") or "auto").strip().lower()
+                if par not in ("auto", "tp", "pp", "solo"):
+                    raise ValueError(f"parallelism: must be auto, tp, pp, or solo (got {par!r})")
+                mm = str(d.get("memory_mode") or vals.get("cluster_memory_mode") or "peak_ram").strip().lower()
+                if mm not in ("peak_ram", "ssd_spill"):
+                    raise ValueError(f"memory_mode: must be peak_ram or ssd_spill (got {mm!r})")
+                rec["cluster_nodes"] = cnodes
+                rec["parallelism"] = par
+                rec["memory_mode"] = mm
+            return rec
 
         m, v = catalog.variant(d.get("model"), d.get("variant"))
         if not m:
@@ -258,7 +299,8 @@ class Store:
             if i is None:
                 raise KeyError(name)
             cur = dict(deps[i])
-            for k in ("name", "model", "variant", "engine", "preset", "gpus", "autostart"):
+            for k in ("name", "model", "variant", "engine", "preset", "gpus", "autostart",
+                      "cluster_nodes", "parallelism", "memory_mode"):
                 if k in patch:
                     cur[k] = patch[k]
             if "model" in patch and "variant" not in patch and not catalog.is_generic_engine(cur.get("engine")):
@@ -302,18 +344,20 @@ class Store:
             if errs:
                 raise ValueError("; ".join(errs))
             v.update(o)
-        if d["engine"] in ("qwen4", "m5", "mg", "mlx", "exo"):
+        if d["engine"] in ("qwen4", "m5", "mg", "mlx", "mlx-cluster"):
             v["active_model"] = d["engine"]
-        if d["engine"] == "mlx":
+        if d["engine"] in ("mlx", "mlx-cluster"):
             if not v.get("mlx_model"):
                 v["mlx_model"] = d["model"]
             # If mlx_model matches a locally installed MLX repo_id, resolve to its local path on disk
             mlx_inst = (self.raw().get("mlx_installs") or {}).get(v["mlx_model"])
             if isinstance(mlx_inst, dict) and mlx_inst.get("path") and os.path.isdir(mlx_inst["path"]):
                 v["mlx_model"] = mlx_inst["path"]
-        elif d["engine"] == "exo":
-            if not v.get("exo_model"):
-                v["exo_model"] = d["model"]
+        if d["engine"] == "mlx-cluster":
+            if d.get("parallelism") and "cluster_parallelism" not in (d.get("settings") or {}):
+                v["cluster_parallelism"] = d["parallelism"]
+            if d.get("memory_mode") and "cluster_memory_mode" not in (d.get("settings") or {}):
+                v["cluster_memory_mode"] = d["memory_mode"]
         return v
 
     # ---- generic MLX installs
@@ -480,4 +524,46 @@ class Store:
         def fn(raw):
             raw["workspace"] = {**WORKSPACE_DEFAULTS, **(raw.get("workspace") or {}), **clean}
             return raw["workspace"]
+        return self._edit(fn)
+
+    # ---- cluster
+    def cluster_get(self):
+        cl = self.raw().get("cluster")
+        if not isinstance(cl, dict):
+            return {"enabled": True, "control_port": 8094, "nodes": {}}
+        raw_nodes = cl.get("nodes")
+        if isinstance(raw_nodes, dict):
+            nodes_copy = {k: dict(v) if isinstance(v, dict) else v for k, v in raw_nodes.items()}
+        elif isinstance(raw_nodes, list):
+            nodes_copy = {
+                str(n.get("id") or n.get("node_id") or f"node_{i}"): dict(n)
+                for i, n in enumerate(raw_nodes) if isinstance(n, dict)
+            }
+        else:
+            nodes_copy = {}
+        return {
+            "enabled": bool(cl.get("enabled", True)),
+            "control_port": int(cl.get("control_port") or 8094),
+            "nodes": nodes_copy,
+            **{k: v for k, v in cl.items() if k not in ("enabled", "control_port", "nodes")},
+        }
+
+    def cluster_save(self, obj):
+        if not isinstance(obj, dict):
+            raise ValueError("cluster config must be a JSON object")
+
+        def fn(raw):
+            cur = dict(raw.get("cluster") or {})
+            cur.update(obj)
+            cur.setdefault("enabled", True)
+            cur["control_port"] = int(cur.get("control_port") or 8094)
+            if isinstance(cur.get("nodes"), list):
+                cur["nodes"] = {
+                    str(n.get("id") or n.get("node_id") or f"node_{i}"): n
+                    for i, n in enumerate(cur["nodes"]) if isinstance(n, dict)
+                }
+            elif not isinstance(cur.get("nodes"), dict):
+                cur["nodes"] = {}
+            raw["cluster"] = cur
+            return dict(cur)
         return self._edit(fn)

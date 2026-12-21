@@ -11,6 +11,7 @@ const PAGES = {
   deployments: () => import("./pages/deployments.js"),
   deployment: () => import("./pages/deployment.js"),
   new: () => import("./pages/new.js"),
+  cluster: () => import("./pages/cluster.js"),
   sessions: () => import("./pages/sessions.js"),
   playground: () => import("./pages/playground.js"),
   models: () => import("./pages/models.js"),
@@ -23,6 +24,7 @@ const PAGE_LABEL = {
   deployments: "Deployments",
   deployment: "Deployments",
   new: "Deployments",
+  cluster: "Cluster",
   sessions: "Sessions",
   playground: "Playground",
   models: "Models",
@@ -89,10 +91,14 @@ function renderCrumbs(r) {
 
 // ---------------------------------------------------------------- routing
 async function onRoute(r) {
+  if (r.unknown && /^#\/?cluster(?:\/|\?|$)/i.test(location.hash || "")) {
+    r = { page: "cluster", q: r.q };
+  }
   curRoute = r;
   recordHistory(location.hash || "#/overview");
   renderCrumbs(r);
-  $$(".side .nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === NAV_OF[r.page]));
+  const activeNav = r.page === "cluster" ? "cluster" : NAV_OF[r.page];
+  $$(".side .nav a").forEach((a) => a.classList.toggle("on", a.dataset.nav === activeNav));
   if (cur && curPage === r.page && cur.route && cur.route(r) !== false) return;
   const my = ++seq;
   if (cur && cur.destroy) try { cur.destroy(); } catch (e) { console.error(e); }
@@ -148,6 +154,9 @@ function renderSide(ov) {
 
   // Nav counters
   $("#navDeps").textContent = ov ? deps.length : "";
+  const cl = ov && ov.cluster;
+  const navCl = $("#navCluster");
+  if (navCl) navCl.textContent = cl && cl.node_count > 0 ? `${cl.online_count ?? cl.node_count}` : "";
   const ns = ov && ov.totals ? ov.totals.sessions : null;
   $("#navSess").textContent = ns ? ns : "";
 
@@ -235,6 +244,7 @@ function buildPaletteItems() {
   const pages = [
     ["overview", "Overview"],
     ["deployments", "Deployments"],
+    ["cluster", "Cluster"],
     ["sessions", "Sessions"],
     ["playground", "Playground"],
     ["models", "Models"],

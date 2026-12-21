@@ -44,6 +44,7 @@ import deployments as dep  # noqa: E402
 import hf_download as hfdl  # noqa: E402
 import settings as cfg  # noqa: E402
 import test_runner as tests  # noqa: E402
+from cluster import planner as cl_planner  # noqa: E402
 from httpguard import LOOPBACK, extract_api_key, local_request_ok, read_body, split_host  # noqa: E402
 
 ROOT = cfg.ROOT
@@ -485,10 +486,41 @@ def _log_file_for(name, store_path):
     return os.path.join(d, f"{name}.json")
 
 
+def _normalize_memory_mode(val):
+    if val is None:
+        return None
+    s = str(val).strip().lower()
+    if s == "peak":
+        return "peak_ram"
+    if s == "spill":
+        return "ssd_spill"
+    return s
+
+
+def _normalize_cluster_payload(body):
+    """Defensively normalize cluster memory_mode aliases and lift settings.cluster_nodes."""
+    if not isinstance(body, dict):
+        return body
+    out = dict(body)
+    if "memory_mode" in out and out["memory_mode"] is not None:
+        out["memory_mode"] = _normalize_memory_mode(out["memory_mode"])
+    if isinstance(out.get("settings"), dict):
+        st = dict(out["settings"])
+        if "cluster_memory_mode" in st and st["cluster_memory_mode"] is not None:
+            st["cluster_memory_mode"] = _normalize_memory_mode(st["cluster_memory_mode"])
+        if "cluster_nodes" in st:
+            cn = st.pop("cluster_nodes")
+            if "cluster_nodes" not in out or out.get("cluster_nodes") in (None, "", "auto"):
+                out["cluster_nodes"] = cn
+        out["settings"] = st
+    return out
+
+
 class DeploymentProc:
     """One child engine process for a single deployment."""
 
-    def __init__(self, name, port, engine, values, assigned_gpus, est, store_path, session_cache_gb=10):
+    def __init__(self, name, port, engine, values, assigned_gpus, est, store_path, session_cache_gb=10,
+                 cluster_plan=None, control_url="", coordinator=None):
         self.name = name
         self.port = port
         self.engine = engine
@@ -497,6 +529,9 @@ class DeploymentProc:
         self.est = dict(est)  # {main_mb, second_mb, ram_mb, ctx, gpus, kv_mb}
         self.store_path = store_path
         self.session_cache_gb = session_cache_gb
+        self.cluster_plan = dict(cluster_plan) if isinstance(cluster_plan, dict) else None
+        self.control_url = str(control_url or "")
+        self.coordinator = coordinator
         self.proc = None
         self.started = time.time()
         self.exit_code = None
@@ -524,18 +559,59 @@ class DeploymentProc:
             vals["gpu1"] = self.assigned_gpus[1]
         with open(sf, "w", encoding="utf-8") as f:
             json.dump(vals, f, indent=1)
+
+        extra_args = []
+        if self.engine == "mlx-cluster":
+            plan_path = sf[:-5] + ".plan.json" if sf.endswith(".json") else sf + ".plan.json"
+            plan_obj = self.cluster_plan or {"world_size": 1, "backend": "solo", "mode": "solo",
+                                             "memory_mode": vals.get("cluster_memory_mode", "peak_ram")}
+            with open(plan_path, "w", encoding="utf-8") as pf:
+                json.dump(plan_obj, pf, indent=1)
+            mem_mode = _normalize_memory_mode(plan_obj.get("memory_mode") or vals.get("cluster_memory_mode") or "peak_ram")
+            par_mode = str(plan_obj.get("mode") or vals.get("cluster_parallelism") or "auto")
+            world_size = int(plan_obj.get("world_size") or 1)
+            backend = str(plan_obj.get("backend") or ("solo" if world_size <= 1 else "ring")).lower()
+            extra_args += [
+                "--cluster-plan", plan_path,
+                "--deploy-id", self.name,
+                "--memory-mode", mem_mode,
+                "--parallelism", par_mode,
+            ]
+            if not FAKE:
+                extra_args += [
+                    "--world-size", str(world_size),
+                    "--backend", backend,
+                ]
+            if self.control_url:
+                extra_args += ["--control-url", self.control_url]
+            if not FAKE and self.coordinator is not None and world_size > 1:
+                worker_args = [
+                    "--deploy-id", self.name,
+                    "--world-size", str(world_size),
+                    "--backend", backend,
+                    "--model", str(vals.get("mlx_model") or ""),
+                    "--memory-mode", mem_mode,
+                    "--parallelism", par_mode,
+                ]
+                if self.control_url:
+                    worker_args += ["--control-url", self.control_url]
+                self._add_log(f"spawning {world_size - 1} remote cluster worker rank(s)...", "info")
+                self.coordinator.spawn_remote_ranks(self.name, plan_obj, worker_args)
+
         if FAKE:
             cmd = [sys.executable, "-I", FAKE_SCRIPT, "--port", str(self.port), "--settings-file", sf,
-                   "--model-id", self.name, "--engine", self.engine]
+                   "--model-id", self.name, "--engine", self.engine] + extra_args
             self._add_log(f"starting fake {self.engine} engine for {self.name} on internal port {self.port}", "info")
         else:
-            script = catalog.SCRIPTS[self.engine]
+            script = (catalog.engine(self.engine) or {}).get("script") or catalog.SCRIPTS.get(self.engine)
             py_flag = "-s" if catalog.is_python_engine(self.engine) else "-I"
             cmd = [sys.executable, py_flag, os.path.join(HERE, script), "--port", str(self.port),
-                   "--settings-file", sf, "--model-id", self.name]
+                   "--settings-file", sf, "--model-id", self.name] + extra_args
             self._add_log(f"starting {self.engine} engine ({script}) for {self.name} on internal port {self.port}", "info")
         env = dict(os.environ, **cfg.engine_env(vals), PYTHONUNBUFFERED="1",
                    WHIZZFER_SESSION_CACHE_GB=str(self.session_cache_gb))
+        if self.engine == "mlx-cluster" and self.control_url:
+            env.setdefault("WHIZZFER_RDMA_EXCHANGE_URL", self.control_url.rstrip("/") + "/api/cluster/rdma-exchange")
         if FAKE:
             env["WHIZZFER_FAKE_ENGINES"] = "1"
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -609,6 +685,11 @@ class DeploymentProc:
 
     def stop(self):
         with self.lock:
+            if self.engine == "mlx-cluster" and self.coordinator is not None:
+                try:
+                    self.coordinator.stop_remote_ranks(self.name)
+                except Exception:
+                    pass
             if not self.alive():
                 self.stopping = False
                 return False
@@ -685,12 +766,83 @@ class DeploymentProc:
 class Manager:
     """Supervises one DeploymentProc per running deployment and runs fit checks."""
 
-    def __init__(self, store):
+    def __init__(self, store, coordinator=None, control_url=""):
         self.store = store
+        self.coordinator = coordinator
+        self.control_url = str(control_url or "")
         self.lock = threading.RLock()
         self.procs = {}  # deployment name -> DeploymentProc
         self.gateway_error = None
         self._last_stop_t = 0.0
+
+    def _local_primary_node(self):
+        gl = gpus(self.all_pids())
+        ram = system_ram() or {"total_mb": 16384.0, "free_mb": 8192.0}
+        tot_gb = (ram.get("total_mb") or 16384.0) / 1024.0
+        wired_gb = (gl[0]["mem_total_mb"] / 1024.0) if (gl and gl[0].get("mem_total_mb")) else (tot_gb * 0.75)
+        ws_dir = self.store.workspace().get("models_dir") or ROOT
+        ssd_free_mb = dir_free_mb(ws_dir)
+        ssd_free_gb = (ssd_free_mb / 1024.0) if ssd_free_mb is not None else 100.0
+        chip = (gl[0].get("name") if gl else "") or (_mac_chip_name() if MAC else platform.processor() or "Local")
+        return {
+            "id": "primary",
+            "name": platform.node() or "Primary Mac",
+            "role": "primary",
+            "is_primary": True,
+            "online": True,
+            "status": "online",
+            "chip": chip,
+            "ram_gb": round(tot_gb, 2),
+            "ram_pct": 80.0,
+            "wired_limit_gb": round(wired_gb, 2),
+            "ssd_free_gb": round(ssd_free_gb, 2),
+            "ssd_pct": 50.0,
+            "ip": "127.0.0.1",
+            "rdma_ready": False,
+            "rdma_devices": [],
+            "tb_ports": [],
+        }
+
+    def cluster_nodes_for_plan(self, cluster_nodes="auto"):
+        nodes = []
+        if self.coordinator is not None:
+            try:
+                st = self.coordinator.status()
+                if isinstance(st, dict) and isinstance(st.get("nodes"), list):
+                    nodes = [dict(n) for n in st["nodes"] if isinstance(n, dict)]
+            except Exception:
+                nodes = []
+        if not nodes:
+            saved = self.store.cluster_get().get("nodes") or []
+            raw_iter = saved.values() if isinstance(saved, dict) else saved
+            nodes = [dict(n) for n in raw_iter if isinstance(n, dict)]
+        if not any(n.get("role") == "primary" or n.get("is_primary") for n in nodes):
+            nodes.insert(0, self._local_primary_node())
+        if cluster_nodes and cluster_nodes != "auto" and isinstance(cluster_nodes, list):
+            wanted = {str(x).strip() for x in cluster_nodes if str(x).strip()}
+            filtered = [n for n in nodes if str(n.get("id") or n.get("node_id") or "") in wanted]
+            if filtered:
+                # Always keep primary first if present in cluster
+                prim = next((n for n in nodes if n.get("role") == "primary" or n.get("is_primary")), None)
+                if prim and all((n.get("id") or n.get("node_id")) != (prim.get("id") or prim.get("node_id")) for n in filtered):
+                    filtered.insert(0, prim)
+                nodes = filtered
+        return nodes
+
+    def build_cluster_model_info(self, model_id, values):
+        target = (values.get("mlx_model") or model_id or "").strip()
+        mi = (self.store.mlx_installs()).get(target)
+        resolved_path = ""
+        if isinstance(mi, dict) and mi.get("path") and os.path.isdir(mi["path"]):
+            resolved_path = mi["path"]
+        elif target and os.path.isdir(os.path.expanduser(target)):
+            resolved_path = os.path.abspath(os.path.expanduser(target))
+        if resolved_path:
+            inspected = hfdl.inspect_mlx_dir(resolved_path, repo_id=(mi.get("repo_id") if isinstance(mi, dict) else target))
+            if isinstance(inspected, dict):
+                return inspected
+            return {"name": target or os.path.basename(resolved_path), "path": resolved_path}
+        return {"name": target or "mlx-cluster", "path": target}
 
     def _next_port(self):
         base = int(self.store.workspace().get("engine_base_port") or 8101)
@@ -760,9 +912,12 @@ class Manager:
         return gl, ram
 
     def fit_check(self, model_id, variant_id=None, engine_id=None, settings_over=None, preset=None,
-                  gpus_pref="auto", exclude=None):
+                  gpus_pref="auto", exclude=None, cluster_nodes="auto", parallelism=None, memory_mode=None):
         if engine_id and catalog.is_generic_engine(engine_id):
-            return self._fit_check_generic(model_id, engine_id, settings_over=settings_over, exclude=exclude)
+            return self._fit_check_generic(
+                model_id, engine_id, settings_over=settings_over, exclude=exclude,
+                cluster_nodes=cluster_nodes, parallelism=parallelism, memory_mode=memory_mode,
+            )
         m, v = catalog.variant(model_id, variant_id)
         if not m or not v:
             raise ValueError(f"unknown model/variant: {model_id}/{variant_id}")
@@ -908,25 +1063,23 @@ class Manager:
             "reason": reason,
         }
 
-    def _fit_check_generic(self, model_id, engine_id, settings_over=None, exclude=None):
-        """Soft fit check for generic Python engines (mlx, exo): warns near limits without hard-blocking."""
+    def _fit_check_generic(self, model_id, engine_id, settings_over=None, exclude=None,
+                           cluster_nodes="auto", parallelism=None, memory_mode=None):
+        """Fit check for generic Python engines (mlx, mlx-cluster)."""
         values = cfg.resolve(None, self.store.path)
         if settings_over:
             o, errs = cfg.validate(settings_over, partial=True)
             if errs:
                 raise ValueError("; ".join(errs))
             values.update(o)
-        if engine_id == "mlx":
-            target = (values.get("mlx_model") or model_id or "").strip()
-            mi = (self.store.mlx_installs()).get(target)
-            if isinstance(mi, dict) and mi.get("path") and os.path.isdir(mi["path"]):
-                values["mlx_model"] = mi["path"]
-            elif target:
-                values["mlx_model"] = target
-        elif engine_id == "exo":
-            if not values.get("exo_model") and model_id:
-                values["exo_model"] = model_id
-        est = catalog.estimate(None, engine_id, values)
+        target = (values.get("mlx_model") or model_id or "").strip()
+        mi = (self.store.mlx_installs()).get(target)
+        if isinstance(mi, dict) and mi.get("path") and os.path.isdir(mi["path"]):
+            values["mlx_model"] = mi["path"]
+        elif target:
+            values["mlx_model"] = target
+
+        est = catalog.estimate(None, "mlx", values)
         gl = gpus(self.all_pids())
         ram = system_ram() or {"total_mb": 0, "free_mb": 0}
         by_gpu, _ = self.allocations(exclude=exclude)
@@ -935,33 +1088,48 @@ class Manager:
             alloc_used = sum(a["mb"] for a in by_gpu.get(g["index"], []))
             free_by_idx[g["index"]] = max(0.0, g["mem_total_mb"] - (alloc_used if FAKE else g["mem_used_mb"]))
         warnings = []
-        if engine_id == "exo":
-            url = (values.get("exo_url") or "http://127.0.0.1:52415").strip()
-            probe = probe_exo_cluster(url, timeout=1.5)
-            if not probe["reachable"]:
-                warnings.append(f"exo node at {url} is not reachable ({probe.get('error') or 'offline'}). Start exo before sending requests.")
-            elif probe.get("node_count", 0) == 0:
-                warnings.append(f"exo node at {url} reported 0 active nodes.")
-            level = "tight" if warnings else "ok"
-            reason = (warnings[0] if warnings else
-                      f"Connected to exo ({probe.get('node_count', 0)} node(s), {probe.get('total_memory_mb', 0) / 1024:.1f} GB cluster memory).")
+
+        if engine_id == "mlx-cluster":
+            nodes = self.cluster_nodes_for_plan(cluster_nodes=cluster_nodes)
+            m_info = self.build_cluster_model_info(model_id, values)
+            par = str(parallelism or values.get("cluster_parallelism") or "auto").lower()
+            mm = _normalize_memory_mode(memory_mode or values.get("cluster_memory_mode") or "peak_ram")
+            kv_ctx = int(values.get("mlx_max_kv_size") or 0) or int(values.get("mlx_ctx") or 32768)
+            kv_bits = values.get("mlx_kv_bits")
+            plan = cl_planner.plan_cluster_deployment(
+                m_info, nodes, memory_mode=mm, parallelism=par, kv_ctx=kv_ctx, kv_bits=kv_bits
+            )
+            need_mb = round(float(plan["model"].get("total_needed_ram_gb") or 0.0) * 1024.0)
+            kv_mb = round(float(plan["model"].get("kv_gb") or 0.0) * 1024.0)
+            pooled_mb = round(float(plan.get("pooled_ram_gb") or 0.0) * 1024.0)
+            chosen = [gl[0]["index"]] if gl else []
             return {
-                "fits": True,
+                "fits": bool(plan["fits"]) if mm == "peak_ram" else True,
                 "estimate": True,
-                "level": level,
-                "warnings": warnings,
-                "exo_cluster": probe,
-                "need": {"gpus": [], "vram_mb": 0, "ram_mb": 0, "kv_mb": 0, "ctx": est["ctx"]},
+                "level": plan["level"],
+                "unified": True,
+                "wired_budget_mb": pooled_mb,
+                "warnings": list(plan.get("warnings") or []),
+                "suggestions": list(plan.get("suggestions") or []),
+                "cluster_plan": plan,
+                "need": {
+                    "gpus": ([{"index": chosen[0], "mb": round((plan["ranks"][0]["est_ram_gb"] if plan.get("ranks") else 0) * 1024)}] if chosen else []),
+                    "vram_mb": need_mb,
+                    "ram_mb": 0,
+                    "kv_mb": kv_mb,
+                    "ctx": int(values.get("mlx_ctx") or 32768),
+                },
                 "free": {
                     "gpus": [{"index": g["index"], "mb": round(free_by_idx[g["index"]]),
                               "total_mb": round(g["mem_total_mb"]), "name": g["name"],
                               "unified": bool(g.get("unified"))} for g in gl],
                     "ram_mb": round(ram["free_mb"]),
                     "ram_total_mb": round(ram["total_mb"]),
+                    "cluster_wired_mb": pooled_mb,
                 },
                 "conflicts": [],
-                "assigned_gpus": [],
-                "reason": reason,
+                "assigned_gpus": chosen,
+                "reason": plan["reason"],
             }
 
         # MLX on Apple Silicon (unified memory, soft warnings only — never hard-blocks)
@@ -1039,8 +1207,13 @@ class Manager:
                 if not os.path.exists(cfg.abspath(dll_val) or "?"):
                     raise ValueError(f"engine DLL not found: {dll_val}")
 
-            fit = self.fit_check(d["model"], d["variant"], d["engine"], d.get("settings"), d.get("preset"),
-                                 d.get("gpus", "auto"), exclude=name)
+            fit = self.fit_check(
+                d["model"], d["variant"], d["engine"], d.get("settings"), d.get("preset"),
+                d.get("gpus", "auto"), exclude=name,
+                cluster_nodes=d.get("cluster_nodes", "auto"),
+                parallelism=d.get("parallelism"),
+                memory_mode=d.get("memory_mode"),
+            )
             if not fit["fits"] and not fit["conflicts"] and not FAKE and (time.time() - self._last_stop_t) < 10.0:
                 # a deployment just stopped; give Windows/CUDA a few seconds to reclaim pinned RAM and VRAM
                 for _ in range(12):
@@ -1076,13 +1249,29 @@ class Manager:
                     raise err
 
             values = self.store.resolve(d)
-            est = catalog.estimate(v, d["engine"], values, with_addons=(
-                [catalog.addon(m, "vision")] if (v and v.get("addons") and values.get("mmproj")) else []
-            ))
+            if d["engine"] == "mlx-cluster":
+                cplan = fit.get("cluster_plan") or {}
+                est = {
+                    "main_mb": round(float((cplan.get("ranks") or [{}])[0].get("est_ram_gb") or 0.0) * 1024.0),
+                    "second_mb": 0,
+                    "ram_mb": 0,
+                    "ctx": int(values.get("mlx_ctx") or 32768),
+                    "gpus": 1 if fit.get("assigned_gpus") else 0,
+                    "kv_mb": round(float((cplan.get("model") or {}).get("kv_gb") or 0.0) * 1024.0),
+                }
+            else:
+                est = catalog.estimate(v, d["engine"], values, with_addons=(
+                    [catalog.addon(m, "vision")] if (v and v.get("addons") and values.get("mmproj")) else []
+                ))
             port = self._next_port()
             sc_gb = self.store.workspace().get("session_cache_gb", 10)
-            proc = DeploymentProc(name, port, d["engine"], values, fit["assigned_gpus"], est, self.store.path,
-                                  session_cache_gb=sc_gb)
+            proc = DeploymentProc(
+                name, port, d["engine"], values, fit["assigned_gpus"], est, self.store.path,
+                session_cache_gb=sc_gb,
+                cluster_plan=fit.get("cluster_plan") if d["engine"] == "mlx-cluster" else None,
+                control_url=self.control_url,
+                coordinator=self.coordinator,
+            )
             self.procs[name] = proc
             return proc
 
@@ -1140,7 +1329,7 @@ class Manager:
                     blocked = {"reason": fit["reason"], "conflicts": fit["conflicts"]}
             except ValueError:
                 pass
-        return {
+        out_dep = {
             "name": d["name"],
             "model": d["model"],
             "model_label": m["label"] if m else d["model"],
@@ -1157,7 +1346,12 @@ class Manager:
             "installed": installed,
             "blocked": blocked,
             "status": st,
-        }, raw_es
+        }
+        if d["engine"] == "mlx-cluster":
+            out_dep["cluster_nodes"] = d.get("cluster_nodes", "auto")
+            out_dep["parallelism"] = d.get("parallelism", "auto")
+            out_dep["memory_mode"] = d.get("memory_mode", "peak_ram")
+        return out_dep, raw_es
 
     def dep_detail(self, name):
         d = self.store.get(name)
@@ -1180,8 +1374,13 @@ class Manager:
                     live = j.get("values")
         fit = None
         try:
-            fit = self.fit_check(d["model"], d["variant"], d["engine"], d.get("settings"), d.get("preset"),
-                                 d.get("gpus", "auto"), exclude=name)
+            fit = self.fit_check(
+                d["model"], d["variant"], d["engine"], d.get("settings"), d.get("preset"),
+                d.get("gpus", "auto"), exclude=name,
+                cluster_nodes=d.get("cluster_nodes", "auto"),
+                parallelism=d.get("parallelism"),
+                memory_mode=d.get("memory_mode"),
+            )
         except ValueError:
             pass
         m, v = catalog.variant(d["model"], d["variant"])
@@ -1263,6 +1462,12 @@ class Manager:
         }
         if self.gateway_error:
             ep["error"] = self.gateway_error
+        cluster_ov = None
+        if self.coordinator is not None:
+            try:
+                cluster_ov = self.coordinator.overview_summary()
+            except Exception as e:
+                cluster_ov = {"enabled": False, "error": str(e), "nodes": [], "online_nodes": 0}
         return {
             "version": f"whizzfer {VERSION}",
             "fake": FAKE,
@@ -1271,6 +1476,7 @@ class Manager:
             "deployments": deps,
             "gpus": gl,
             "ram": ram,
+            "cluster": cluster_ov,
             "totals": totals,
             "request_stats": REQ_STATS.summary(),
             "tests_running": tests_running,
@@ -1376,89 +1582,129 @@ def file_info(p, gguf=False):
     return info
 
 
-def probe_exo_cluster(url="http://127.0.0.1:52415", timeout=2.0):
-    """Probe a running exo node/cluster HTTP API (/state and /v1/models) and return normalized summary."""
-    base = str(url or "http://127.0.0.1:52415").strip().rstrip("/")
-    parsed = urlparse(base)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return {"reachable": False, "url": base, "nodes": [], "node_count": 0,
-                "total_memory_mb": 0, "available_memory_mb": 0, "instances": [], "models": [],
-                "error": "invalid URL (expected http://host:port)"}
-    out = {"reachable": False, "url": base, "nodes": [], "node_count": 0,
-           "total_memory_mb": 0, "available_memory_mb": 0, "instances": [], "models": [], "error": None}
-    state_ok = False
-    try:
-        req = urllib.request.Request(base + "/state", headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            st = json.loads(resp.read().decode("utf-8") or "{}")
-            state_ok = True
-            out["reachable"] = True
-            # Parse exo /state topology (supports both nodeProfiles/nodeMemory/instances and nodes list shapes)
-            nodes_out = []
-            raw_profiles = st.get("nodeProfiles") or st.get("node_profiles") or {}
-            raw_identities = st.get("nodeIdentities") or st.get("node_identities") or {}
-            raw_nodes = st.get("nodes") or {}
-            if isinstance(raw_profiles, dict) and raw_profiles:
-                for nid, prof in raw_profiles.items():
-                    if not isinstance(prof, dict):
-                        continue
-                    ident = raw_identities.get(nid) if isinstance(raw_identities, dict) else {}
-                    mem = prof.get("memory") if isinstance(prof.get("memory"), dict) else {}
-                    ram_tot = float(mem.get("ramTotal") or mem.get("ram_total") or prof.get("memory_bytes") or 0)
-                    ram_avail = float(mem.get("ramAvailable") or mem.get("ram_available") or 0)
-                    tot_mb = ram_tot / (1024 * 1024) if ram_tot > 10_000_000 else ram_tot
-                    avail_mb = ram_avail / (1024 * 1024) if ram_avail > 10_000_000 else ram_avail
-                    nodes_out.append({
-                        "id": nid,
-                        "name": (ident or {}).get("friendlyName") or prof.get("modelId") or prof.get("chipId") or nid[:12],
-                        "chip": prof.get("chipId") or prof.get("chip") or "",
-                        "memory_mb": round(tot_mb),
-                        "available_mb": round(avail_mb),
-                    })
-            elif isinstance(raw_nodes, list):
-                for idx, nd in enumerate(raw_nodes):
-                    if isinstance(nd, dict):
-                        tot_mb = float(nd.get("memory_mb") or 0)
-                        avail_mb = float(nd.get("available_mb") or tot_mb)
-                        nodes_out.append({"id": str(nd.get("id") or idx), "name": str(nd.get("name") or f"node-{idx}"),
-                                          "chip": str(nd.get("chip") or ""), "memory_mb": round(tot_mb),
-                                          "available_mb": round(avail_mb)})
-            elif isinstance(raw_nodes, dict):
-                for nid, nd in raw_nodes.items():
-                    if isinstance(nd, dict):
-                        tot_mb = float(nd.get("memory_mb") or 0)
-                        avail_mb = float(nd.get("available_mb") or tot_mb)
-                        nodes_out.append({"id": str(nid), "name": str(nd.get("name") or nid[:12]),
-                                          "chip": str(nd.get("chip") or ""), "memory_mb": round(tot_mb),
-                                          "available_mb": round(avail_mb)})
-            out["nodes"] = nodes_out
-            out["node_count"] = len(nodes_out)
-            out["total_memory_mb"] = round(sum(n["memory_mb"] for n in nodes_out))
-            out["available_memory_mb"] = round(sum(n["available_mb"] for n in nodes_out))
-            insts = st.get("instances") or {}
-            if isinstance(insts, dict):
-                out["instances"] = [{"id": k, "detail": v} for k, v in insts.items()]
-            elif isinstance(insts, list):
-                out["instances"] = insts
-    except Exception as e:
-        out["error"] = str(e)
-    try:
-        req = urllib.request.Request(base + "/v1/models", headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            mj = json.loads(resp.read().decode("utf-8") or "{}")
-            out["reachable"] = True
-            if not state_ok:
-                out["error"] = None
-            data = mj.get("data") if isinstance(mj, dict) else mj
-            if isinstance(data, list):
-                out["models"] = [x.get("id") if isinstance(x, dict) else str(x) for x in data if x]
-    except Exception as e:
-        if not out["reachable"] and not out["error"]:
-            out["error"] = str(e)
-    return out
+class _FallbackCoordinator:
+    """Safe coordinator fallback if cluster.coordinator is unavailable or control_port is busy."""
+
+    def __init__(self, store, models_dir_fn=None, work_dir_fn=None, error=None):
+        self.store = store
+        self.models_dir_fn = models_dir_fn or (lambda: store.workspace().get("models_dir") or "")
+        self.work_dir_fn = work_dir_fn or (lambda: dep.work_dir(store.path))
+        self.error = error
+        self.running = False
+
+    def start(self):
+        self.running = True
+
+    def stop(self):
+        self.running = False
+
+    def status(self):
+        cl = self.store.cluster_get()
+        raw_nodes = cl.get("nodes") or {}
+        nodes = list(raw_nodes.values()) if isinstance(raw_nodes, dict) else list(raw_nodes)
+        return {
+            "enabled": bool(cl.get("enabled", True)),
+            "running": self.running,
+            "control_port": int(cl.get("control_port") or 8094),
+            "nodes": nodes,
+            "online_nodes": sum(1 for n in nodes if isinstance(n, dict) and n.get("online", True)),
+            "error": self.error,
+        }
+
+    def overview_summary(self):
+        st = self.status()
+        nodes = st["nodes"]
+        pooled_gb = round(sum(float(n.get("wired_limit_gb") or n.get("ram_gb") or 0) for n in nodes), 1)
+        return {
+            "enabled": st["enabled"],
+            "running": st["running"],
+            "control_port": st["control_port"],
+            "node_count": len(nodes),
+            "online_nodes": st["online_nodes"],
+            "pooled_wired_gb": pooled_gb,
+            "error": self.error,
+        }
+
+    def _unavailable(self):
+        raise RuntimeError(self.error or "ClusterCoordinator module is not available")
+
+    def create_pairing_token(self, primary_url=None):
+        self._unavailable()
+
+    def accept_worker_join(self, payload):
+        self._unavailable()
+
+    def pair_manual(self, host, port, token):
+        self._unavailable()
+
+    def update_node(self, node_id, patch):
+        cl = self.store.cluster_get()
+        nodes = list(cl.get("nodes") or [])
+        for i, nd in enumerate(nodes):
+            if str(nd.get("id") or nd.get("node_id")) == str(node_id):
+                updated = dict(nd, **(patch or {}))
+                nodes[i] = updated
+                self.store.cluster_save({"nodes": nodes})
+                return updated
+        raise KeyError(node_id)
+
+    def remove_node(self, node_id):
+        cl = self.store.cluster_get()
+        nodes = [nd for nd in (cl.get("nodes") or []) if str(nd.get("id") or nd.get("node_id")) != str(node_id)]
+        if len(nodes) == len(cl.get("nodes") or []):
+            raise KeyError(node_id)
+        self.store.cluster_save({"nodes": nodes})
+        return {"ok": True, "removed": node_id}
+
+    def probe_node(self, node_id):
+        self._unavailable()
+
+    def run_link_benchmark(self, node_ids=None):
+        self._unavailable()
+
+    def push_worker_update(self, node_id):
+        self._unavailable()
+
+    def installer_script(self, primary_url, token=""):
+        self._unavailable()
+
+    def tuning_plist(self, ram_mb=0, disable_bridge0=False):
+        self._unavailable()
+
+    def worker_bundle_bytes(self):
+        self._unavailable()
+
+    def spawn_remote_ranks(self, deploy_id, plan, worker_args):
+        return {"ok": True, "spawned": 0}
+
+    def stop_remote_ranks(self, deploy_id):
+        return {"ok": True, "stopped": 0}
+
+    def handle_rdma_exchange(self, job_id, rank, size, payload_b64, timeout_s=10.0):
+        self._unavailable()
+
+    def stream_shard_file(self, repo_or_path, filename, range_hdr=None):
+        self._unavailable()
 
 
-def setup_report(values):
+def _init_cluster_coordinator(store):
+    models_dir_fn = lambda: store.workspace().get("models_dir") or ""
+    work_dir_fn = lambda: dep.work_dir(store.path)
+    try:
+        from cluster.coordinator import ClusterCoordinator
+    except Exception as e:
+        return _FallbackCoordinator(store, models_dir_fn=models_dir_fn, work_dir_fn=work_dir_fn,
+                                    error=f"cluster.coordinator unavailable: {e}")
+    try:
+        coord = ClusterCoordinator(store, models_dir_fn=models_dir_fn, work_dir_fn=work_dir_fn)
+        coord.start()
+        return coord
+    except Exception as e:
+        print(f"cluster coordinator start warning (continuing without listener): {e}", flush=True)
+        return _FallbackCoordinator(store, models_dir_fn=models_dir_fn, work_dir_fn=work_dir_fn, error=str(e))
+
+
+def setup_report(values, coordinator=None):
     r = {"files": {}, "platform": platform.platform(), "sys_platform": sys.platform, "python": sys.version.split()[0]}
     if MAC:
         gl = gpus(set(), max_age=0)
@@ -1479,9 +1725,8 @@ def setup_report(values):
         r["packages"] = pk
         r["build"] = {"apple_silicon": platform.machine().lower() in ("arm64", "aarch64"),
                       "uv": bool(shutil.which("uv")), "nsh": bool(shutil.which("nsh"))}
-        exo_url = values.get("exo_url") or "http://127.0.0.1:52415"
-        exo_probe = probe_exo_cluster(exo_url, timeout=1.0)
-        r["exo"] = exo_probe
+        cl_sum = coordinator.overview_summary() if coordinator is not None else {"enabled": False, "online_nodes": 0}
+        r["cluster"] = cl_sum
         tot_gb = (ram["total_mb"] / 1024.0) if ram else 0.0
         wired_budget_mb, explicit_lim = _mac_wired_limit_mb(ram["total_mb"] if ram else 0.0)
         checks = [
@@ -1494,9 +1739,9 @@ def setup_report(values):
              ", ".join(f"{k} {pk.get(k) or 'MISSING'}" for k in ("mlx", "mlx-lm", "mlx-vlm"))),
             ("Core Python packages", all(pk.get(n) for n in ("tokenizers", "jinja2")),
              ", ".join(f"{k} {pk.get(k) or 'MISSING'}" for k in ("tokenizers", "jinja2", "numpy"))),
-            ("exo cluster (optional)", exo_probe["reachable"],
-             (f"Reachable at {exo_url} ({exo_probe['node_count']} node(s), {exo_probe['total_memory_mb'] / 1024:.1f} GB)"
-              if exo_probe["reachable"] else f"Not running at {exo_url} (start exo only for multi-Mac clusters)")),
+            ("Whizzfer Cluster (multi-Mac)", bool(cl_sum.get("enabled")),
+             f"{cl_sum.get('online_nodes', 1)} online node(s)"
+             + (f" · {cl_sum.get('pooled_wired_gb', 0):.1f} GB pooled wired RAM" if cl_sum.get("pooled_wired_gb") else "")),
         ]
         r["checks"] = [{"name": n, "ok": ok, "detail": d} for n, ok, d in checks]
         return r
@@ -1701,14 +1946,14 @@ def models_library(store, mgr, dl_mgr):
         p = rec.get("path") or ""
         info = hfdl.inspect_mlx_dir(p, repo_id=rec.get("repo_id") or (mid_key if "/" in mid_key else "")) if p else None
         if info:
-            used_by = [d["name"] for d in deps if d["engine"] in ("mlx", "exo") and (
+            used_by = [d["name"] for d in deps if d["engine"] in ("mlx", "mlx-cluster") and (
                 d["model"] == mid_key or (d.get("settings") or {}).get("mlx_model") in (mid_key, p)
-                or (d.get("settings") or {}).get("exo_model") in (mid_key, p)
             )]
             info["key"] = mid_key
             info["installed"] = True
             info["used_by"] = used_by
             info["download"] = dls.get(f"mlx:{mid_key}")
+            info["engines"] = ["mlx", "mlx-cluster"]
             mlx_models_out.append(info)
     # Include in-progress or failed generic MLX downloads not yet in mlx_installs (skip cancelled)
     seen_mlx = {x["key"] for x in mlx_models_out}
@@ -1721,7 +1966,7 @@ def models_library(store, mgr, dl_mgr):
                     "path": dj.get("dest_dir") or "", "model_type": "", "bits": None,
                     "is_vlm": False, "has_tokenizer": False, "shards": 0, "installed": False,
                     "size_bytes": dj.get("total_bytes") or 0, "size_mb": round((dj.get("total_bytes") or 0) / (1024 * 1024), 1),
-                    "engines": ["mlx", "exo"], "used_by": [], "download": dj,
+                    "engines": ["mlx", "mlx-cluster"], "used_by": [], "download": dj,
                 })
     return {
         "platform": sys.platform,
@@ -2234,7 +2479,65 @@ def _serve_static(h, req_path):
 
 
 # ------------------------------------------------------------------ UI & control plane handler (:8093)
-def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
+def _serve_cluster_shard_response(h, res):
+    """Stream or write a shard response returned by coordinator.stream_shard_file()."""
+    if isinstance(res, dict):
+        code = int(res.get("status") or 200)
+        hdrs = dict(res.get("headers") or {})
+        if res.get("error"):
+            return _send_err(h, code, str(res["error"]), typ="not_found_error" if code == 404 else "invalid_request_error",
+                             extra_headers={k: str(v) for k, v in hdrs.items() if k.lower() != "content-type"})
+        ctype = hdrs.pop("Content-Type", "application/octet-stream")
+        if res.get("data") is not None:
+            return _send_bytes(h, code, res["data"], ctype, extra_headers=hdrs)
+        fpath = res.get("path")
+        start = int(res.get("offset") if res.get("offset") is not None else (res.get("start") or 0))
+        length = int(res.get("length") if res.get("length") is not None else (os.path.getsize(fpath) - start if fpath else 0))
+        if fpath and os.path.isfile(fpath):
+            h.close_connection = True
+            h.send_response(code)
+            h.send_header("Content-Type", ctype)
+            h.send_header("Content-Length", str(length))
+            h.send_header("Accept-Ranges", "bytes")
+            h.send_header("Connection", "close")
+            for k, v in hdrs.items():
+                if k.lower() not in ("content-length", "accept-ranges", "connection"):
+                    h.send_header(k, str(v))
+            h.end_headers()
+            with open(fpath, "rb") as f:
+                if start > 0:
+                    f.seek(start)
+                rem = length
+                while rem > 0:
+                    chunk = f.read(min(1024 * 1024, rem))
+                    if not chunk:
+                        break
+                    h.wfile.write(chunk)
+                    rem -= len(chunk)
+            return
+    if isinstance(res, tuple) and len(res) == 3:
+        code, hdrs, body = res
+        hdrs = dict(hdrs or {})
+        ctype = hdrs.pop("Content-Type", "application/octet-stream")
+        if isinstance(body, (bytes, bytearray)):
+            return _send_bytes(h, int(code), bytes(body), ctype, extra_headers=hdrs)
+        h.close_connection = True
+        h.send_response(int(code))
+        h.send_header("Content-Type", ctype)
+        h.send_header("Connection", "close")
+        for k, v in hdrs.items():
+            h.send_header(k, str(v))
+        h.end_headers()
+        for chunk in body:
+            if chunk:
+                h.wfile.write(chunk)
+        return
+    if isinstance(res, (bytes, bytearray)):
+        return _send_bytes(h, 200, bytes(res), "application/octet-stream")
+    _send_err(h, 404, "shard not found", typ="not_found_error")
+
+
+def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn, coordinator=None):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -2379,6 +2682,74 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
             if p == "/api/workspace":
                 return _send_json(self, 200, _workspace_json(store))
 
+            # ---- Whizzfer Cluster routes (GET)
+            if p == "/api/cluster":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                return _send_json(self, 200, coordinator.status())
+            if p == "/api/cluster/installer.sh":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                qs = parse_qs(u.query)
+                default_prim = (
+                    coordinator._default_primary_url()
+                    if hasattr(coordinator, "_default_primary_url")
+                    else f"https://127.0.0.1:{getattr(coordinator, 'actual_port', 8094)}"
+                )
+                prim_url = (qs.get("primary_url", [""])[0] or "").strip() or default_prim
+                tok = (qs.get("token", [""])[0] or "").strip()
+                try:
+                    script = coordinator.installer_script(prim_url, token=tok)
+                    body_b = script.encode("utf-8") if isinstance(script, str) else bytes(script)
+                    return _send_bytes(self, 200, body_b, "text/x-shellscript; charset=utf-8")
+                except Exception as e:
+                    return _send_err(self, 500, str(e), typ="server_error")
+            if p == "/api/cluster/tuning.plist":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                qs = parse_qs(u.query)
+                ram_mb = int(qs.get("ram_mb", ["0"])[0] or 0)
+                dis_b0 = (qs.get("disable_bridge0", ["0"])[0] or "").lower() in ("1", "true", "yes")
+                try:
+                    plist = coordinator.tuning_plist(ram_mb=ram_mb, disable_bridge0=dis_b0)
+                    body_b = plist.encode("utf-8") if isinstance(plist, str) else bytes(plist)
+                    return _send_bytes(self, 200, body_b, "application/xml; charset=utf-8")
+                except Exception as e:
+                    return _send_err(self, 500, str(e), typ="server_error")
+            if p == "/api/cluster/worker-bundle.tar.gz":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                try:
+                    bundle = coordinator.worker_bundle_bytes()
+                    raw_b = bundle[0] if isinstance(bundle, tuple) else bytes(bundle)
+                    extra_h = (
+                        {
+                            "X-Whizzfer-Bundle-SHA256": str(bundle[1]),
+                            "X-Bundle-SHA256": str(bundle[1]),
+                        }
+                        if (isinstance(bundle, tuple) and len(bundle) > 1)
+                        else None
+                    )
+                    return _send_bytes(self, 200, raw_b, "application/gzip", extra_headers=extra_h)
+                except Exception as e:
+                    return _send_err(self, 500, str(e), typ="server_error")
+            if p.startswith("/api/cluster/shards/"):
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                rel_shard = unquote(p[len("/api/cluster/shards/"):]).lstrip("/")
+                if "/" not in rel_shard:
+                    return _send_err(self, 400, "expected /api/cluster/shards/<repo_or_path>/<filename>")
+                repo_or_path, filename = rel_shard.rsplit("/", 1)
+                try:
+                    res = coordinator.stream_shard_file(repo_or_path, filename, range_hdr=self.headers.get("Range"))
+                    return _serve_cluster_shard_response(self, res)
+                except FileNotFoundError as e:
+                    return _send_err(self, 404, str(e), typ="not_found_error")
+                except ValueError as e:
+                    return _send_err(self, 400, str(e))
+                except Exception as e:
+                    return _send_err(self, 500, str(e), typ="server_error")
+
             # ---- shared / legacy routes
             if p == "/api/schema":
                 return _send_json(self, 200, {"groups": cfg.GROUPS, "settings": [s.schema() for s in cfg.SETTINGS],
@@ -2387,7 +2758,7 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                                                   "m5": ["m5", "server"],
                                                   "mg": ["mg", "server"],
                                                   "mlx": ["mlx", "server"],
-                                                  "exo": ["exo", "server"],
+                                                  "mlx-cluster": ["mlx-cluster", "mlx", "server"],
                                               },
                                               "platform": sys.platform,
                                               "modes": cfg.DRAFT_MODES, "presets": cfg.PRESETS,
@@ -2447,7 +2818,7 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                     v = cfg.resolve(None, store.path)
                 except ValueError as e:
                     return _send_err(self, 400, str(e))
-                return _send_json(self, 200, setup_report(v))
+                return _send_json(self, 200, setup_report(v, coordinator=coordinator))
             if p == "/api/find":
                 try:
                     d = parse_qs(u.query).get("dir", [""])[0]
@@ -2485,6 +2856,7 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
 
             # ---- new control plane
             if p == "/api/deployments":
+                body = _normalize_cluster_payload(body)
                 try:
                     rec = store.create(body)
                 except ValueError as e:
@@ -2542,15 +2914,161 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                         return _send_err(self, 503, f"deployment {name!r} did not answer")
                     return _send_json(self, code, j if j is not None else {})
 
-            if p == "/api/exo/probe":
-                url = (body.get("url") or cfg.resolve(None, store.path).get("exo_url") or "http://127.0.0.1:52415").strip()
-                return _send_json(self, 200, probe_exo_cluster(url, timeout=2.0))
+            # ---- Whizzfer Cluster routes (POST)
+            if p == "/api/cluster/pair/token":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                try:
+                    return _send_json(self, 200, coordinator.create_pairing_token(primary_url=body.get("primary_url")))
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
+            if p == "/api/cluster/pair/join":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                try:
+                    return _send_json(self, 200, coordinator.accept_worker_join(body))
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
+            if p == "/api/cluster/pair/manual":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                try:
+                    res = coordinator.pair_manual(
+                        str(body.get("host") or "").strip(),
+                        int(body.get("port") or 8095),
+                        str(body.get("token") or "").strip(),
+                    )
+                    return _send_json(self, 200, res)
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
+            m_cn = re.fullmatch(r"/api/cluster/nodes/([^/]+)(?:/(probe|update))?", p)
+            if m_cn:
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                nid, sub = unquote(m_cn.group(1)), m_cn.group(2)
+                try:
+                    if sub is None:
+                        return _send_json(self, 200, coordinator.update_node(nid, body))
+                    if sub == "probe":
+                        probe = coordinator.probe_node(nid)
+                        st = coordinator.status()
+                        matched = next((n for n in (st.get("nodes") or []) if n.get("id") == nid or n.get("node_id") == nid), None)
+                        out = dict(probe) if isinstance(probe, dict) else {"probe": probe}
+                        out["ok"] = True
+                        if matched is not None:
+                            out["node"] = matched
+                        return _send_json(self, 200, out)
+                    if sub == "update":
+                        return _send_json(self, 200, coordinator.push_worker_update(nid))
+                except KeyError:
+                    return _send_err(self, 404, f"unknown cluster node {nid!r}", typ="not_found_error")
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
+            if p == "/api/cluster/benchmark":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                try:
+                    return _send_json(self, 200, coordinator.run_link_benchmark(node_ids=body.get("node_ids")))
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
+            if p == "/api/cluster/plan":
+                try:
+                    body = _normalize_cluster_payload(body)
+                    vals = cfg.resolve(body.get("settings") or {}, store.path)
+                    m_in = body.get("model_info")
+                    if not isinstance(m_in, dict):
+                        model_arg = body.get("model_ref") or body.get("model") or vals.get("mlx_model") or ""
+                        m_in = mgr.build_cluster_model_info(model_arg, vals)
+                    raw_cn = body.get("node_ids") if body.get("node_ids") is not None else body.get("cluster_nodes", "auto")
+                    nodes = body.get("nodes") if isinstance(body.get("nodes"), list) else mgr.cluster_nodes_for_plan(
+                        cluster_nodes=raw_cn
+                    )
+                    mem_mode = _normalize_memory_mode(body.get("memory_mode") or vals.get("cluster_memory_mode") or "peak_ram")
+                    plan = cl_planner.plan_cluster_deployment(
+                        m_in,
+                        nodes,
+                        memory_mode=mem_mode,
+                        parallelism=str(body.get("parallelism") or vals.get("cluster_parallelism") or "auto"),
+                        kv_ctx=int(body.get("kv_ctx") or vals.get("mlx_ctx") or 8192),
+                        kv_bits=body.get("kv_bits") if "kv_bits" in body else vals.get("mlx_kv_bits"),
+                    )
+                    world_size = int(plan.get("world_size") or len(plan.get("ranks") or []))
+                    p_mode = str(plan.get("mode") or "solo")
+                    per_node = []
+                    for rk in (plan.get("ranks") or []):
+                        lr = rk.get("layer_range") or [0, 0]
+                        l_start = int(lr[0]) if len(lr) >= 2 else 0
+                        l_end = int(lr[1]) if len(lr) >= 2 else 0
+                        if p_mode == "pp" and world_size > 1:
+                            split_label = f"Layers {l_start}–{max(l_start, l_end - 1)} ({rk.get('num_layers', l_end - l_start)})"
+                        elif p_mode == "tp" and world_size > 1:
+                            split_label = f"TP {int(rk.get('rank', 0)) + 1}/{world_size}"
+                        else:
+                            split_label = "Solo (all layers)"
+                        spill_gb = (
+                            round(max(0.0, float(rk.get("shard_gb") or 0.0) - float(rk.get("est_ram_gb") or 0.0)), 3)
+                            if plan.get("memory_mode") == "ssd_spill"
+                            else 0.0
+                        )
+                        per_node.append({
+                            "node_id": rk.get("node_id"),
+                            "name": rk.get("name"),
+                            "role": rk.get("role"),
+                            "rank": rk.get("rank"),
+                            "layers": [l_start, l_end],
+                            "layer_start": l_start,
+                            "layer_end": l_end,
+                            "shard_gb": rk.get("shard_gb", 0.0),
+                            "wired_budget_gb": rk.get("effective_ram_gb", 0.0),
+                            "wired_gb": rk.get("est_ram_gb", 0.0),
+                            "ssd_budget_gb": rk.get("ssd_budget_gb", 0.0),
+                            "spill_gb": spill_gb,
+                            "split_label": split_label,
+                            "split": split_label,
+                            "shard": split_label,
+                        })
+                    plan["per_node"] = per_node
+                    plan["pooled_wired_gb"] = plan.get("pooled_ram_gb", 0.0)
+                    plan["ok"] = True
+                    return _send_json(self, 200, plan)
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
+            if p == "/api/cluster/rdma-exchange":
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                try:
+                    res = coordinator.handle_rdma_exchange(
+                        job_id=str(body.get("job_id") or ""),
+                        rank=int(body.get("rank")),
+                        size=int(body.get("size")),
+                        payload_b64=str(body.get("payload_b64") or ""),
+                        timeout_s=float(body.get("timeout_s") or 10.0),
+                    )
+                    return _send_json(self, 200, res)
+                except TimeoutError as e:
+                    return _send_err(self, 504, str(e), typ="timeout")
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
+            if p == "/api/cluster/internal/stop-ranks":
+                did = str(body.get("deploy_id") or "").strip()
+                if coordinator is not None and did:
+                    try:
+                        return _send_json(self, 200, coordinator.stop_remote_ranks(did))
+                    except Exception as e:
+                        return _send_err(self, 500, str(e), typ="server_error")
+                return _send_json(self, 200, {"ok": True, "stopped": 0})
 
             if p == "/api/fit":
+                body = _normalize_cluster_payload(body)
                 try:
-                    res = mgr.fit_check(body.get("model"), body.get("variant"), body.get("engine"),
-                                        body.get("settings"), body.get("preset"),
-                                        body.get("gpus", "auto"), exclude=body.get("exclude"))
+                    res = mgr.fit_check(
+                        body.get("model"), body.get("variant"), body.get("engine"),
+                        body.get("settings"), body.get("preset"),
+                        body.get("gpus", "auto"), exclude=body.get("exclude"),
+                        cluster_nodes=body.get("cluster_nodes", "auto"),
+                        parallelism=body.get("parallelism"),
+                        memory_mode=body.get("memory_mode"),
+                    )
                 except ValueError as e:
                     return _send_err(self, 400, str(e))
                 return _send_json(self, 200, res)
@@ -2717,6 +3235,20 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
             p = urlparse(self.path).path
             if not self._guard(is_api=True, path=p):
                 return
+            m_cn = re.fullmatch(r"/api/cluster/nodes/([^/]+)", p)
+            if m_cn:
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                nid = unquote(m_cn.group(1))
+                body = self._json_body(self._body())
+                if body is None:
+                    return
+                try:
+                    return _send_json(self, 200, coordinator.update_node(nid, body))
+                except KeyError:
+                    return _send_err(self, 404, f"unknown cluster node {nid!r}", typ="not_found_error")
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
             m = re.fullmatch(r"/api/deployments/([^/]+)", p)
             if not m:
                 return _send_err(self, 404, "not found", typ="not_found_error")
@@ -2727,6 +3259,7 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
             old = store.get(name)
             if not old:
                 return _send_err(self, 404, f"unknown deployment {name!r}", typ="not_found_error")
+            body = _normalize_cluster_payload(body)
             try:
                 updated = store.update(name, body)
             except ValueError as e:
@@ -2736,7 +3269,8 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
             restart_needed = False
             proc = mgr.get_proc(updated["name"])
             if proc and proc.state() in ("starting", "ready"):
-                if any(updated[k] != old[k] for k in ("model", "variant", "engine", "gpus", "name")):
+                if any(updated.get(k) != old.get(k) for k in ("model", "variant", "engine", "gpus", "name",
+                                                              "cluster_nodes", "parallelism", "memory_mode")):
                     restart_needed = True
                 else:
                     old_s, new_s = old.get("settings") or {}, updated.get("settings") or {}
@@ -2763,6 +3297,20 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                 except KeyError:
                     return _send_err(self, 404, f"unknown deployment {name!r}", typ="not_found_error")
                 return _send_json(self, 200, {"ok": True})
+            m = re.fullmatch(r"/api/cluster/nodes/([^/]+)", p)
+            if m:
+                if coordinator is None:
+                    return _send_err(self, 503, "cluster coordinator unavailable", typ="service_unavailable")
+                nid = unquote(m.group(1))
+                try:
+                    res = coordinator.remove_node(nid)
+                    if res is False:
+                        return _send_err(self, 404, f"unknown cluster node {nid!r}", typ="not_found_error")
+                    return _send_json(self, 200, res if isinstance(res, dict) else {"ok": True, "removed": nid})
+                except KeyError:
+                    return _send_err(self, 404, f"unknown cluster node {nid!r}", typ="not_found_error")
+                except Exception as e:
+                    return _send_err(self, 400, str(e))
             m = re.fullmatch(r"/api/keys/([^/]+)", p)
             if m:
                 kid = unquote(m.group(1))
@@ -2828,7 +3376,9 @@ def main():
         except (ValueError, OSError):
             pass
 
-    mgr = Manager(store)
+    coordinator = _init_cluster_coordinator(store)
+    control_url = f"http://127.0.0.1:{ui_port}"
+    mgr = Manager(store, coordinator=coordinator, control_url=control_url)
     runner = tests.Runner()
     sampler = Sampler(mgr)
 
@@ -2838,7 +3388,7 @@ def main():
             info = hfdl.inspect_mlx_dir(dest_dir, repo_id=repo) or {
                 "id": repo, "repo_id": repo, "name": repo.split("/")[-1], "path": dest_dir,
                 "model_type": "", "bits": None, "is_vlm": False, "has_tokenizer": True,
-                "shards": 0, "size_bytes": 0, "size_mb": 0.0, "engines": ["mlx", "exo"],
+                "shards": 0, "size_bytes": 0, "size_mb": 0.0, "engines": ["mlx", "mlx-cluster"],
             }
             store.set_mlx_install(repo, info)
             return
@@ -2886,6 +3436,11 @@ def main():
     def _stop():
         mgr.stop_all()
         runner.stop()
+        if coordinator is not None:
+            try:
+                coordinator.stop()
+            except Exception:
+                pass
         if gw_srv:
             try:
                 gw_srv.server_close()
@@ -2914,7 +3469,9 @@ def main():
             except (RuntimeError, ValueError) as e:
                 print(f"could not autostart {d['name']}: {e}", flush=True)
 
-    ui_srv = QuietHTTPServer(("127.0.0.1", ui_port), make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn))
+    ui_srv = QuietHTTPServer(("127.0.0.1", ui_port), make_ui_handler(
+        store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn, coordinator=coordinator
+    ))
     url = f"http://127.0.0.1:{ui_port}/"
     print(f"whizzfer UI on {url} (gateway on http://127.0.0.1:{ep_port}/v1"
           + (" · FAKE ENGINES" if FAKE else "") + "); Ctrl+C stops all", flush=True)

@@ -1,7 +1,7 @@
-// Hash routes: #/overview, #/deployments, #/deployments/<name>[/sessions|settings|logs], #/new, #/sessions,
+// Hash routes: #/overview, #/deployments, #/deployments/<name>[/sessions|settings|logs], #/new, #/cluster, #/sessions,
 // #/playground[/<deployment>], #/models, #/settings/keys|network|storage, #/system
 
-export const NAV_OF = { overview: "overview", deployments: "deployments", deployment: "deployments", new: "deployments", sessions: "sessions", playground: "playground", models: "models", settings: "settings", system: "system" };
+export const NAV_OF = { overview: "overview", deployments: "deployments", deployment: "deployments", new: "deployments", cluster: "cluster", sessions: "sessions", playground: "playground", models: "models", settings: "settings", system: "system" };
 
 export function parse(hash = location.hash) {
   let h = (hash || "").replace(/^#\/?/, "");
@@ -16,6 +16,7 @@ export function parse(hash = location.hash) {
       if (parts[1]) return { page: "deployment", name: parts[1], tab: ["sessions", "settings", "logs"].includes(parts[2]) ? parts[2] : "overview", q };
       return { page: "deployments", q };
     case "new": return { page: "new", q };
+    case "cluster": return { page: "cluster", q };
     case "sessions": return { page: "sessions", q };
     case "playground": return { page: "playground", name: parts[1] || null, q };
     case "models": return { page: "models", q };

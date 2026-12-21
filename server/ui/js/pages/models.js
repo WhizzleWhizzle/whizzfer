@@ -112,7 +112,7 @@ export function mount(root) {
         : (m.installed === false
           ? `<button type="button" class="btn secondary sm" data-retry-mlx="${esc(m.repo_id || m.key)}">${icon("download", "sm")}Retry</button>`
           : `<a class="btn primary sm" href="${href("new")}?engine=mlx&model=${encodeURIComponent(targetRef)}">Deploy MLX</a>
-             <a class="btn secondary sm" href="${href("new")}?engine=exo&model=${encodeURIComponent(m.repo_id || m.name)}">exo</a>
+             <a class="btn secondary sm" href="${href("new")}?engine=mlx-cluster&model=${encodeURIComponent(targetRef)}">Cluster</a>
              <button type="button" class="ibtn sm" data-rm-mlx="${esc(m.key)}" title="Remove from list (keeps files on disk)">${icon("x", "sm")}</button>`);
       return `<tr>
         <td><div class="title-cell"><span class="tt">${esc(m.repo_id || m.name)} ${badges}</span><span class="id mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis" title="${esc(m.path || "")}">${esc(m.path || "")}</span></div></td>
@@ -124,10 +124,10 @@ export function mount(root) {
     patchHtml(el, `
       <div class="panel-head">
         <h3>MLX &amp; Hugging Face Models</h3>
-        <span class="sub">Generic Apple Silicon MLX &amp; exo repos (no fixed catalog)</span>
+        <span class="sub">Generic Apple Silicon MLX &amp; Whizzfer Cluster repos (no fixed catalog)</span>
         <span class="sp"></span>
         <a class="btn ghost sm" href="${href("new")}?engine=mlx">New MLX</a>
-        <a class="btn ghost sm" href="${href("new")}?engine=exo">New exo</a>
+        <a class="btn ghost sm" href="${href("new")}?engine=mlx-cluster">New Cluster</a>
       </div>
       <div style="padding:12px 18px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap">
         <div class="input-group" style="flex:1;min-width:260px">

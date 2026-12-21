@@ -293,6 +293,17 @@ export function mount(root) {
     if (!setup) return;
     if (setup.error) { patchHtml(el, errorState(setup.error, { title: "Could not load machine checks", retry: false })); return; }
     const checks = setup.checks || [];
+    const cl = state.overview && state.overview.cluster;
+    const clRow = cl && cl.node_count > 0
+      ? `<div class="ri" style="padding:10px 18px">
+          <span class="check ${cl.online_count > 0 ? "" : "bad"}">${icon(cl.online_count > 0 ? "check" : "alert", "sm")}</span>
+          <div class="grow">
+            <div class="main-t">Whizzfer Cluster <span class="badge ${cl.rdma_ready ? "accent" : "plain"}" style="margin-left:6px">${cl.rdma_ready ? "TB5 RDMA · jaccl" : "Ring TCP"}</span></div>
+            <div class="sub-t num">${esc(`${cl.online_count ?? 0}/${cl.node_count ?? 0} nodes online · ${fmt(cl.pooled_wired_gb || 0, 1)} GB pooled wired RAM`)}</div>
+          </div>
+          <a class="btn ghost sm" href="#/cluster">Manage</a>
+        </div>`
+      : "";
     const gpus = setup.gpus || [];
     const files = setup.files || {};
     const dll = files.engine_dll;
@@ -309,6 +320,7 @@ export function mount(root) {
       </div>
       <div class="two even" style="gap:0">
         <div class="rowlist" style="border-right:1px solid var(--line)">
+          ${clRow}
           ${checks.map((c) => `<div class="ri" style="padding:10px 18px">
             <span class="check ${c.ok ? "" : "bad"}">${icon(c.ok ? "check" : "x", "sm")}</span>
             <div class="grow"><div class="main-t">${esc(c.name)}</div><div class="sub-t">${esc(c.detail || "")}</div></div>

@@ -430,6 +430,34 @@ export function SystemView(props: {
               title="Machine checks"
               sub={setup() ? `${setup()!.platform || ""} · Python ${setup()!.python || ""}` : "Checking…"}
             />
+            <If when={(props.ov()?.cluster?.node_count ?? 0) > 0}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  paddingHorizontal: 16,
+                  paddingVertical: 11,
+                  borderBottomWidth: 1,
+                  borderColor: P().line,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 9, flex: 1 }}>
+                  <Dot kind={(props.ov()?.cluster?.online_count ?? 0) > 0 ? "ok" : "warn"} size={6} />
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 500, color: P().fg }}>
+                    Whizzfer Cluster
+                  </Text>
+                  <Badge
+                    label={props.ov()?.cluster?.rdma_ready ? "TB5 RDMA · jaccl" : "Ring TCP"}
+                    tone={props.ov()?.cluster?.rdma_ready ? "accent" : "plain"}
+                  />
+                </View>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR }}>
+                  {`${props.ov()!.cluster!.online_count}/${props.ov()!.cluster!.node_count} online · ${fmtNum(props.ov()!.cluster!.pooled_wired_gb, 1)} GB pooled wired`}
+                </Text>
+              </View>
+            </If>
             <If
               when={(setup()?.checks?.length ?? 0) > 0}
               else={

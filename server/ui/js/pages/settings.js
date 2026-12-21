@@ -204,6 +204,13 @@ export function mount(root, r) {
       <div class="panel">
         <div class="panel-head"><h3>Tailscale Serve</h3><span class="sub">Optional private HTTPS access</span><span class="sp"></span>${copyBtn(tsCmd, { sm: true, label: "Copy", title: "Copy Tailscale commands" })}</div>
         <pre class="code">${esc(tsCmd)}</pre>
+      </div>
+      <div class="panel" style="padding:14px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px">
+        <div>
+          <div style="font-weight:500">Whizzfer Cluster (Apple Silicon)</div>
+          <div class="faint" style="font-size:12px">Pair Secondary Macs over Thunderbolt 5 RDMA, LAN, or Tailscale and manage per-node memory caps.</div>
+        </div>
+        <a class="btn secondary sm" href="#/cluster">Open Cluster</a>
       </div>`;
   }
 

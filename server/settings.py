@@ -27,7 +27,7 @@ GROUPS = [
     ("m5", "Mistral 5 Nano (m5 engine)"),
     ("mg", "Muse Glimmer 1.5 (mg engine)"),
     ("mlx", "MLX (Apple Silicon)"),
-    ("exo", "exo Cluster"),
+    ("mlx-cluster", "Whizzfer Cluster (Distributed MLX)"),
     ("context", "Context and prompt reading"),
     ("drafting", "Drafting (MTP speculative decoding)"),
     ("gpus", "GPUs and memory"),
@@ -115,7 +115,7 @@ SETTINGS = [
       apply=SERVER, choices=[("qwen4", "Qwen4-35B-A3B"), ("m5", "Mistral 5 Nano (95B-A7B)"),
                              ("mg", "Muse Glimmer 1.5 (30B NVFP4)"),
                              ("mlx", "Local MLX (Apple Silicon)"),
-                             ("exo", "exo Cluster (Distributed MLX)")]),
+                             ("mlx-cluster", "Whizzfer Cluster (Distributed MLX)")]),
     S("m5_model", "Mistral 5 Nano safetensors folder", "files", "path", "",
       "Folder containing consolidated.safetensors.index.json, params.json, tekken.json and the shards from "
       "mistralai/NemoChonk-Nano-95B-A7B-Preview.", apply=SERVER),
@@ -220,22 +220,33 @@ SETTINGS = [
     S("mlx_trust_remote_code", "Trust remote tokenizer code", "mlx", "bool", False,
       "Pass trust_remote_code=True when loading tokenizers for custom architectures.", advanced=True),
 
-    # ---- exo (Distributed MLX cluster adapter)
-    S("exo_url", "exo cluster URL", "exo", "text", "http://127.0.0.1:52415",
-      "Base URL of a running exo node/cluster HTTP API (default http://127.0.0.1:52415)."),
-    S("exo_model", "exo model ID", "exo", "text", "",
-      "Model identifier or Hugging Face repo ID to place and serve on the exo cluster."),
-    S("exo_ctx", "exo context length", "exo", "int", 32768,
-      "Reported context window for the exo deployment.", lo=1024, hi=262144, step=1024, unit="tokens"),
-    S("exo_sharding", "Sharding strategy", "exo", "choice", "auto",
-      "Preferred placement sharding when selecting an exo instance preview.",
-      choices=[("auto", "Auto (best preview)"), ("pipeline", "Pipeline sharding"), ("tensor", "Tensor sharding")]),
-    S("exo_keep_instance", "Keep exo instance on stop", "exo", "bool", False,
-      "Leave the placed exo model instance running on the cluster when stopping this Whizzfer deployment."),
-    S("exo_temp", "Default temperature", "exo", "float", 0.7,
-      "Default sampling temperature forwarded to exo when a request omits it.", apply=LIVE, lo=0.0, hi=2.0, step=0.05),
-    S("exo_top_p", "Default top-p (nucleus)", "exo", "float", 0.95,
-      "Default top-p forwarded to exo when a request omits it.", apply=LIVE, lo=0.0, hi=1.0, step=0.05),
+    # ---- mlx-cluster (Whizzfer Cluster native distributed MLX)
+    S("cluster_parallelism", "Cluster parallelism", "mlx-cluster", "choice", "auto",
+      "Distributed sharding strategy across Macs: auto picks TB5 RDMA Tensor Parallel on matched budgets or "
+      "RAM+bandwidth-weighted asymmetric Pipeline Parallel.",
+      choices=[("auto", "Auto (TB5 TP / Asymmetric PP)"), ("tp", "Tensor Parallel (TP)"),
+               ("pp", "Pipeline Parallel (PP)"), ("solo", "Primary Only (Solo)")]),
+    S("cluster_memory_mode", "Cluster memory mode", "mlx-cluster", "choice", "peak_ram",
+      "Peak RAM keeps all active weights in pooled wired RAM (SSD for shards + KV parking only); "
+      "SSD Spill streams cold MoE experts from SSD.",
+      choices=[("peak_ram", "Peak RAM (zero weight spill)"), ("ssd_spill", "SSD Spill (MoE cold experts)")]),
+    S("cluster_fast_synch", "JACCL fast_synch", "mlx-cluster", "bool", True,
+      "Enable MLX fast_synch on TB5 RDMA JACCL when running in Peak RAM mode with headroom "
+      "(automatically disabled on TCP Ring or SSD Spill to prevent collective deadlocks).", advanced=True),
+    S("cluster_chunk_size", "Pipeline prefill chunk size", "mlx-cluster", "int", 512,
+      "Prompt tokens per async pipelined prefill micro-chunk when running Pipeline Parallel.",
+      apply=LIVE, lo=128, hi=4096, step=128, unit="tokens"),
+    S("cluster_spec_mode", "Cluster speculative decoding", "mlx-cluster", "choice", "auto",
+      "Speculative decoding mode for distributed MLX (auto picks DFlash-2, MTP head, or TP draft model if loaded).",
+      apply=LIVE, choices=[("auto", "Auto"), ("draft", "Draft model (TP)"), ("dflash2", "DFlash-2"),
+                           ("mtp", "MTP head"), ("off", "Off")]),
+    S("cluster_kv_park_ssd", "Park idle KV caches to SSD", "mlx-cluster", "bool", True,
+      "Park evicted per-rank session KV caches to each node's SSD quota for fast multi-turn resume.", apply=LIVE),
+    S("cluster_moe_spill_slots", "MoE SSD spill expert slots", "mlx-cluster", "int", 32,
+      "Hot expert slot pool size per layer when cluster_memory_mode is ssd_spill on MoE models.",
+      lo=4, hi=256, step=4, advanced=True),
+    S("cluster_draft_model", "Cluster draft model (optional)", "mlx-cluster", "text", "",
+      "Optional small MLX draft model repo ID or local folder run on Rank 0 for TP speculative decoding."),
 
     # ---- context
     S("ctx", "Context length", "context", "int", 32768,
@@ -366,6 +377,8 @@ SETTINGS = [
       hi=100000, step=1),
 ]
 BY_KEY = {s.key: s for s in SETTINGS}
+SCHEMA = [s.schema() for s in SETTINGS]
+DEFAULTS = {s.key: s.default for s in SETTINGS}
 
 # drafting presets (every preset gives the same text; only the speed differs)
 DRAFT_MODES = {
@@ -475,7 +488,7 @@ def load_config(path=None):
 
 
 # top-level sections of whizzfer.json besides "settings" (server/deployments.py owns them; kept by save_config)
-SECTIONS = ("deployments", "installs", "mlx_installs", "api_keys", "workspace")
+SECTIONS = ("deployments", "installs", "mlx_installs", "api_keys", "workspace", "cluster")
 
 
 def load_raw(path=None):

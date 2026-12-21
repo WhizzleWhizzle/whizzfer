@@ -42,6 +42,24 @@ function pickEngine(variant, prefer) {
   return (avail || engines[0] || {}).id || "";
 }
 
+function formatPlanWarning(w) {
+  if (!w) return "";
+  if (typeof w === "string") return w;
+  const parts = [];
+  if (w.message) parts.push(String(w.message));
+  if (w.detail) parts.push(String(w.detail));
+  if (!parts.length && w.title) parts.push(String(w.title));
+  return parts.join(" — ") || "";
+}
+
+function normalizeMemMode(v) {
+  return v === "ssd_spill" || v === "spill" ? "ssd_spill" : "peak_ram";
+}
+
+function nodeIdOf(n) {
+  return (n && (n.node_id || n.id)) || "";
+}
+
 export function mount(root, r) {
   const fromName = r.q && r.q.get("from");
   const preVariant = r.q && r.q.get("variant");
@@ -49,12 +67,13 @@ export function mount(root, r) {
   const preModel = r.q && r.q.get("model");
 
   let models = null, sch = null, loadErr = null, srcDep = null;
-  let installed = [], mlxModels = [];
-  let sourceMode = "catalog"; // "catalog" | "mlx" | "exo"
+  let installed = [], mlxModels = [], clusterData = null;
+  let sourceMode = "catalog"; // "catalog" | "mlx" | "mlx-cluster"
   let selKey = null, engine = "", presetId = null, customSettings = null, gpus = "auto", autostart = false;
   let mlxModelRef = preModel || "", mlxDraftRef = "", mlxCtx = 32768, mlxKvBits = "none";
-  let exoUrl = "http://127.0.0.1:52415", exoModelRef = preModel || "", exoSharding = "auto", exoCtx = 32768;
-  let exoProbe = null, exoProbing = false;
+  let clusterModelRef = preModel || "", clusterMemMode = "peak_ram", clusterParallelism = "auto", clusterCtx = 32768, clusterKvBits = "none";
+  let clusterNodeIds = new Set();
+  let clusterPlan = null, clusterPlanErr = null, clusterPlanLoading = false, clusterPlanSeq = 0;
   let depName = "", nameDirty = false, submitting = false;
   let fit = null, fitErr = null, fitLoading = false, fitSeq = 0;
 
@@ -88,12 +107,13 @@ export function mount(root, r) {
         mlx_kv_bits: mlxKvBits || "none",
       };
     }
-    if (sourceMode === "exo") {
+    if (sourceMode === "mlx-cluster") {
       return {
-        exo_url: exoUrl.trim() || "http://127.0.0.1:52415",
-        exo_model: exoModelRef.trim(),
-        exo_sharding: exoSharding || "auto",
-        exo_ctx: Number(exoCtx) || 32768,
+        mlx_model: clusterModelRef.trim(),
+        cluster_memory_mode: normalizeMemMode(clusterMemMode),
+        cluster_parallelism: clusterParallelism || "auto",
+        mlx_ctx: Number(clusterCtx) || 32768,
+        mlx_kv_bits: clusterKvBits || "none",
       };
     }
     const base = customSettings ? Object.assign({}, customSettings) : {};
@@ -106,40 +126,38 @@ export function mount(root, r) {
   function canSubmit() {
     if (submitting || nameIssue()) return false;
     if (sourceMode === "mlx") return !!mlxModelRef.trim();
-    if (sourceMode === "exo") return !!exoModelRef.trim() && !!exoUrl.trim();
+    if (sourceMode === "mlx-cluster") return !!clusterModelRef.trim();
     return !!curVariant() && !!engine;
   }
 
-  async function probeExo() {
-    exoProbing = true;
-    renderExoProbeBox();
+  async function runClusterPlan() {
+    if (sourceMode !== "mlx-cluster") return;
+    const ref = clusterModelRef.trim();
+    if (!ref) { clusterPlan = null; clusterPlanErr = null; clusterPlanLoading = false; renderFit(); return; }
+    const my = ++clusterPlanSeq;
+    clusterPlanLoading = true; clusterPlanErr = null;
+    renderFit();
     try {
-      exoProbe = await post("/api/exo/probe", { url: exoUrl.trim() || "http://127.0.0.1:52415" });
+      const nodeIds = [...clusterNodeIds];
+      const memMode = normalizeMemMode(clusterMemMode);
+      const res = await post("/api/cluster/plan", {
+        model_ref: ref,
+        model: ref,
+        memory_mode: memMode,
+        parallelism: clusterParallelism || "auto",
+        node_ids: nodeIds.length ? nodeIds : undefined,
+        cluster_nodes: nodeIds.length ? nodeIds : undefined,
+      });
+      if (my !== clusterPlanSeq) return;
+      clusterPlan = res; clusterPlanErr = null;
     } catch (e) {
-      exoProbe = { reachable: false, error: e.message, nodes: [], models: [] };
+      if (my !== clusterPlanSeq) return;
+      clusterPlan = null; clusterPlanErr = e;
     } finally {
-      exoProbing = false;
-      renderExoProbeBox();
-      runFitSoon();
+      if (my === clusterPlanSeq) { clusterPlanLoading = false; renderFit(); }
     }
   }
-
-  function renderExoProbeBox() {
-    const box = $("#exoProbeOut", body);
-    if (!box) return;
-    if (exoProbing) { patchHtml(box, `<div class="faint" style="font-size:12px">Probing exo cluster…</div>`); return; }
-    if (!exoProbe) { patchHtml(box, ""); return; }
-    if (!exoProbe.reachable) {
-      patchHtml(box, `<div class="banner warn" style="margin-top:8px">${icon("alert")}<span>Not reachable at <span class="mono">${esc(exoProbe.url || exoUrl)}</span>: ${esc(exoProbe.error || "offline")}</span></div>`);
-      return;
-    }
-    const nodesTxt = (exoProbe.nodes || []).map((n) => `${n.name} (${gb(n.memory_mb || 0, 0)} GB)`).join(", ") || `${exoProbe.node_count || 0} node(s)`;
-    const modelBtns = (exoProbe.models || []).slice(0, 12).map((mid) => `<button type="button" class="btn ghost sm mono" data-pick-exo-model="${esc(mid)}">${esc(mid)}</button>`).join("");
-    patchHtml(box, `<div class="banner" style="margin-top:8px;flex-direction:column;align-items:flex-start;gap:6px">
-      <div><b>exo cluster online</b> · ${esc(nodesTxt)} · ${gb(exoProbe.total_memory_mb || 0)} GB total</div>
-      ${modelBtns ? `<div style="display:flex;flex-wrap:wrap;gap:4px">${modelBtns}</div>` : ""}
-    </div>`);
-  }
+  const runClusterPlanSoon = debounce(runClusterPlan, 180);
 
   async function runFit() {
     const my = ++fitSeq;
@@ -147,8 +165,20 @@ export function mount(root, r) {
     if (sourceMode === "mlx") {
       if (!mlxModelRef.trim()) { fit = null; fitErr = null; fitLoading = false; renderFit(); return; }
       payload = { model: mlxModelRef.trim(), variant: "mlx", engine: "mlx", settings: effectiveSettings(), gpus: "auto" };
-    } else if (sourceMode === "exo") {
-      payload = { model: exoModelRef.trim() || "exo-custom", variant: "exo", engine: "exo", settings: effectiveSettings(), gpus: "auto" };
+    } else if (sourceMode === "mlx-cluster") {
+      runClusterPlanSoon();
+      if (!clusterModelRef.trim()) { fit = null; fitErr = null; fitLoading = false; renderFit(); return; }
+      const nodeIds = [...clusterNodeIds];
+      payload = {
+        model: clusterModelRef.trim(),
+        variant: "mlx-cluster",
+        engine: "mlx-cluster",
+        cluster_nodes: nodeIds.length ? nodeIds : "auto",
+        parallelism: clusterParallelism || "auto",
+        memory_mode: normalizeMemMode(clusterMemMode),
+        settings: effectiveSettings(),
+        gpus: "auto",
+      };
     } else {
       const v = curVariant();
       if (!v) { fit = null; fitErr = null; fitLoading = false; renderFit(); return; }
@@ -172,13 +202,21 @@ export function mount(root, r) {
   async function loadAll() {
     loadErr = null;
     try {
-      const [m, s, src] = await Promise.all([
+      const [m, s, src, cl] = await Promise.all([
         get("/api/models"),
         loadSchema(),
         fromName ? get(`/api/deployments/${enc(fromName)}`).catch(() => null) : Promise.resolve(null),
+        get("/api/cluster").catch(() => null),
       ]);
-      models = m; sch = s; srcDep = src;
+      models = m; sch = s; srcDep = src; clusterData = cl;
       mlxModels = (m && m.mlx_models) || [];
+      clusterNodeIds = new Set(((cl && cl.nodes) || []).filter((n) => n.status === "online").map(nodeIdOf).filter(Boolean));
+      if (!clusterNodeIds.size && cl && cl.nodes) {
+        for (const n of cl.nodes) {
+          const nid = nodeIdOf(n);
+          if (nid) clusterNodeIds.add(nid);
+        }
+      }
       installed = [];
       for (const f of (m && m.families) || []) {
         for (const mod of f.models || []) {
@@ -196,17 +234,17 @@ export function mount(root, r) {
           }
         }
       }
-      if (preEngine === "mlx" || preEngine === "exo") {
+      if (preEngine === "mlx" || preEngine === "mlx-cluster") {
         sourceMode = preEngine;
         engine = preEngine;
         if (preEngine === "mlx") {
           mlxModelRef = preModel || (mlxModels[0] ? (mlxModels[0].repo_id || mlxModels[0].path) : "");
           depName = uniqueName(genericSlug(mlxModelRef || "mlx-local"), existingNames());
         } else {
-          exoModelRef = preModel || "";
-          depName = uniqueName(genericSlug(exoModelRef || "exo-cluster"), existingNames());
+          clusterModelRef = preModel || (mlxModels[0] ? (mlxModels[0].repo_id || mlxModels[0].path) : "");
+          depName = uniqueName(genericSlug(clusterModelRef || "mlx-cluster"), existingNames());
         }
-      } else if (src && (src.engine === "mlx" || src.engine === "exo")) {
+      } else if (src && (src.engine === "mlx" || src.engine === "mlx-cluster")) {
         sourceMode = src.engine;
         engine = src.engine;
         depName = uniqueName(`${src.name}-copy`.slice(0, 48), existingNames());
@@ -217,10 +255,15 @@ export function mount(root, r) {
           mlxCtx = sv.mlx_ctx || 32768;
           mlxKvBits = sv.mlx_kv_bits || "none";
         } else {
-          exoUrl = sv.exo_url || "http://127.0.0.1:52415";
-          exoModelRef = sv.exo_model || src.model || "";
-          exoSharding = sv.exo_sharding || "auto";
-          exoCtx = sv.exo_ctx || 32768;
+          clusterModelRef = sv.mlx_model || src.model || "";
+          clusterMemMode = normalizeMemMode(sv.cluster_memory_mode || src.memory_mode || "peak_ram");
+          clusterParallelism = sv.cluster_parallelism || src.parallelism || "auto";
+          clusterCtx = sv.mlx_ctx || 32768;
+          clusterKvBits = sv.mlx_kv_bits || "none";
+          const srcNodes = Array.isArray(src.cluster_nodes) ? src.cluster_nodes : (Array.isArray(sv.cluster_nodes) ? sv.cluster_nodes : null);
+          if (srcNodes && srcNodes.length) {
+            clusterNodeIds = new Set(srcNodes);
+          }
         }
       } else if (!installed.length || (m && m.platform === "darwin" && !preVariant)) {
         sourceMode = "mlx";
@@ -267,9 +310,11 @@ export function mount(root, r) {
       return;
     }
     if (!models || !sch) { body.innerHTML = loadingState(); return; }
+    const clNodes = (clusterData && clusterData.nodes) || [];
+    const clOnline = clNodes.filter((n) => n.status === "online").length;
     const modeTabs = `<div class="seg" id="ndSourceSeg" style="margin-bottom:16px">
       <button type="button" data-src="mlx" class="${sourceMode === "mlx" ? "on" : ""}">Local MLX (macOS)</button>
-      <button type="button" data-src="exo" class="${sourceMode === "exo" ? "on" : ""}">exo Cluster</button>
+      <button type="button" data-src="mlx-cluster" class="${sourceMode === "mlx-cluster" ? "on" : ""}">Whizzfer Cluster${clNodes.length ? ` (${clOnline}/${clNodes.length})` : ""}</button>
       <button type="button" data-src="catalog" class="${sourceMode === "catalog" ? "on" : ""}">CUDA Catalog${installed.length ? ` (${installed.length})` : ""}</button>
     </div>`;
 
@@ -277,7 +322,7 @@ export function mount(root, r) {
       body.innerHTML = `${modeTabs}${emptyState({
         icon: "box",
         title: "No CUDA catalog models installed",
-        desc: "Switch to Local MLX or exo Cluster above for generic macOS MLX models, or browse the model library.",
+        desc: "Switch to Local MLX or Whizzfer Cluster above for generic macOS MLX models, or browse the model library.",
         actions: `<a class="btn primary" href="#/models">${icon("box")}Browse models</a><a class="btn secondary" href="#/deployments">Back to deployments</a>`,
       })}`;
       return;
@@ -334,41 +379,89 @@ export function mount(root, r) {
       return;
     }
 
-    if (sourceMode === "exo") {
+    if (sourceMode === "mlx-cluster") {
+      const nodeCards = clNodes.length
+        ? clNodes.map((n) => {
+            const nid = nodeIdOf(n);
+            const on = clusterNodeIds.has(nid);
+            const hw = n.hardware || {};
+            const ramGb = Number(hw.ram_gb || 0);
+            const pct = Number(n.ram_pct != null ? n.ram_pct : 75);
+            const capGb = ramGb > 0 ? ((ramGb * pct) / 100).toFixed(0) : (hw.wired_limit_gb || "–");
+            return `<button type="button" class="cl-node-pick${on ? " on" : ""}" data-toggle-cl-node="${esc(nid)}">
+              <span class="cbx${on ? " on" : ""}">${icon("check", "sm")}</span>
+              <span class="dot ${n.status === "online" ? "ok" : "err"} flat"></span>
+              <div style="flex:1;min-width:0">
+                <div style="font-weight:500;font-size:12.5px">${esc(n.name || nid)} <span class="badge plain">${esc(n.role || "secondary")}</span></div>
+                <div class="faint" style="font-size:11.5px">${esc(hw.chip || "Apple Silicon")} · ${esc(capGb)} GB wired cap${hw.rdma_ready ? " · TB5 RDMA" : " · Ring TCP"}</div>
+              </div>
+            </button>`;
+          }).join("")
+        : `<div class="banner warn">${icon("alert")}<span>No cluster nodes found yet. Pair Secondary Macs on the <a href="#/cluster" style="text-decoration:underline">Cluster</a> page.</span></div>`;
+
       body.innerHTML = `${copiedNote}${modeTabs}<div class="nd">
         <div style="display:flex;flex-direction:column;gap:24px;min-width:0">
           <div>
-            <div class="step-h"><span class="n">1</span><h3>exo Cluster</h3></div>
+            <div class="step-h"><span class="n">1</span><h3>Whizzfer Cluster Model</h3><span style="flex:1"></span><a class="link" href="#/cluster">Manage Cluster${icon("chev-right", "sm")}</a></div>
             <div class="panel" style="padding:16px 18px;display:flex;flex-direction:column;gap:14px">
               <div class="field">
-                <div class="fl"><span>exo node URL</span></div>
-                <div style="display:flex;gap:8px">
-                  <div class="input-group" style="flex:1"><input id="ndExoUrl" class="mono" value="${esc(exoUrl)}" placeholder="http://127.0.0.1:52415" spellcheck="false"></div>
-                  <button type="button" class="btn secondary" id="ndExoProbeBtn">Probe cluster</button>
+                <div class="fl"><span>Hugging Face MLX repo ID or local folder</span></div>
+                <div class="input-group"><input id="ndClModel" class="mono" value="${esc(clusterModelRef)}" placeholder="mlx-community/DeepSeek-V3-4bit or ~/Models/..." spellcheck="false"></div>
+                <div class="help">Distributed across selected Apple Silicon Macs via <span class="mono">mlx.distributed</span> (TB5 RDMA <span class="mono">jaccl</span> or Ring TCP).</div>
+              </div>
+              ${mlxModels.length ? `<div><div class="faint" style="font-size:12px;margin-bottom:6px">Installed / scanned MLX folders:</div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px">${mlxModels.map((m) => `<button type="button" class="btn ${clusterModelRef === (m.repo_id || m.path) || clusterModelRef === m.path ? "primary" : "secondary"} sm mono" data-pick-cl-mlx="${esc(m.repo_id || m.path)}">${esc(m.repo_id || m.name)}${m.bits ? ` · ${m.bits}b` : ""}${m.size_bytes ? ` (${bytes(m.size_bytes)})` : ""}</button>`).join("")}</div></div>` : ""}
+            </div>
+          </div>
+
+          <div>
+            <div class="step-h"><span class="n">2</span><h3>Memory Mode &amp; Parallelism</h3></div>
+            <div class="panel" style="padding:16px 18px;display:flex;flex-direction:column;gap:14px">
+              <div class="field">
+                <div class="fl"><span>Memory Mode</span></div>
+                <div class="seg" id="ndClMemMode">
+                  <button type="button" data-cl-mem="peak_ram" class="${clusterMemMode === "peak_ram" ? "on" : ""}">Peak RAM/GPU Mode</button>
+                  <button type="button" data-cl-mem="ssd_spill" class="${clusterMemMode === "ssd_spill" ? "on" : ""}">Opt-In SSD Spill Mode</button>
                 </div>
-                <div id="exoProbeOut"></div>
+                <div class="help">${clusterMemMode === "peak_ram"
+                  ? "Keeps all model weights strictly inside pooled wired unified RAM for peak decode tok/s."
+                  : "Allows overflow shards / cold experts to spill onto node NVMe SSDs when the model exceeds pooled RAM."}</div>
+              </div>
+              ${clusterMemMode === "ssd_spill" ? `<div class="banner warn">${icon("alert")}<span><b>Dense-spill performance warning:</b> Spilling dense transformer weights to NVMe SSD significantly reduces decode speed (often &lt;1–3 tok/s). Prefer Peak RAM/GPU Mode unless the model cannot fit in pooled wired memory.</span></div>` : ""}
+              <div class="field">
+                <div class="fl"><span>Parallelism Strategy</span></div>
+                <div class="seg" id="ndClPar">
+                  <button type="button" data-cl-par="auto" class="${clusterParallelism === "auto" ? "on" : ""}">Auto</button>
+                  <button type="button" data-cl-par="tp" class="${clusterParallelism === "tp" ? "on" : ""}">Tensor Parallel (TP)</button>
+                  <button type="button" data-cl-par="pp" class="${clusterParallelism === "pp" ? "on" : ""}">Asymmetric Pipeline (PP)</button>
+                </div>
+                <div class="help">Auto picks Tensor Parallel on homogeneous TB5 RDMA clusters and Asymmetric Pipeline on mixed RAM / Ring TCP Macs.</div>
               </div>
               <div class="field">
-                <div class="fl"><span>Model ID on exo</span></div>
-                <div class="input-group"><input id="ndExoModel" class="mono" value="${esc(exoModelRef)}" placeholder="mlx-community/Mistral-5-Nano-95B-MLX-4bit" spellcheck="false"></div>
-                <div class="help">Whizzfer places or attaches to this model on your running exo cluster via HTTP.</div>
+                <div class="fl"><span>Participating Nodes</span><span class="faint num">${clusterNodeIds.size} selected</span></div>
+                <div style="display:flex;flex-direction:column;gap:6px">${nodeCards}</div>
               </div>
             </div>
           </div>
+
           <div>
-            <div class="step-h"><span class="n">2</span><h3>Name and sharding</h3></div>
+            <div class="step-h"><span class="n">3</span><h3>Name and options</h3></div>
             <div class="panel" style="padding:16px 18px;display:grid;grid-template-columns:1fr 1fr;gap:16px">
               <div class="field">
                 <div class="fl"><span>Deployment name</span></div>
-                <div class="input-group${issue ? " bad" : ""}" id="ndNameBox"><input id="ndName" class="mono" style="font-size:12.5px" value="${esc(depName)}" placeholder="exo-nano5" spellcheck="false" autocomplete="off"></div>
+                <div class="input-group${issue ? " bad" : ""}" id="ndNameBox"><input id="ndName" class="mono" style="font-size:12.5px" value="${esc(depName)}" placeholder="deepseek-cluster" spellcheck="false" autocomplete="off"></div>
                 <div class="help${issue ? " err" : ""}" id="ndNameHelp">${issue ? esc(issue) : `Clients send this as <span class="mono">model</span>.`}</div>
               </div>
               <div class="field">
-                <div class="fl"><span>Sharding strategy</span></div>
-                <select class="select" id="ndExoShard">
-                  <option value="auto"${exoSharding === "auto" ? " selected" : ""}>Auto (best preview)</option>
-                  <option value="pipeline"${exoSharding === "pipeline" ? " selected" : ""}>Pipeline sharding</option>
-                  <option value="tensor"${exoSharding === "tensor" ? " selected" : ""}>Tensor sharding</option>
+                <div class="fl"><span>Context length</span></div>
+                <div class="input-group"><input id="ndClCtx" type="number" class="num" min="1024" max="262144" step="1024" value="${esc(clusterCtx)}"><span class="unit">tokens</span></div>
+              </div>
+              <div class="field">
+                <div class="fl"><span>KV cache quantization</span></div>
+                <select class="select" id="ndClKv">
+                  <option value="none"${clusterKvBits === "none" ? " selected" : ""}>FP16 / BF16 (default)</option>
+                  <option value="8"${clusterKvBits === "8" ? " selected" : ""}>8-bit KV cache</option>
+                  <option value="4"${clusterKvBits === "4" ? " selected" : ""}>4-bit KV cache</option>
                 </select>
               </div>
             </div>
@@ -376,7 +469,6 @@ export function mount(root, r) {
         </div>
         <div class="panel fit-panel" id="ndFit"></div>
       </div>`;
-      renderExoProbeBox();
       renderFit();
       return;
     }
@@ -522,6 +614,43 @@ export function mount(root, r) {
     </div>`;
 
     const conflicts = (fit && fit.conflicts) || [];
+    let clusterPlanHtml = "";
+    if (sourceMode === "mlx-cluster") {
+      if (clusterPlanLoading && !clusterPlan) {
+        clusterPlanHtml = `<div class="sec"><div class="loading" style="padding:12px"><span class="spinner"></span>Computing cluster placement…</div></div>`;
+      } else if (clusterPlanErr) {
+        clusterPlanHtml = `<div class="sec"><div class="verdict bad">${icon("alert")}<div><div class="vt">Placement preview failed</div><div class="vd">${esc(clusterPlanErr.message)}</div></div></div></div>`;
+      } else if (clusterPlan) {
+        const perNode = clusterPlan.per_node || clusterPlan.ranks || [];
+        const pooledGb = clusterPlan.pooled_wired_gb != null ? clusterPlan.pooled_wired_gb : clusterPlan.pooled_ram_gb;
+        const warns = (clusterPlan.warnings || []).map(formatPlanWarning).filter(Boolean);
+        const planMode = clusterPlan.mode || clusterPlan.parallelism || clusterParallelism;
+        clusterPlanHtml = `<div class="sec" style="display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="badge accent">${esc(clusterPlan.backend || "jaccl")}</span>
+            <span class="badge plain">${esc(planMode)}</span>
+            ${clusterPlan.split ? `<span class="badge plain mono">${esc(clusterPlan.split)}</span>` : ""}
+            <span class="sp" style="flex:1"></span>
+            <span class="faint num" style="font-size:12px">${pooledGb != null ? `${Number(pooledGb).toFixed(1)} GB pooled` : ""}</span>
+          </div>
+          ${perNode.length ? `<div style="display:flex;flex-direction:column;gap:6px">${perNode.map((pn) => {
+            const splitStr = pn.layers
+              ? (Array.isArray(pn.layers) ? `layers [${pn.layers[0]}..${pn.layers[1]}]` : String(pn.layers))
+              : (pn.layer_start != null && pn.layer_end != null
+                  ? `layers [${pn.layer_start}..${pn.layer_end}]`
+                  : (pn.shard || pn.split || (pn.rank != null ? `rank ${pn.rank}` : "shard")));
+            const wiredGb = pn.wired_gb != null ? pn.wired_gb : (pn.ram_gb != null ? pn.ram_gb : pn.budget_gb);
+            const nodeLabel = pn.name || pn.node_id || pn.id || (pn.rank != null ? `Rank ${pn.rank}` : "Node");
+            return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;padding:6px 8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--line)">
+              <span style="font-weight:500">${esc(nodeLabel)}</span>
+              <span class="mono faint">${esc(splitStr)}${wiredGb != null ? ` · ${Number(wiredGb).toFixed(1)} GB` : ""}${pn.spill_gb ? ` + ${Number(pn.spill_gb).toFixed(1)} GB SSD` : ""}</span>
+            </div>`;
+          }).join("")}</div>` : ""}
+          ${warns.length ? `<div class="verdict"><svg class="i" style="color:var(--warn);margin-top:2px"><use href="#i-alert"/></svg><div><div class="vt">Cluster plan advisory</div><div class="vd">${warns.map((w) => esc(w)).join("<br>")}</div></div></div>` : ""}
+        </div>`;
+      }
+    }
+
     let verdictHtml = "";
     if (fitLoading && !fit) {
       verdictHtml = `<div class="verdict" style="border-color:var(--line);background:var(--surface-2)"><span class="spinner" style="margin-top:2px"></span><div><div class="vt">Checking resources…</div><div class="vd">Estimating GPU and RAM usage for this configuration.</div></div></div>`;
@@ -529,7 +658,7 @@ export function mount(root, r) {
       verdictHtml = `<div class="verdict bad">${icon("alert")}<div><div class="vt">Could not estimate fit</div><div class="vd">${esc(fitErr.message)}</div></div></div>`;
     } else if (fit) {
       const v = curVariant();
-      const mLabel = sourceMode === "mlx" ? (mlxModelRef || "MLX model") : sourceMode === "exo" ? (exoModelRef || "exo model") : (v ? v.model_label : "This deployment");
+      const mLabel = sourceMode === "mlx" ? (mlxModelRef || "MLX model") : sourceMode === "mlx-cluster" ? (clusterModelRef || "Cluster model") : (v ? v.model_label : "This deployment");
       const warnList = (fit.warnings || []).filter(Boolean);
       if (fit.fits && warnList.length) {
         verdictHtml = `<div class="verdict"><svg class="i" style="color:var(--warn);margin-top:2px"><use href="#i-alert"/></svg><div><div class="vt">${fit.unified ? "Unified memory advisory" : "Advisory"}</div><div class="vd">${warnList.map((w) => esc(w)).join("<br>")}</div></div></div>`;
@@ -559,7 +688,8 @@ export function mount(root, r) {
         <button type="button" class="btn secondary block" data-create="create"${disabled ? " disabled" : ""}>Create without starting</button>`;
     }
 
-    const html = `<div class="panel-head"><h3>Resources</h3><span class="sp"></span><span class="faint" style="font-size:12px">${fit && fit.estimate ? "Estimate · " : ""}If started now</span></div>
+    const html = `<div class="panel-head"><h3>${sourceMode === "mlx-cluster" ? "Cluster Plan & Resources" : "Resources"}</h3><span class="sp"></span><span class="faint" style="font-size:12px">${fit && fit.estimate ? "Estimate · " : ""}If started now</span></div>
+      ${clusterPlanHtml}
       <div class="sec">${barsHtml || `<div class="faint">No GPU information available.</div>`}${barsHtml ? legend : ""}</div>
       <div class="sec">${verdictHtml}</div>
       <div class="sec" style="display:flex;flex-direction:column;gap:8px">${btnsHtml}</div>`;
@@ -583,12 +713,16 @@ export function mount(root, r) {
         start: mode !== "create",
         stop_conflicts: mode === "conflicts",
       };
-    } else if (sourceMode === "exo") {
+    } else if (sourceMode === "mlx-cluster") {
+      const nodeIds = [...clusterNodeIds];
       payload = {
         name: depName,
-        model: exoModelRef.trim(),
-        variant: "exo",
-        engine: "exo",
+        model: clusterModelRef.trim(),
+        variant: "mlx-cluster",
+        engine: "mlx-cluster",
+        cluster_nodes: nodeIds.length ? nodeIds : "auto",
+        parallelism: clusterParallelism || "auto",
+        memory_mode: normalizeMemMode(clusterMemMode),
         settings: effectiveSettings(),
         gpus: "auto",
         autostart,
@@ -644,9 +778,9 @@ export function mount(root, r) {
       const nxt = srcBtn.dataset.src;
       if (nxt !== sourceMode) {
         sourceMode = nxt;
-        if (nxt === "mlx" || nxt === "exo") {
+        if (nxt === "mlx" || nxt === "mlx-cluster") {
           engine = nxt;
-          if (!nameDirty) depName = uniqueName(genericSlug(nxt === "mlx" ? (mlxModelRef || "mlx-local") : (exoModelRef || "exo-cluster")), existingNames());
+          if (!nameDirty) depName = uniqueName(genericSlug(nxt === "mlx" ? (mlxModelRef || "mlx-local") : (clusterModelRef || "mlx-cluster")), existingNames());
         } else if (installed.length) {
           if (!selKey) selKey = installed[0].key;
           const v = curVariant();
@@ -666,15 +800,35 @@ export function mount(root, r) {
       runFit();
       return;
     }
-    if (e.target.closest("#ndExoProbeBtn")) { probeExo(); return; }
-    const pickExoM = e.target.closest("[data-pick-exo-model]");
-    if (pickExoM) {
-      exoModelRef = pickExoM.dataset.pickExoModel;
-      if (!nameDirty) depName = uniqueName(genericSlug(exoModelRef), existingNames());
-      const inp = $("#ndExoModel", body); if (inp) inp.value = exoModelRef;
-      const ninp = $("#ndName", body); if (ninp) ninp.value = depName;
-      renderNameState();
-      runFitSoon();
+    const pickClMlx = e.target.closest("[data-pick-cl-mlx]");
+    if (pickClMlx) {
+      clusterModelRef = pickClMlx.dataset.pickClMlx;
+      if (!nameDirty) depName = uniqueName(genericSlug(clusterModelRef), existingNames());
+      render();
+      runFit();
+      return;
+    }
+    const clMemBtn = e.target.closest("[data-cl-mem]");
+    if (clMemBtn) {
+      clusterMemMode = clMemBtn.dataset.clMem;
+      render();
+      runFit();
+      return;
+    }
+    const clParBtn = e.target.closest("[data-cl-par]");
+    if (clParBtn) {
+      clusterParallelism = clParBtn.dataset.clPar;
+      render();
+      runFit();
+      return;
+    }
+    const togNode = e.target.closest("[data-toggle-cl-node]");
+    if (togNode) {
+      const nid = togNode.dataset.toggleClNode;
+      if (clusterNodeIds.has(nid)) clusterNodeIds.delete(nid);
+      else clusterNodeIds.add(nid);
+      render();
+      runFit();
       return;
     }
     const pick = e.target.closest("#pickModels .pick");
@@ -729,16 +883,16 @@ export function mount(root, r) {
     } else if (e.target.id === "ndMlxCtx") {
       mlxCtx = Number(e.target.value) || 32768;
       runFitSoon();
-    } else if (e.target.id === "ndExoUrl") {
-      exoUrl = e.target.value;
-      renderNameState();
-    } else if (e.target.id === "ndExoModel") {
-      exoModelRef = e.target.value;
-      if (!nameDirty && exoModelRef.trim()) {
-        depName = uniqueName(genericSlug(exoModelRef), existingNames());
+    } else if (e.target.id === "ndClModel") {
+      clusterModelRef = e.target.value;
+      if (!nameDirty && clusterModelRef.trim()) {
+        depName = uniqueName(genericSlug(clusterModelRef), existingNames());
         const ninp = $("#ndName", body); if (ninp) ninp.value = depName;
       }
       renderNameState();
+      runFitSoon();
+    } else if (e.target.id === "ndClCtx") {
+      clusterCtx = Number(e.target.value) || 32768;
       runFitSoon();
     }
   });
@@ -753,8 +907,8 @@ export function mount(root, r) {
     } else if (e.target.id === "ndMlxKv") {
       mlxKvBits = e.target.value;
       runFitSoon();
-    } else if (e.target.id === "ndExoShard") {
-      exoSharding = e.target.value;
+    } else if (e.target.id === "ndClKv") {
+      clusterKvBits = e.target.value;
       runFitSoon();
     }
   });
@@ -766,6 +920,6 @@ export function mount(root, r) {
       patchHtml($("#ndBanner", root), serverDownBanner());
       if (models && sch) { renderNameState(); renderFit(); }
     },
-    destroy() { fitSeq++; },
+    destroy() { fitSeq++; clusterPlanSeq++; },
   };
 }

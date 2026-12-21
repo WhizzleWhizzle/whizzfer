@@ -77,8 +77,45 @@ mkdir -p "$RES_DIR"
 echo "==> Copying Whizzfer server & lightweight .venv launcher into $RES_DIR..."
 rm -rf "$RES_DIR/server"
 cp -R "$REPO/server" "$RES_DIR/server"
+rm -f "$RES_DIR/server/serve_exo.py"
 find "$RES_DIR/server" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
 find "$RES_DIR/server" -name "*.pyc" -delete 2>/dev/null || true
+
+if [[ -d "$RES_DIR/server/cluster" && -f "$RES_DIR/server/serve_mlx_cluster.py" ]]; then
+  echo "==> Bundled Whizzfer Cluster modules (server/cluster/ and server/serve_mlx_cluster.py)."
+else
+  echo "==> Note: server/cluster/ or server/serve_mlx_cluster.py not yet present in $RES_DIR/server."
+fi
+
+INFO_PLIST="$APP_DST/Contents/Info.plist"
+if [[ -f "$INFO_PLIST" ]]; then
+  echo "==> Injecting Local Network Privacy, Bonjour, and bundle ID keys into Info.plist..."
+  python3 - "$INFO_PLIST" "$VERSION" <<'PYEOF'
+import plistlib
+import sys
+
+plist_path = sys.argv[1]
+version = sys.argv[2]
+with open(plist_path, "rb") as f:
+    data = plistlib.load(f)
+
+data["CFBundleIdentifier"] = "com.whizzfer.desktop"
+data["CFBundleShortVersionString"] = version
+data["NSLocalNetworkUsageDescription"] = (
+    "Whizzfer discovers and connects to Apple Silicon Macs on your local network "
+    "and Thunderbolt links for distributed MLX inference."
+)
+bonjour = list(data.get("NSBonjourServices") or [])
+if "_whizzfer._tcp" not in bonjour:
+    bonjour.append("_whizzfer._tcp")
+data["NSBonjourServices"] = bonjour
+
+with open(plist_path, "wb") as f:
+    plistlib.dump(data, f, sort_keys=True)
+PYEOF
+else
+  echo "build_desktop_macos.sh: warning: Info.plist not found at $INFO_PLIST" >&2
+fi
 
 cp "$REPO/requirements.txt" "$RES_DIR/requirements.txt"
 if [[ -f "$REPO/requirements-mlx.txt" ]]; then

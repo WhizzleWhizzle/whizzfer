@@ -88,24 +88,227 @@ export interface DeploymentSummary {
   status: DeploymentStatus;
 }
 
-export interface ExoClusterNode {
-  id: string;
-  name: string;
-  chip?: string;
-  memory_mb: number;
-  available_mb: number;
+export interface OverviewClusterSummary {
+  node_count: number;
+  online_count: number;
+  total_ram_gb: number;
+  pooled_wired_gb: number;
+  rdma_ready: boolean;
 }
 
-export interface ExoProbeResp {
-  reachable: boolean;
-  url: string;
-  nodes: ExoClusterNode[];
-  node_count: number;
-  total_memory_mb: number;
-  available_memory_mb: number;
-  instances: any[];
-  models: string[];
-  error?: string | null;
+export interface ClusterHardware {
+  chip?: string;
+  ram_gb?: number;
+  wired_limit_gb?: number;
+  wired_used_gb?: number;
+  ssd_total_gb?: number;
+  ssd_free_gb?: number;
+  cpu_cores?: number;
+  bw_gbps?: number;
+  tb_ports?: string[] | number;
+  rdma_devices?: string[];
+  rdma_ready?: boolean;
+  bridge0_up?: boolean;
+  mlx_version?: string;
+  mlx_lm_version?: string;
+  cluster_rev?: string;
+}
+
+export type ClusterMemoryMode = "peak_ram" | "ssd_spill";
+
+export interface ClusterMeasuredLink {
+  backend?: string;
+  latency_us?: number;
+  latency_ms?: number;
+  bw_gbps?: number;
+  bandwidth_gbps?: number;
+  ts?: number;
+}
+
+export interface ClusterNode {
+  node_id?: string;
+  id?: string;
+  name: string;
+  role: "primary" | "secondary" | string;
+  host: string;
+  port: number;
+  cert_fp?: string;
+  status: "online" | "offline" | "pairing" | string;
+  ram_pct?: number;
+  ssd_pct?: number;
+  cpu_threads?: number;
+  hardware?: ClusterHardware;
+  version?: {
+    cluster_rev?: string;
+    mlx_version?: string;
+    mlx_lm_version?: string;
+  };
+  measured_link?: ClusterMeasuredLink | null;
+}
+
+export interface ClusterPreflightItem {
+  level?: "info" | "warn" | "err" | "error" | string;
+  severity?: string;
+  ok?: boolean;
+  title?: string;
+  name?: string;
+  message?: string;
+  detail?: string;
+  fix_cmd?: string;
+  fix?: string;
+}
+
+export interface ClusterShardNode {
+  node_id?: string;
+  id?: string;
+  name?: string;
+  layers?: [number, number] | string;
+  layer_start?: number;
+  layer_end?: number;
+  tp_rank?: number;
+  split?: string;
+  shard?: string;
+  weight?: number;
+  wired_gb?: number;
+  active_wired_gb?: number;
+  ram_gb?: number;
+  wired_cap_gb?: number;
+  cap_gb?: number;
+  budget_gb?: number;
+  spill_gb?: number;
+}
+
+export interface ClusterActiveShard {
+  deployment?: string;
+  name?: string;
+  model?: string;
+  parallelism?: string;
+  mode?: string;
+  backend?: string;
+  memory_mode?: ClusterMemoryMode | string;
+  per_node?: ClusterShardNode[];
+  nodes?: ClusterShardNode[];
+  ranks?: ClusterShardNode[];
+}
+
+export interface ClusterKvNode {
+  node_id?: string;
+  id?: string;
+  name?: string;
+  used_gb?: number;
+  used_bytes?: number;
+  cap_gb?: number;
+  budget_gb?: number;
+  sessions?: number;
+  path?: string;
+}
+
+export interface ClusterKvParking {
+  total_used_gb?: number;
+  total_bytes?: number;
+  nodes?: ClusterKvNode[] | Record<string, ClusterKvNode>;
+  per_node?: ClusterKvNode[] | Record<string, ClusterKvNode>;
+}
+
+export interface ClusterBenchmarkLink {
+  src?: string;
+  dst?: string;
+  backend?: string;
+  latency_us?: number;
+  bw_gbps?: number;
+}
+
+export interface ClusterResp {
+  enabled: boolean;
+  control_port: number;
+  worker_port?: number;
+  version?:
+    | string
+    | {
+        cluster_rev?: string;
+        mlx_version?: string;
+        mlx_lm_version?: string;
+        whizzfer_version?: string;
+      };
+  nodes: ClusterNode[];
+  preflight?:
+    | ClusterPreflightItem[]
+    | { items?: ClusterPreflightItem[]; checks?: ClusterPreflightItem[]; warnings?: (ClusterPreflightItem | string)[] };
+  active_shards?: ClusterActiveShard[];
+  kv_parking?: ClusterKvParking;
+  last_benchmark?: {
+    ts?: number;
+    links?: ClusterBenchmarkLink[];
+  } | null;
+}
+
+export interface ClusterPairTokenResp {
+  ok: boolean;
+  token: string;
+  expires_at?: number;
+  primary_url?: string;
+  install_cmd?: string;
+  install_command?: string;
+  join_cmd?: string;
+  join_command?: string;
+}
+
+export interface ClusterPlanWarningObj {
+  level?: "info" | "warn" | "err" | "error" | string;
+  title?: string;
+  message?: string;
+  detail?: string;
+}
+
+export type ClusterPlanWarning = string | ClusterPlanWarningObj;
+
+export interface ClusterPlanNode {
+  node_id?: string;
+  id?: string;
+  name?: string;
+  rank?: number;
+  host?: string;
+  layers?: [number, number] | string;
+  layer_start?: number;
+  layer_end?: number;
+  shard?: string;
+  split?: string;
+  wired_gb?: number;
+  ram_gb?: number;
+  budget_gb?: number;
+  spill_gb?: number;
+}
+
+export interface ClusterPlanResp {
+  ok?: boolean;
+  backend?: string;
+  mode?: string;
+  parallelism?: string;
+  split?: string;
+  pooled_wired_gb?: number;
+  pooled_ram_gb?: number;
+  warnings?: ClusterPlanWarning[];
+  per_node?: ClusterPlanNode[];
+  ranks?: ClusterPlanNode[];
+}
+
+export interface BonjourPeer {
+  name: string;
+  type?: string;
+  domain?: string;
+  host?: string;
+  port?: number;
+  interfaces?: { name: string; type: string }[];
+  txt?: Record<string, string>;
+}
+
+export interface BonjourPollResp {
+  ok: boolean;
+  supported?: boolean;
+  running?: boolean;
+  denied?: boolean;
+  peers?: BonjourPeer[];
+  error?: string;
 }
 
 export interface FitResp {
@@ -115,7 +318,6 @@ export interface FitResp {
   unified?: boolean;
   wired_budget_mb?: number;
   warnings?: string[];
-  exo_cluster?: ExoProbeResp;
   need: {
     gpus: PlacementGpu[];
     vram_mb: number;
@@ -205,6 +407,7 @@ export interface OverviewResp {
   totals: OverviewTotals;
   /** Absent on older servers. */
   request_stats?: RequestStats;
+  cluster?: OverviewClusterSummary;
   tests_running: boolean;
 }
 
@@ -623,6 +826,9 @@ export class ApiClient {
     settings?: Record<string, any>;
     preset?: string | null;
     gpus?: string | number[];
+    cluster_nodes?: string[] | "auto";
+    parallelism?: string;
+    memory_mode?: ClusterMemoryMode | string;
     exclude?: string;
   }) {
     return this.req<FitResp>("POST", "/api/fit", body);
@@ -662,8 +868,83 @@ export class ApiClient {
     return this.req<{ ok: boolean }>("DELETE", `/api/models/mlx/${encodeURIComponent(key)}`);
   }
 
-  probeExo(url?: string) {
-    return this.req<ExoProbeResp>("POST", "/api/exo/probe", url ? { url } : {});
+  // ---- Whizzfer Cluster
+  getCluster() {
+    return this.req<ClusterResp>("GET", "/api/cluster");
+  }
+
+  createClusterPairToken() {
+    return this.req<ClusterPairTokenResp>("POST", "/api/cluster/pair/token", {});
+  }
+
+  pairClusterManual(body: { host: string; port: number; token: string }) {
+    return this.req<{ ok: boolean; node: ClusterNode }>("POST", "/api/cluster/pair/manual", body);
+  }
+
+  updateClusterNode(
+    nodeId: string,
+    body: { role?: string; ram_pct?: number; ssd_pct?: number; cpu_threads?: number; name?: string },
+  ) {
+    return this.req<{ ok: boolean; node: ClusterNode }>(
+      "POST",
+      `/api/cluster/nodes/${encodeURIComponent(nodeId)}`,
+      body,
+    );
+  }
+
+  deleteClusterNode(nodeId: string) {
+    return this.req<{ ok: boolean }>("DELETE", `/api/cluster/nodes/${encodeURIComponent(nodeId)}`);
+  }
+
+  probeClusterNode(nodeId: string) {
+    return this.req<{ ok: boolean; node: ClusterNode }>(
+      "POST",
+      `/api/cluster/nodes/${encodeURIComponent(nodeId)}/probe`,
+      {},
+    );
+  }
+
+  updateClusterNodeWorker(nodeId: string) {
+    return this.req<{ ok: boolean; status: string }>(
+      "POST",
+      `/api/cluster/nodes/${encodeURIComponent(nodeId)}/update`,
+      {},
+    );
+  }
+
+  runClusterBenchmark(nodeIds?: string[]) {
+    return this.req<{ ok: boolean; links: ClusterBenchmarkLink[]; ts: number }>(
+      "POST",
+      "/api/cluster/benchmark",
+      nodeIds && nodeIds.length > 0 ? { node_ids: nodeIds } : {},
+    );
+  }
+
+  planCluster(body: {
+    model_ref: string;
+    model?: string;
+    memory_mode: ClusterMemoryMode | string;
+    parallelism: string;
+    node_ids?: string[];
+    cluster_nodes?: string[] | "auto";
+  }) {
+    return this.req<ClusterPlanResp>("POST", "/api/cluster/plan", body);
+  }
+
+  clusterTuningPlistUrl(ramMb: number, disableBridge0 = true): string {
+    return `${this.baseUrl}/api/cluster/tuning.plist?ram_mb=${encodeURIComponent(String(ramMb))}&disable_bridge0=${disableBridge0 ? "1" : "0"}`;
+  }
+
+  async getClusterTuningPlist(ramMb: number, disableBridge0 = true): Promise<string> {
+    const r = await fetch(this.clusterTuningPlistUrl(ramMb, disableBridge0), {
+      method: "GET",
+      headers: this.headers(false),
+    });
+    const txt = await r.text();
+    if (!r.ok) {
+      throw new ApiError(txt || `HTTP ${r.status}`, r.status);
+    }
+    return txt;
   }
 
   addModelsFolder(dir: string) {

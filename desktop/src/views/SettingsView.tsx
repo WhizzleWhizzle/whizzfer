@@ -521,6 +521,24 @@ export function SettingsView(props: {
                       </Text>
                     </View>
 
+                    <View
+                      style={{
+                        padding: 12,
+                        borderRadius: RADIUS.md,
+                        backgroundColor: P()["surface-2"],
+                        borderWidth: 1,
+                        borderColor: P().line,
+                        gap: 4,
+                      }}
+                    >
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg }}>
+                        Whizzfer Cluster (Apple Silicon)
+                      </Text>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                        Manage Thunderbolt 5 RDMA, Bonjour peer discovery, pairing tokens, and per-node wired RAM limits from the Cluster tab.
+                      </Text>
+                    </View>
+
                     <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
                       <Btn label="Save network settings" variant="primary" onPress={saveNetwork} />
                     </View>

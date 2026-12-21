@@ -329,12 +329,12 @@ export function ModelsView(props: {
                   MLX &amp; Hugging Face Models
                 </Text>
                 <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
-                  Download any Hugging Face MLX repo, scan a folder, or deploy directly with Local MLX or exo.
+                  Download any Hugging Face MLX repo, scan a folder, or deploy directly with Local MLX or Whizzfer Cluster.
                 </Text>
               </View>
               <View style={{ flexDirection: "row", gap: 6 }}>
                 <Btn label="New MLX" variant="ghost" compact={true} onPress={() => props.onDeployVariant("mlx:")} />
-                <Btn label="New exo" variant="ghost" compact={true} onPress={() => props.onDeployVariant("exo:")} />
+                <Btn label="New Cluster" variant="ghost" compact={true} onPress={() => props.onDeployVariant("mlx-cluster:")} />
               </View>
             </View>
             <View style={{ padding: 12, gap: 10 }}>
@@ -415,7 +415,7 @@ export function ModelsView(props: {
                               >
                                 <View style={{ flexDirection: "row", gap: 6 }}>
                                   <Btn label="Deploy MLX" variant="primary" compact={true} onPress={() => props.onDeployVariant(`mlx:${refStr()}`)} />
-                                  <Btn label="exo" variant="secondary" compact={true} onPress={() => props.onDeployVariant(`exo:${m().repo_id || m().name}`)} />
+                                  <Btn label="Cluster" variant="secondary" compact={true} onPress={() => props.onDeployVariant(`mlx-cluster:${refStr()}`)} />
                                   <Btn label="×" variant="ghost" compact={true} onPress={() => removeMlxModel(m().key)} />
                                 </View>
                               </If>
