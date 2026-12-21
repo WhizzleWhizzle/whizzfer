@@ -136,11 +136,103 @@ def _hf_resolve_url(repo, rel_path):
     return f"{HF_BASE}/{repo}/resolve/main/{q}"
 
 
-def _hf_tree(repo, token=None):
-    url = f"{HF_BASE}/api/models/{repo}/tree/main"
+def _hf_tree(repo, token=None, recursive=False):
+    url = f"{HF_BASE}/api/models/{repo}/tree/main" + ("?recursive=true" if recursive else "")
     req = urllib.request.Request(url, headers=_hf_headers(token))
     with _OPENER.open(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+_MLX_KEEP_EXTS = (".safetensors", ".json", ".jinja", ".model", ".tiktoken", ".txt", ".py", ".npz")
+_MLX_SKIP_NAMES = {".gitattributes", "readme.md", "license", "license.txt", "notice"}
+
+
+def validate_hf_repo_id(repo_id):
+    """Validate an 'owner/repo' Hugging Face repository ID."""
+    r = str(repo_id or "").strip().strip("/")
+    parts = r.split("/")
+    if len(parts) != 2 or not all(parts) or any(p in (".", "..") or "\\" in p or " " in p for p in parts):
+        raise ValueError(f"invalid Hugging Face repo ID {repo_id!r} (expected 'owner/repo')")
+    return r
+
+
+def resolve_generic_mlx_manifest(repo_id, token=None):
+    """Build a resumable download manifest for any Hugging Face MLX model repository."""
+    repo = validate_hf_repo_id(repo_id)
+    tree = _hf_tree(repo, token=token, recursive=True)
+    out = []
+    for entry in tree:
+        if entry.get("type") != "file":
+            continue
+        p = entry.get("path", "")
+        if not p or p.startswith(".") or "/." in p or ".." in p.split("/"):
+            continue
+        base = os.path.basename(p).lower()
+        if base in _MLX_SKIP_NAMES or base.endswith((".md", ".png", ".jpg", ".jpeg", ".webp", ".gif")):
+            continue
+        if not base.endswith(_MLX_KEEP_EXTS):
+            continue
+        sz = int((entry.get("lfs") or {}).get("size") or entry.get("size") or 0)
+        out.append({"repo": repo, "path": p, "rel_dest": p, "role": "mlx", "size": sz})
+    if not out or not any(x["path"].endswith(".safetensors") for x in out):
+        raise RuntimeError(f"No safetensors model weights found in {repo}")
+    out.sort(key=lambda x: (x["path"].endswith(".safetensors"), x["path"]))
+    return out
+
+
+def inspect_mlx_dir(path, repo_id=None):
+    """Inspect a local directory to extract MLX model metadata, or None if not a safetensors model dir."""
+    d = os.path.abspath(os.path.expanduser(str(path or "")))
+    if not os.path.isdir(d):
+        return None
+    try:
+        files = os.listdir(d)
+    except OSError:
+        return None
+    fs = set(files)
+    if "config.json" not in fs:
+        return None
+    shards = [f for f in files if f.endswith(".safetensors")]
+    if not shards and "model.safetensors.index.json" not in fs:
+        return None
+    cobj = {}
+    try:
+        with open(os.path.join(d, "config.json"), "r", encoding="utf-8") as cf:
+            cobj = json.load(cf)
+    except Exception:
+        pass
+    quant = cobj.get("quantization") if isinstance(cobj.get("quantization"), dict) else {}
+    bits = quant.get("bits")
+    if bits is None and isinstance(cobj.get("quantization_config"), dict):
+        bits = cobj["quantization_config"].get("bits")
+    is_vlm = bool(
+        isinstance(cobj.get("vision_config"), dict)
+        or isinstance(cobj.get("visual"), dict)
+        or "preprocessor_config.json" in fs
+        or "video_preprocessor_config.json" in fs
+    )
+    has_tok = any(f in fs for f in ("tokenizer.json", "tokenizer.model", "tokenizer_config.json", "tekken.json"))
+    total_bytes = 0
+    for f in shards:
+        try:
+            total_bytes += os.path.getsize(os.path.join(d, f))
+        except OSError:
+            pass
+    name = os.path.basename(d.rstrip("\\/"))
+    return {
+        "id": repo_id or name,
+        "repo_id": repo_id or "",
+        "name": name,
+        "path": d,
+        "model_type": str(cobj.get("model_type") or ""),
+        "bits": bits,
+        "is_vlm": is_vlm,
+        "has_tokenizer": has_tok,
+        "shards": len(shards),
+        "size_bytes": total_bytes,
+        "size_mb": round(total_bytes / (1024 * 1024), 1),
+        "engines": ["mlx", "exo"],
+    }
 
 
 def _probe_size(repo, rel_path, token=None, fallback=0):
@@ -239,6 +331,7 @@ def scan_folder(root, max_depth=4):
     m5_dirs = []
     mg_dirs = []
     mg_draft_dirs = []
+    mlx_dirs = []
     ggufs = []
     tokenizers = []
     base_depth = root.rstrip("\\/").count(os.sep)
@@ -272,6 +365,14 @@ def scan_folder(root, max_depth=4):
                 archs = []
             if any("DFlash2" in str(a) for a in archs):
                 mg_draft_dirs.append({"path": d, "size_mb": round(os.path.getsize(os.path.join(d, "model.safetensors")) / (1024 * 1024), 1)})
+        if "config.json" in fs and any(f.endswith(".safetensors") for f in files):
+            is_cuda_only = any(md["path"] == d for md in m5_dirs) or any(md["path"] == d for md in mg_draft_dirs)
+            info = inspect_mlx_dir(d)
+            if info and (not is_cuda_only or info.get("bits") is not None or "mlx" in os.path.basename(d).lower()):
+                # Include MLX-quantized variants even if model_type is muse_glimmer; skip raw CUDA NVFP4 if no MLX bits
+                is_mg_nvfp4 = any(md["path"] == d for md in mg_dirs) and info.get("bits") is None and "mlx" not in os.path.basename(d).lower()
+                if not is_mg_nvfp4:
+                    mlx_dirs.append(info)
         if "tokenizer.json" in fs:
             has_tpl = "chat_template.jinja" in fs
             tokenizers.append({"path": d, "template": has_tpl})
@@ -301,6 +402,7 @@ def scan_folder(root, max_depth=4):
         "mg_dirs": mg_dirs,
         "mg_model": mg_dirs[0]["path"] if mg_dirs else "",
         "mg_draft": mg_draft_dirs[0]["path"] if mg_draft_dirs else "",
+        "mlx_dirs": mlx_dirs[:100],
         "gguf": ggufs[:200],
         "tokenizers": tokenizers[:50],
     }

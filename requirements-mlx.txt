@@ -1,0 +1,9 @@
+# Optional Apple Silicon MLX backend dependencies (macOS arm64)
+# Install into .venv alongside requirements.txt:
+#   uv pip install -r requirements.txt -r requirements-mlx.txt
+mlx>=0.22
+mlx-lm>=0.22
+mlx-vlm>=0.1.20
+huggingface-hub>=0.27
+transformers>=4.48
+safetensors>=0.4

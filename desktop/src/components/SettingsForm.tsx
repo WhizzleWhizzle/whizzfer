@@ -23,13 +23,16 @@ const GROUP_DESC: Record<string, string> = {
   context: "How much a conversation can hold, and what it costs.",
   drafting: "Speculative decoding with the model's own MTP head. Output text stays identical; only speed changes.",
   m5: "Settings of the Mistral 5 engine.",
+  mg: "Settings of the Muse Glimmer 1.5 engine (NVFP4 + DFlash-2).",
+  mlx: "Apple Silicon local MLX engine (mlx-lm / mlx-vlm, prompt caching, speculative draft models).",
+  exo: "Distributed MLX cluster adapter connecting to a running exo node.",
   server: "Defaults used when a request does not set them.",
 };
 
 export function settingsForEngine(schema: SchemaResp, engine: string): SettingDef[] {
   const groups =
     schema.engine_groups?.[engine] ??
-    schema.groups.map((g) => g[0]).filter((g) => g !== "m5" || engine === "m5");
+    schema.groups.map((g) => g[0]).filter((g) => !["m5", "mg", "mlx", "exo"].includes(g) || g === engine);
   return schema.settings.filter(
     (s) =>
       s.group !== "files" &&

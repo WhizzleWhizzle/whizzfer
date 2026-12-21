@@ -8,13 +8,16 @@ const GROUP_DESC = {
   drafting: "Speculative decoding with the model's own MTP head. Every setting gives the same text. Only the speed changes.",
   m5: "Settings of the Mistral 5 engine.",
   mg: "Settings of the Muse Glimmer 1.5 engine (NVFP4 + DFlash-2).",
+  mlx: "Apple Silicon local MLX engine (mlx-lm / mlx-vlm, prompt caching, speculative draft models).",
+  exo: "Distributed MLX cluster adapter connecting to a running exo node.",
   server: "Defaults used when a request does not set them.",
 };
 const GROUP_TITLE = { server: "Request defaults", context: "Context and memory" };
 const ADV_GROUPS = new Set(["gpus", "moe", "kernels"]);
 
 export function settingsFor(schema, engine) {
-  const groups = (schema.engine_groups && schema.engine_groups[engine]) || schema.groups.map((g) => g[0]).filter((g) => g !== "m5" || engine === "m5");
+  const groups = (schema.engine_groups && schema.engine_groups[engine])
+    || schema.groups.map((g) => g[0]).filter((g) => !["m5", "mg", "mlx", "exo"].includes(g) || g === engine);
   return schema.settings.filter((s) => s.group !== "files" && groups.includes(s.group) && (!s.engines || s.engines.includes(engine)) && !WORKSPACE_KEYS.has(s.key) && !(s.group === "server" && s.kind === "path"));
 }
 

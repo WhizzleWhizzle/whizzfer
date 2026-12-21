@@ -5,7 +5,13 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PATH = os.path.join(HERE, "catalog.json")
-SCRIPTS = {"qwen4": "serve.py", "m5": "serve_m5.py", "mg": "serve_mg.py"}  # engine registry (llamacpp: reserved, not implemented)
+SCRIPTS = {
+    "qwen4": "serve.py",
+    "m5": "serve_m5.py",
+    "mg": "serve_mg.py",
+    "mlx": "serve_mlx.py",
+    "exo": "serve_exo.py",
+}  # engine registry (llamacpp: reserved, not implemented)
 
 _cache = {"mtime": None, "data": None}
 
@@ -26,6 +32,16 @@ def engines():
 
 def engine(eid):
     return engines().get(eid)
+
+
+def is_generic_engine(eid):
+    e = engine(eid) or {}
+    return bool(e.get("generic"))
+
+
+def is_python_engine(eid):
+    e = engine(eid) or {}
+    return bool(e.get("python_native"))
 
 
 def models():
@@ -107,10 +123,46 @@ def check_install(entry, paths, abspath=lambda p: p):
     return probs
 
 
+def _dir_weights_mb(path):
+    """Total size (MiB) of .safetensors files in a local model folder, or 0 if not local."""
+    if not path:
+        return 0.0
+    p = os.path.abspath(os.path.expanduser(str(path)))
+    if not os.path.isdir(p):
+        return 0.0
+    tot = 0
+    try:
+        for fn in os.listdir(p):
+            if fn.endswith(".safetensors"):
+                try:
+                    tot += os.path.getsize(os.path.join(p, fn))
+                except OSError:
+                    pass
+    except OSError:
+        return 0.0
+    return tot / (1024 * 1024)
+
+
 def estimate(v, eid, values, with_addons=()):
     """memory need of a variant at the given resolved settings: {main_mb, second_mb, ram_mb, ctx, gpus}"""
-    mem = v["memory"]
     ctx = int(values.get(ctx_key(eid)) or 0)
+    if eid == "mlx":
+        w_mb = _dir_weights_mb(values.get("mlx_model"))
+        draft_mb = _dir_weights_mb(values.get("mlx_draft_model"))
+        # Estimate KV cache (~64 KB/tok fp16, scaled by kv_bits); cap with mlx_max_kv_size if set
+        kv_bits = str(values.get("mlx_kv_bits") or "none").lower()
+        per_tok = 16384 if kv_bits == "4" else (32768 if kv_bits == "8" else 65536)
+        eff_ctx = int(values.get("mlx_max_kv_size") or 0) or ctx or 8192
+        kv_mb = (per_tok * min(eff_ctx, ctx or eff_ctx)) / 2 ** 20
+        # Add ~10% runtime overhead when local weights are known; else 0 (unknown remote HF repo size)
+        main = (w_mb + draft_mb) * 1.1 + kv_mb + (512 if w_mb > 0 else 0)
+        return {"main_mb": round(main), "second_mb": 0, "ram_mb": 0, "ctx": ctx or 32768,
+                "gpus": 1, "kv_mb": round(kv_mb), "weights_mb": round(w_mb + draft_mb),
+                "weights_known": w_mb > 0}
+    if eid == "exo":
+        return {"main_mb": 0, "second_mb": 0, "ram_mb": 0, "ctx": ctx or 32768,
+                "gpus": 0, "kv_mb": 0, "weights_mb": 0, "weights_known": False}
+    mem = v["memory"]
     per_tok = mem.get("kv_bytes_per_token", 0)
     fixed = mem.get("kv_fixed_bytes", 0)
     if eid == "qwen4":  # int8 cache / fp16 pooled keys / no MTP head (settings.py help texts)

@@ -30,6 +30,10 @@ WORDS = ("the model reads the prompt once and then writes one token at a time wh
          "single word of it memory on both cards holds the weights and the cache of this conversation which is why "
          "a longer context needs more room here is a short answer with a few details and an example").split()
 M5_LIVE = ["m5_max_drafts", "m5_draft_thresh", "m5_draft_joint", "m5_draft1_thresh", "m5_effort"]
+MG_LIVE = ["mg_max_drafts", "mg_effort", "mg_temperature", "mg_top_p", "mg_top_k"]
+MLX_LIVE = ["mlx_num_draft_tokens", "mlx_kv_bits", "mlx_kv_group_size", "mlx_max_kv_size",
+            "mlx_temp", "mlx_top_p", "mlx_top_k", "mlx_min_p", "mlx_repeat_penalty"]
+EXO_LIVE = ["exo_temp", "exo_top_p"]
 QWEN_LIVE = ["drafts", "p_draft", "p_verify"]
 
 
@@ -54,7 +58,8 @@ def canon(m):
 class Fake:
     def __init__(self, v, engine, model_id):
         self.v, self.engine, self.model_id = dict(v), engine, model_id
-        self.ctx = int(v["m5_ctx"] if engine == "m5" else v["mg_ctx"] if engine == "mg" else v["ctx"])
+        ctx_map = {"m5": "m5_ctx", "mg": "mg_ctx", "mlx": "mlx_ctx", "exo": "exo_ctx"}
+        self.ctx = int(v.get(ctx_map.get(engine, "ctx"), 32768))
         self.lock = threading.Lock()       # one request at a time, like the real engines
         self.state_lock = threading.Lock()
         self.sessions = []                 # [{id, msgs, n_tokens, requests, last_active, decode_tps, prefill_tps, preview}]
@@ -72,6 +77,10 @@ class Fake:
             return {3: "confidence", 1: "draft1", 2: "draft2", 0: "off"}.get(int(self.v["m5_max_drafts"]), "custom")
         if self.engine == "mg":
             return "dflash2" if int(self.v.get("mg_max_drafts", 15)) > 0 else "off"
+        if self.engine == "mlx":
+            return "spec" if (self.v.get("mlx_draft_model") and int(self.v.get("mlx_num_draft_tokens", 0)) > 0) else "plain"
+        if self.engine == "exo":
+            return "exo"
         return cfg.mode_of(self.v)
 
     def drafts(self):
@@ -79,6 +88,10 @@ class Fake:
             return int(self.v["m5_max_drafts"])
         if self.engine == "mg":
             return int(self.v.get("mg_max_drafts", 15))
+        if self.engine == "mlx":
+            return int(self.v.get("mlx_num_draft_tokens", 0)) if self.v.get("mlx_draft_model") else 0
+        if self.engine == "exo":
+            return 0
         return int(self.v["drafts"])
 
     def match(self, msgs):
@@ -137,6 +150,20 @@ class Fake:
             return dict(base, engine="ready", model=self.model_id, backend="m5", mtp=True, totals=dict(self.totals),
                         p_draft=self.v["m5_draft_thresh"], p_verify=self.v["m5_draft_joint"],
                         m5_draft1_thresh=self.v["m5_draft1_thresh"], m5_effort=self.v["m5_effort"])
+        if self.engine == "mlx":
+            has_draft = bool(self.v.get("mlx_draft_model"))
+            return dict(base, engine="ready", model=self.model_id, backend="mlx", mtp=has_draft,
+                        can_switch=has_draft, totals=dict(self.totals),
+                        engine_features={"mlx": True, "vision": True, "draft_model": has_draft,
+                                         "responses_api": True, "kv_cache": True})
+        if self.engine == "exo":
+            return dict(base, engine="ready", model=self.model_id, backend="exo", mtp=False,
+                        can_switch=False, totals=dict(self.totals),
+                        engine_features={"exo": True, "distributed": True, "responses_api": True},
+                        exo_cluster={"url": self.v.get("exo_url", "http://127.0.0.1:52415"), "reachable": True,
+                                     "nodes": [{"id": "fake-node-0", "name": "Fake Mac Node", "memory_mb": 24576}],
+                                     "node_count": 1, "total_memory_mb": 24576, "available_memory_mb": 18432,
+                                     "instance_id": "fake-inst-1", "sharding": self.v.get("exo_sharding", "auto")})
         return dict(base, loaded=True, p_draft=self.v["p_draft"], p_verify=self.v["p_verify"], mtp=self.v["mtp"],
                     can_switch=self.v["mtp"], checkpoints=0,
                     modes={k: m["label"] for k, m in cfg.DRAFT_MODES.items()},
@@ -194,7 +221,8 @@ def make_handler(fk, port, hosts):
             if p == "/api/status":
                 return self._json(200, fk.status())
             if p == "/api/settings":
-                return self._json(200, {"values": fk.v, "live": M5_LIVE if fk.engine == "m5" else QWEN_LIVE,
+                live_map = {"m5": M5_LIVE, "mg": MG_LIVE, "mlx": MLX_LIVE, "exo": EXO_LIVE}
+                return self._json(200, {"values": fk.v, "live": live_map.get(fk.engine, QWEN_LIVE),
                                         "mode": fk.mode()})
             if p == "/api/stats":
                 return self._json(200, fk.stats())
@@ -244,7 +272,8 @@ def make_handler(fk, port, hosts):
                     else:
                         fk.v.update(drafts=m["drafts"], p_draft=m["p_draft"], p_verify=m["p_verify"])
                 else:
-                    live = M5_LIVE if fk.engine == "m5" else QWEN_LIVE
+                    live_map = {"m5": M5_LIVE, "mg": MG_LIVE, "mlx": MLX_LIVE, "exo": EXO_LIVE}
+                    live = live_map.get(fk.engine, QWEN_LIVE)
                     extra = [k for k in body if k not in live]
                     if extra:
                         return self._err(400, f"not changeable while running: {', '.join(extra)} (reload the engine)")
@@ -423,7 +452,7 @@ def main():
     ap.add_argument("--settings-file", default=None)
     ap.add_argument("--config", default=None)
     ap.add_argument("--model-id", default=None)
-    ap.add_argument("--engine", default=None, choices=["qwen4", "m5", "mg"])
+    ap.add_argument("--engine", default=None, choices=["qwen4", "m5", "mg", "mlx", "exo"])
     a = ap.parse_args()
     over = {}
     if a.settings_file:

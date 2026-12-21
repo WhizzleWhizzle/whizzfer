@@ -7,6 +7,10 @@
            "legacy_model_id": "mistral5-nano"},
     "mg": {"label": "Whizzfer Muse Glimmer 1.5", "script": "serve_mg.py", "available": true, "ctx_key": "mg_ctx",
            "legacy_model_id": "muse-glimmer-1.5-30b"},
+    "mlx": {"label": "Whizzfer MLX (Apple Silicon)", "script": "serve_mlx.py", "available": true, "ctx_key": "mlx_ctx",
+            "legacy_model_id": "mlx-custom", "python_native": true, "generic": true},
+    "exo": {"label": "exo Cluster (Distributed MLX)", "script": "serve_exo.py", "available": true, "ctx_key": "exo_ctx",
+            "legacy_model_id": "exo-custom", "python_native": true, "generic": true},
     "llamacpp": {"label": "llama.cpp", "script": null, "available": false, "ctx_key": "ctx",
                  "reason": "Not built yet: reserved for generic GGUF models."}
   },

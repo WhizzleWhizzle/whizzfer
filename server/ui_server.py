@@ -27,6 +27,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -51,6 +53,7 @@ VERSION = "1.2"
 # GPU processes that are always there and do not matter
 QUIET = re.compile(r"steam\.exe|EpicGamesLauncher|EOSOverlayRenderer|dwm\.exe|explorer\.exe", re.I)
 WIN = os.name == "nt"
+MAC = sys.platform == "darwin"
 NO_WIN = subprocess.CREATE_NO_WINDOW if WIN else 0
 FAKE = os.environ.get("WHIZZFER_FAKE_ENGINES", "").strip().lower() in ("1", "true", "yes", "on")
 FAKE_SCRIPT = os.path.join(HERE, "dev", "fake_engine.py")
@@ -84,7 +87,19 @@ def kill_tree(pid):
         subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, creationflags=NO_WIN)
     else:
         try:
-            os.killpg(os.getpgid(pid), 9)
+            pgid = os.getpgid(pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except OSError:
+                return
+            time.sleep(0.1)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
         except OSError:
             pass
 
@@ -138,6 +153,22 @@ if WIN:
 def proc_tree(root):
     if not root:
         return set()
+    if MAC:
+        parent = {}
+        try:
+            out = subprocess.run(["ps", "-eo", "pid=,ppid="], capture_output=True, text=True, timeout=2).stdout
+            for ln in out.splitlines():
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                    parent[int(parts[0])] = int(parts[1])
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return {root}
+        tree, grew = {root}, True
+        while grew:
+            add = {c for c, p in parent.items() if p in tree and c not in tree}
+            tree |= add
+            grew = bool(add)
+        return tree
     if not WIN:
         parent = {}
         try:
@@ -183,6 +214,14 @@ def proc_tree(root):
 def procs_ram_mb(pids):
     if not pids:
         return None
+    if MAC:
+        try:
+            pid_list = ",".join(str(int(p)) for p in pids)
+            out = subprocess.run(["ps", "-o", "rss=", "-p", pid_list], capture_output=True, text=True, timeout=2).stdout
+            vals = [int(ln.strip()) for ln in out.splitlines() if ln.strip().isdigit()]
+            return (sum(vals) / 1024.0) if vals else None
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
     if not WIN:
         total_kb = 0
         any_ok = False
@@ -212,11 +251,90 @@ def procs_ram_mb(pids):
     return total / 2 ** 20
 
 
+_mac_hw_cache = {}
+
+
+def _mac_sysctl(key, default=""):
+    try:
+        r = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=2)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return default
+
+
+def _mac_chip_name():
+    if "chip" not in _mac_hw_cache:
+        name = _mac_sysctl("machdep.cpu.brand_string", "") or platform.processor() or "Apple Silicon"
+        _mac_hw_cache["chip"] = name
+    return _mac_hw_cache["chip"]
+
+
+def _mac_total_mem_mb():
+    if "mem_mb" not in _mac_hw_cache:
+        raw = _mac_sysctl("hw.memsize", "")
+        _mac_hw_cache["mem_mb"] = (int(raw) / (1024.0 * 1024.0)) if raw.isdigit() else 0.0
+    return _mac_hw_cache["mem_mb"]
+
+
+def _mac_wired_limit_mb(total_mb=None):
+    tot = total_mb if total_mb is not None else _mac_total_mem_mb()
+    raw = _mac_sysctl("iogpu.wired_limit_mb", "0")
+    lim = int(raw) if raw.isdigit() else 0
+    if lim > 0:
+        return float(lim), lim
+    # macOS default GPU wired memory limit on Apple Silicon is ~75% of unified RAM
+    return round(tot * 0.75, 1), 0
+
+
+def _mac_vm_stat_mb():
+    """Return (total_mb, free_mb, wired_mb, active_mb) on macOS via sysctl + vm_stat."""
+    tot = _mac_total_mem_mb()
+    if tot <= 0:
+        return None
+    try:
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2).stdout
+        m_ps = re.search(r"page size of (\d+) bytes", out)
+        page_sz = int(m_ps.group(1)) if m_ps else 16384
+        pages = {}
+        for ln in out.splitlines():
+            if ":" not in ln:
+                continue
+            k, v = ln.split(":", 1)
+            num = v.strip().rstrip(".")
+            if num.isdigit():
+                pages[k.strip().lower()] = int(num)
+        free_pages = (
+            pages.get("pages free", 0)
+            + pages.get("pages inactive", 0)
+            + pages.get("pages speculative", 0)
+            + pages.get("pages purgeable", 0)
+        )
+        wired_pages = pages.get("pages wired down", 0)
+        active_pages = pages.get("pages active", 0)
+        free_mb = min(tot, (free_pages * page_sz) / (1024.0 * 1024.0))
+        wired_mb = (wired_pages * page_sz) / (1024.0 * 1024.0)
+        active_mb = (active_pages * page_sz) / (1024.0 * 1024.0)
+        return tot, free_mb, wired_mb, active_mb
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return tot, tot * 0.5, tot * 0.15, tot * 0.25
+
+
 def system_ram():
     fake_ram = os.environ.get("WHIZZFER_FAKE_RAM_MB", "").strip()
     if FAKE and fake_ram.isdigit():
         tot = float(fake_ram)
         return {"total_mb": tot, "free_mb": tot * 0.72}
+    if MAC:
+        st = _mac_vm_stat_mb()
+        if st is None:
+            return None
+        tot, free, _, _ = st
+        if FAKE and os.environ.get("WHIZZFER_FAKE_GPUS"):
+            tot = max(tot, 131072.0)
+            free = max(free, 110000.0)
+        return {"total_mb": round(tot, 1), "free_mb": round(free, 1), "used_mb": round(max(0.0, tot - free), 1)}
     if not WIN:
         try:
             info = {}
@@ -292,6 +410,28 @@ def gpus(engine_pids=(), max_age=1.5):
         if now - _gpu_cache["t"] < max_age and _gpu_cache["pids"] == pids_key:
             return _gpu_cache["v"]
         res = []
+        if MAC:
+            st = _mac_vm_stat_mb()
+            if st is not None:
+                tot_mb, free_mb, wired_mb, _ = st
+                budget_mb, explicit_lim = _mac_wired_limit_mb(tot_mb)
+                # Report actual wired GPU/system memory against the GPU wired budget (not total RAM pressure)
+                used_mb = min(budget_mb, max(0.0, wired_mb))
+                res = [{
+                    "index": 0,
+                    "uuid": "apple-silicon-unified-0",
+                    "name": _mac_chip_name(),
+                    "unified": True,
+                    "mem_used_mb": round(used_mb, 1),
+                    "mem_total_mb": round(budget_mb, 1),
+                    "system_ram_mb": round(tot_mb, 1),
+                    "wired_limit_mb": explicit_lim,
+                    "util": 0.0,
+                    "temp_c": None,
+                    "others": [],
+                }]
+            _gpu_cache.update(t=time.time(), v=res, pids=pids_key)
+            return res
         try:
             q = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
                                 "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=2,
@@ -390,7 +530,8 @@ class DeploymentProc:
             self._add_log(f"starting fake {self.engine} engine for {self.name} on internal port {self.port}", "info")
         else:
             script = catalog.SCRIPTS[self.engine]
-            cmd = [sys.executable, "-I", os.path.join(HERE, script), "--port", str(self.port),
+            py_flag = "-s" if catalog.is_python_engine(self.engine) else "-I"
+            cmd = [sys.executable, py_flag, os.path.join(HERE, script), "--port", str(self.port),
                    "--settings-file", sf, "--model-id", self.name]
             self._add_log(f"starting {self.engine} engine ({script}) for {self.name} on internal port {self.port}", "info")
         env = dict(os.environ, **cfg.engine_env(vals), PYTHONUNBUFFERED="1",
@@ -620,6 +761,8 @@ class Manager:
 
     def fit_check(self, model_id, variant_id=None, engine_id=None, settings_over=None, preset=None,
                   gpus_pref="auto", exclude=None):
+        if engine_id and catalog.is_generic_engine(engine_id):
+            return self._fit_check_generic(model_id, engine_id, settings_over=settings_over, exclude=exclude)
         m, v = catalog.variant(model_id, variant_id)
         if not m or not v:
             raise ValueError(f"unknown model/variant: {model_id}/{variant_id}")
@@ -765,6 +908,114 @@ class Manager:
             "reason": reason,
         }
 
+    def _fit_check_generic(self, model_id, engine_id, settings_over=None, exclude=None):
+        """Soft fit check for generic Python engines (mlx, exo): warns near limits without hard-blocking."""
+        values = cfg.resolve(None, self.store.path)
+        if settings_over:
+            o, errs = cfg.validate(settings_over, partial=True)
+            if errs:
+                raise ValueError("; ".join(errs))
+            values.update(o)
+        if engine_id == "mlx":
+            target = (values.get("mlx_model") or model_id or "").strip()
+            mi = (self.store.mlx_installs()).get(target)
+            if isinstance(mi, dict) and mi.get("path") and os.path.isdir(mi["path"]):
+                values["mlx_model"] = mi["path"]
+            elif target:
+                values["mlx_model"] = target
+        elif engine_id == "exo":
+            if not values.get("exo_model") and model_id:
+                values["exo_model"] = model_id
+        est = catalog.estimate(None, engine_id, values)
+        gl = gpus(self.all_pids())
+        ram = system_ram() or {"total_mb": 0, "free_mb": 0}
+        by_gpu, _ = self.allocations(exclude=exclude)
+        free_by_idx = {}
+        for g in gl:
+            alloc_used = sum(a["mb"] for a in by_gpu.get(g["index"], []))
+            free_by_idx[g["index"]] = max(0.0, g["mem_total_mb"] - (alloc_used if FAKE else g["mem_used_mb"]))
+        warnings = []
+        if engine_id == "exo":
+            url = (values.get("exo_url") or "http://127.0.0.1:52415").strip()
+            probe = probe_exo_cluster(url, timeout=1.5)
+            if not probe["reachable"]:
+                warnings.append(f"exo node at {url} is not reachable ({probe.get('error') or 'offline'}). Start exo before sending requests.")
+            elif probe.get("node_count", 0) == 0:
+                warnings.append(f"exo node at {url} reported 0 active nodes.")
+            level = "tight" if warnings else "ok"
+            reason = (warnings[0] if warnings else
+                      f"Connected to exo ({probe.get('node_count', 0)} node(s), {probe.get('total_memory_mb', 0) / 1024:.1f} GB cluster memory).")
+            return {
+                "fits": True,
+                "estimate": True,
+                "level": level,
+                "warnings": warnings,
+                "exo_cluster": probe,
+                "need": {"gpus": [], "vram_mb": 0, "ram_mb": 0, "kv_mb": 0, "ctx": est["ctx"]},
+                "free": {
+                    "gpus": [{"index": g["index"], "mb": round(free_by_idx[g["index"]]),
+                              "total_mb": round(g["mem_total_mb"]), "name": g["name"],
+                              "unified": bool(g.get("unified"))} for g in gl],
+                    "ram_mb": round(ram["free_mb"]),
+                    "ram_total_mb": round(ram["total_mb"]),
+                },
+                "conflicts": [],
+                "assigned_gpus": [],
+                "reason": reason,
+            }
+
+        # MLX on Apple Silicon (unified memory, soft warnings only — never hard-blocks)
+        unified = bool(gl and gl[0].get("unified")) or MAC
+        wired_budget_mb = gl[0]["mem_total_mb"] if gl else (_mac_wired_limit_mb()[0] if MAC else 0.0)
+        free_gpu_mb = free_by_idx.get(gl[0]["index"], ram["free_mb"]) if gl else ram["free_mb"]
+        need_mb = est["main_mb"]
+        if not MAC and not FAKE:
+            warnings.append("Local MLX requires Apple Silicon macOS.")
+        if est.get("weights_known"):
+            if wired_budget_mb > 0 and need_mb > wired_budget_mb:
+                warnings.append(
+                    f"Estimated {need_mb / 1024:.1f} GB exceeds Apple Silicon GPU wired budget (~{wired_budget_mb / 1024:.1f} GB). "
+                    "Consider a smaller quant, quantized KV cache, or raising sysctl iogpu.wired_limit_mb."
+                )
+            elif free_gpu_mb > 0 and need_mb > free_gpu_mb:
+                warnings.append(
+                    f"Estimated {need_mb / 1024:.1f} GB is above currently free memory (~{free_gpu_mb / 1024:.1f} GB); "
+                    "close heavy apps or stop other deployments if macOS swaps."
+                )
+            elif wired_budget_mb > 0 and (wired_budget_mb - need_mb) < 2048:
+                warnings.append(f"Tight unified memory headroom (~{(wired_budget_mb - need_mb) / 1024:.1f} GB left in wired GPU budget).")
+        else:
+            warnings.append("Remote Hugging Face repo size not cached locally yet; memory usage will depend on model quantization.")
+        level = "tight" if warnings else "ok"
+        reason = (warnings[0] if warnings else
+                  f"Fits in Apple Silicon unified memory (~{need_mb / 1024:.1f} GB of {wired_budget_mb / 1024:.1f} GB GPU budget).")
+        chosen = [gl[0]["index"]] if gl else []
+        return {
+            "fits": True,
+            "estimate": True,
+            "level": level,
+            "unified": unified,
+            "wired_budget_mb": round(wired_budget_mb),
+            "warnings": warnings,
+            "need": {
+                "gpus": ([{"index": chosen[0], "mb": need_mb}] if chosen else []),
+                "vram_mb": need_mb,
+                "ram_mb": 0,
+                "kv_mb": est.get("kv_mb", 0),
+                "ctx": est.get("ctx", 32768),
+            },
+            "free": {
+                "gpus": [{"index": g["index"], "mb": round(free_by_idx[g["index"]]),
+                          "total_mb": round(g["mem_total_mb"]), "name": g["name"],
+                          "unified": bool(g.get("unified"))} for g in gl],
+                "ram_mb": round(ram["free_mb"]),
+                "ram_total_mb": round(ram["total_mb"]),
+            },
+            "conflicts": [],
+            "assigned_gpus": chosen,
+            "reason": reason,
+        }
+
     def start(self, name, stop_conflicts=False, tests_running=False):
         if tests_running:
             raise RuntimeError("tests are running (they use the GPUs); stop them first")
@@ -775,12 +1026,14 @@ class Manager:
             existing = self.procs.get(name)
             if existing and existing.state() in ("starting", "ready", "stopping"):
                 raise RuntimeError(f"{name} is already {existing.state()}")
-            m, v = catalog.variant(d["model"], d["variant"])
-            inst = self.store.installs().get(catalog.key(d["model"], d["variant"])) or {}
-            probs = catalog.check_install(v, inst, cfg.abspath)
-            if probs:
-                raise ValueError("model files missing: " + "; ".join(probs))
-            if not FAKE:
+            is_generic = catalog.is_generic_engine(d["engine"])
+            m, v = (None, None) if is_generic else catalog.variant(d["model"], d["variant"])
+            if not is_generic:
+                inst = self.store.installs().get(catalog.key(d["model"], d["variant"])) or {}
+                probs = catalog.check_install(v, inst, cfg.abspath)
+                if probs:
+                    raise ValueError("model files missing: " + "; ".join(probs))
+            if not FAKE and not catalog.is_python_engine(d["engine"]):
                 dll_key = {"m5": "m5_dll", "mg": "mg_dll"}.get(d["engine"], "engine_dll")
                 dll_val = self.store.resolve(d).get(dll_key, "")
                 if not os.path.exists(cfg.abspath(dll_val) or "?"):
@@ -824,7 +1077,7 @@ class Manager:
 
             values = self.store.resolve(d)
             est = catalog.estimate(v, d["engine"], values, with_addons=(
-                [catalog.addon(m, "vision")] if (v.get("addons") and values.get("mmproj")) else []
+                [catalog.addon(m, "vision")] if (v and v.get("addons") and values.get("mmproj")) else []
             ))
             port = self._next_port()
             sc_gb = self.store.workspace().get("session_cache_gb", 10)
@@ -860,10 +1113,14 @@ class Manager:
         return self.start(name, stop_conflicts=False, tests_running=tests_running)
 
     def dep_summary(self, d, refresh_engine=True):
-        m, v = catalog.variant(d["model"], d["variant"])
+        is_generic = catalog.is_generic_engine(d["engine"])
+        m, v = (None, None) if is_generic else catalog.variant(d["model"], d["variant"])
         e = catalog.engine(d["engine"]) or {}
-        inst = self.store.installs().get(catalog.key(d["model"], d["variant"])) or {}
-        installed = bool(v) and not catalog.check_install(v, inst, cfg.abspath)
+        if is_generic:
+            installed = True
+        else:
+            inst = self.store.installs().get(catalog.key(d["model"], d["variant"])) or {}
+            installed = bool(v) and not catalog.check_install(v, inst, cfg.abspath)
         p = self.get_proc(d["name"])
         if p:
             st = p.status_snapshot(refresh_engine=refresh_engine)
@@ -1119,8 +1376,130 @@ def file_info(p, gguf=False):
     return info
 
 
+def probe_exo_cluster(url="http://127.0.0.1:52415", timeout=2.0):
+    """Probe a running exo node/cluster HTTP API (/state and /v1/models) and return normalized summary."""
+    base = str(url or "http://127.0.0.1:52415").strip().rstrip("/")
+    parsed = urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return {"reachable": False, "url": base, "nodes": [], "node_count": 0,
+                "total_memory_mb": 0, "available_memory_mb": 0, "instances": [], "models": [],
+                "error": "invalid URL (expected http://host:port)"}
+    out = {"reachable": False, "url": base, "nodes": [], "node_count": 0,
+           "total_memory_mb": 0, "available_memory_mb": 0, "instances": [], "models": [], "error": None}
+    state_ok = False
+    try:
+        req = urllib.request.Request(base + "/state", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            st = json.loads(resp.read().decode("utf-8") or "{}")
+            state_ok = True
+            out["reachable"] = True
+            # Parse exo /state topology (supports both nodeProfiles/nodeMemory/instances and nodes list shapes)
+            nodes_out = []
+            raw_profiles = st.get("nodeProfiles") or st.get("node_profiles") or {}
+            raw_identities = st.get("nodeIdentities") or st.get("node_identities") or {}
+            raw_nodes = st.get("nodes") or {}
+            if isinstance(raw_profiles, dict) and raw_profiles:
+                for nid, prof in raw_profiles.items():
+                    if not isinstance(prof, dict):
+                        continue
+                    ident = raw_identities.get(nid) if isinstance(raw_identities, dict) else {}
+                    mem = prof.get("memory") if isinstance(prof.get("memory"), dict) else {}
+                    ram_tot = float(mem.get("ramTotal") or mem.get("ram_total") or prof.get("memory_bytes") or 0)
+                    ram_avail = float(mem.get("ramAvailable") or mem.get("ram_available") or 0)
+                    tot_mb = ram_tot / (1024 * 1024) if ram_tot > 10_000_000 else ram_tot
+                    avail_mb = ram_avail / (1024 * 1024) if ram_avail > 10_000_000 else ram_avail
+                    nodes_out.append({
+                        "id": nid,
+                        "name": (ident or {}).get("friendlyName") or prof.get("modelId") or prof.get("chipId") or nid[:12],
+                        "chip": prof.get("chipId") or prof.get("chip") or "",
+                        "memory_mb": round(tot_mb),
+                        "available_mb": round(avail_mb),
+                    })
+            elif isinstance(raw_nodes, list):
+                for idx, nd in enumerate(raw_nodes):
+                    if isinstance(nd, dict):
+                        tot_mb = float(nd.get("memory_mb") or 0)
+                        avail_mb = float(nd.get("available_mb") or tot_mb)
+                        nodes_out.append({"id": str(nd.get("id") or idx), "name": str(nd.get("name") or f"node-{idx}"),
+                                          "chip": str(nd.get("chip") or ""), "memory_mb": round(tot_mb),
+                                          "available_mb": round(avail_mb)})
+            elif isinstance(raw_nodes, dict):
+                for nid, nd in raw_nodes.items():
+                    if isinstance(nd, dict):
+                        tot_mb = float(nd.get("memory_mb") or 0)
+                        avail_mb = float(nd.get("available_mb") or tot_mb)
+                        nodes_out.append({"id": str(nid), "name": str(nd.get("name") or nid[:12]),
+                                          "chip": str(nd.get("chip") or ""), "memory_mb": round(tot_mb),
+                                          "available_mb": round(avail_mb)})
+            out["nodes"] = nodes_out
+            out["node_count"] = len(nodes_out)
+            out["total_memory_mb"] = round(sum(n["memory_mb"] for n in nodes_out))
+            out["available_memory_mb"] = round(sum(n["available_mb"] for n in nodes_out))
+            insts = st.get("instances") or {}
+            if isinstance(insts, dict):
+                out["instances"] = [{"id": k, "detail": v} for k, v in insts.items()]
+            elif isinstance(insts, list):
+                out["instances"] = insts
+    except Exception as e:
+        out["error"] = str(e)
+    try:
+        req = urllib.request.Request(base + "/v1/models", headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            mj = json.loads(resp.read().decode("utf-8") or "{}")
+            out["reachable"] = True
+            if not state_ok:
+                out["error"] = None
+            data = mj.get("data") if isinstance(mj, dict) else mj
+            if isinstance(data, list):
+                out["models"] = [x.get("id") if isinstance(x, dict) else str(x) for x in data if x]
+    except Exception as e:
+        if not out["reachable"] and not out["error"]:
+            out["error"] = str(e)
+    return out
+
+
 def setup_report(values):
-    r = {"files": {}, "platform": platform.platform(), "python": sys.version.split()[0]}
+    r = {"files": {}, "platform": platform.platform(), "sys_platform": sys.platform, "python": sys.version.split()[0]}
+    if MAC:
+        gl = gpus(set(), max_age=0)
+        ram = system_ram()
+        r["gpus"] = gl
+        r["ram"] = ram
+        r["nvidia_smi"] = False
+        pk = {}
+        try:
+            from importlib import metadata
+            for name in ("tokenizers", "jinja2", "numpy", "mlx", "mlx-lm", "mlx-vlm", "huggingface-hub"):
+                try:
+                    pk[name] = metadata.version(name)
+                except metadata.PackageNotFoundError:
+                    pk[name] = None
+        except ImportError:
+            pass
+        r["packages"] = pk
+        r["build"] = {"apple_silicon": platform.machine().lower() in ("arm64", "aarch64"),
+                      "uv": bool(shutil.which("uv")), "nsh": bool(shutil.which("nsh"))}
+        exo_url = values.get("exo_url") or "http://127.0.0.1:52415"
+        exo_probe = probe_exo_cluster(exo_url, timeout=1.0)
+        r["exo"] = exo_probe
+        tot_gb = (ram["total_mb"] / 1024.0) if ram else 0.0
+        wired_budget_mb, explicit_lim = _mac_wired_limit_mb(ram["total_mb"] if ram else 0.0)
+        checks = [
+            ("Apple Silicon Mac", platform.machine().lower() in ("arm64", "aarch64"),
+             f"{_mac_chip_name()} ({platform.machine()})"),
+            ("Unified memory & GPU wired budget", tot_gb >= 16,
+             f"{tot_gb:.0f} GB RAM · ~{wired_budget_mb / 1024:.1f} GB GPU wired budget"
+             + (f" (iogpu.wired_limit_mb={explicit_lim})" if explicit_lim else " (macOS default ~75%)")),
+            ("Local MLX packages (mlx-lm)", bool(pk.get("mlx") and pk.get("mlx-lm")),
+             ", ".join(f"{k} {pk.get(k) or 'MISSING'}" for k in ("mlx", "mlx-lm", "mlx-vlm"))),
+            ("Core Python packages", all(pk.get(n) for n in ("tokenizers", "jinja2")),
+             ", ".join(f"{k} {pk.get(k) or 'MISSING'}" for k in ("tokenizers", "jinja2", "numpy"))),
+            ("exo cluster (optional)", exo_probe["reachable"],
+             (f"Reachable at {exo_url} ({exo_probe['node_count']} node(s), {exo_probe['total_memory_mb'] / 1024:.1f} GB)"
+              if exo_probe["reachable"] else f"Not running at {exo_url} (start exo only for multi-Mac clusters)")),
+        ]
+        r["checks"] = [{"name": n, "ok": ok, "detail": d} for n, ok, d in checks]
+        return r
     r["files"]["model"] = file_info(values["model"], gguf=True)
     r["files"]["ngram"] = file_info(values["ngram"], gguf=True)
     if values.get("mmproj"):
@@ -1316,8 +1695,38 @@ def models_library(store, mgr, dl_mgr):
             })
         families_out.append({"id": fam["id"], "label": fam["label"], "publisher": fam.get("publisher", ""),
                              "models": models_out})
+    mlx_models_out = []
+    mlx_insts = store.mlx_installs()
+    for mid_key, rec in mlx_insts.items():
+        p = rec.get("path") or ""
+        info = hfdl.inspect_mlx_dir(p, repo_id=rec.get("repo_id") or (mid_key if "/" in mid_key else "")) if p else None
+        if info:
+            used_by = [d["name"] for d in deps if d["engine"] in ("mlx", "exo") and (
+                d["model"] == mid_key or (d.get("settings") or {}).get("mlx_model") in (mid_key, p)
+                or (d.get("settings") or {}).get("exo_model") in (mid_key, p)
+            )]
+            info["key"] = mid_key
+            info["installed"] = True
+            info["used_by"] = used_by
+            info["download"] = dls.get(f"mlx:{mid_key}")
+            mlx_models_out.append(info)
+    # Include in-progress or failed generic MLX downloads not yet in mlx_installs (skip cancelled)
+    seen_mlx = {x["key"] for x in mlx_models_out}
+    for jid, dj in dls.items():
+        if jid.startswith("mlx:") and dj.get("status") != "cancelled":
+            rk = jid[4:]
+            if rk not in seen_mlx:
+                mlx_models_out.append({
+                    "id": rk, "key": rk, "repo_id": rk, "name": rk.split("/")[-1],
+                    "path": dj.get("dest_dir") or "", "model_type": "", "bits": None,
+                    "is_vlm": False, "has_tokenizer": False, "shards": 0, "installed": False,
+                    "size_bytes": dj.get("total_bytes") or 0, "size_mb": round((dj.get("total_bytes") or 0) / (1024 * 1024), 1),
+                    "engines": ["mlx", "exo"], "used_by": [], "download": dj,
+                })
     return {
+        "platform": sys.platform,
         "families": families_out,
+        "mlx_models": mlx_models_out,
         "hardware": {
             "gpus": gl,
             "ram": ram,
@@ -1422,6 +1831,21 @@ def _register_scan(store, folder):
         if not probs:
             registered.append(vkey)
             _mirror_legacy_settings(store, mg_paths)
+    existing_mlx_paths = {
+        os.path.normpath(os.path.abspath(rec.get("path") or "")): k
+        for k, rec in store.mlx_installs().items()
+        if isinstance(rec, dict) and rec.get("path")
+    }
+    for mx in res.get("mlx_dirs") or []:
+        norm_p = os.path.normpath(os.path.abspath(mx["path"]))
+        mkey = existing_mlx_paths.get(norm_p) or mx.get("repo_id") or mx.get("name") or os.path.basename(mx["path"])
+        if norm_p in existing_mlx_paths and not mx.get("repo_id") and "/" in mkey:
+            mx = dict(mx, repo_id=mkey, id=mkey)
+        store.set_mlx_install(mkey, mx)
+        existing_mlx_paths[norm_p] = mkey
+        found.append({"key": f"mlx:{mkey}", "label": f"MLX · {mkey}", "complete": True,
+                      "problems": [], "paths": {"mlx_model": mx["path"]}, "mlx": mx})
+        registered.append(f"mlx:{mkey}")
     return {"found": found, "registered": registered, "raw": res}
 
 
@@ -1855,6 +2279,18 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
             tok_only = bool(body.get("tokenizer_only", False))
             dest = (body.get("dest_dir") or "").strip()
 
+            # generic Hugging Face MLX repo download
+            repo_id = (body.get("repo_id") or "").strip()
+            if repo_id:
+                repo = hfdl.validate_hf_repo_id(repo_id)
+                if not dest:
+                    root_dir = ws.get("models_dir") or os.path.expanduser("~/Models")
+                    dest = os.path.join(root_dir, "mlx", repo.replace("/", "--"))
+                job_id = f"mlx:{repo}"
+                mf_fn = lambda: hfdl.resolve_generic_mlx_manifest(repo, token=tok)
+                return dl_mgr.start(job_id, dest, include_vision=True, hf_token=tok, tokenizer_only=False,
+                                    manifest=mf_fn, meta={"repo_id": repo, "kind": "mlx", "dest_dir": dest})
+
             # catalog variant / addon or legacy model_id
             vkey = (body.get("variant") or "").strip()
             aid = (body.get("addon") or "").strip()
@@ -1950,7 +2386,10 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                                                   "qwen4": ["context", "drafting", "gpus", "moe", "kernels", "server"],
                                                   "m5": ["m5", "server"],
                                                   "mg": ["mg", "server"],
+                                                  "mlx": ["mlx", "server"],
+                                                  "exo": ["exo", "server"],
                                               },
+                                              "platform": sys.platform,
                                               "modes": cfg.DRAFT_MODES, "presets": cfg.PRESETS,
                                               "config_path": store.path, "repo": repo_info(),
                                               "engines": catalog.engines()})
@@ -2103,6 +2542,10 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                         return _send_err(self, 503, f"deployment {name!r} did not answer")
                     return _send_json(self, code, j if j is not None else {})
 
+            if p == "/api/exo/probe":
+                url = (body.get("url") or cfg.resolve(None, store.path).get("exo_url") or "http://127.0.0.1:52415").strip()
+                return _send_json(self, 200, probe_exo_cluster(url, timeout=2.0))
+
             if p == "/api/fit":
                 try:
                     res = mgr.fit_check(body.get("model"), body.get("variant"), body.get("engine"),
@@ -2128,6 +2571,8 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                     return _send_err(self, 400, str(e))
             if p == "/api/models/download/cancel":
                 jid = body.get("variant") or body.get("model_id") or ""
+                if body.get("repo_id"):
+                    jid = f"mlx:{str(body['repo_id']).strip().strip('/')}"
                 if body.get("addon"):
                     m_a, _ = catalog.variant(jid)
                     if m_a:
@@ -2326,6 +2771,16 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn):
                 except KeyError:
                     return _send_err(self, 404, f"unknown key {kid!r}", typ="not_found_error")
                 return _send_json(self, 200, {"ok": True})
+            if p == "/api/models/mlx" or p.startswith("/api/models/mlx/"):
+                qs = parse_qs(urlparse(self.path).query)
+                mkey = unquote(p[len("/api/models/mlx/"):]) if p.startswith("/api/models/mlx/") else (qs.get("id", [""])[0] or qs.get("repo_id", [""])[0])
+                if not mkey:
+                    return _send_err(self, 400, "specify MLX model id")
+                try:
+                    store.remove_mlx_install(mkey)
+                except KeyError:
+                    return _send_err(self, 404, f"unknown MLX model {mkey!r}", typ="not_found_error")
+                return _send_json(self, 200, {"ok": True})
             _send_err(self, 404, "not found", typ="not_found_error")
 
     return H
@@ -2378,6 +2833,15 @@ def main():
     sampler = Sampler(mgr)
 
     def _on_dl_complete(job_id, dest_dir, include_vision):
+        if job_id.startswith("mlx:"):
+            repo = job_id[4:]
+            info = hfdl.inspect_mlx_dir(dest_dir, repo_id=repo) or {
+                "id": repo, "repo_id": repo, "name": repo.split("/")[-1], "path": dest_dir,
+                "model_type": "", "bits": None, "is_vlm": False, "has_tokenizer": True,
+                "shards": 0, "size_bytes": 0, "size_mb": 0.0, "engines": ["mlx", "exo"],
+            }
+            store.set_mlx_install(repo, info)
+            return
         if "/addon:" in job_id:
             mid, aid = job_id.split("/addon:", 1)
             m_obj = catalog.model(mid)

@@ -129,7 +129,7 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
         }
     }
 
-    // 2. Portable bundle next to current_exe() (or parent directories in dev builds)
+    // 2. Portable bundle next to current_exe() (including macOS .app/Contents/Resources and parent dirs in dev builds)
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         let exe = exe.canonicalize().unwrap_or(exe);
@@ -137,6 +137,10 @@ fn find_server_layout() -> Option<(PathBuf, PathBuf, bool)> {
         for _ in 0..6 {
             if let Some(dir) = cur {
                 candidates.push(dir.clone());
+                let res_dir = dir.join("Resources");
+                if res_dir.is_dir() {
+                    candidates.push(res_dir);
+                }
                 cur = dir.parent().map(Path::to_path_buf);
             }
         }
@@ -747,7 +751,25 @@ impl ServerHost {
                 false
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        {
+            use std::io::Write;
+            if let Ok(mut child) = Command::new("pbcopy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if matches!(child.wait(), Ok(s) if s.success()) {
+                    return true;
+                }
+            }
+            false
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             use std::io::Write;
             let tools: &[(&str, &[&str])] = &[
@@ -886,6 +908,11 @@ impl ServerHost {
             }
             -1.0
         }
+    }
+
+    /// Returns the host OS name ("macos", "windows", "linux").
+    pub fn os_name() -> String {
+        std::env::consts::OS.to_owned()
     }
 
     /// Suggests a sensible default destination folder for model downloads.

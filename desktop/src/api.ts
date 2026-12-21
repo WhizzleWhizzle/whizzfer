@@ -22,6 +22,8 @@ export interface GpuInfo {
   mem_total_mb: number;
   util: number;
   temp_c?: number | null;
+  unified?: boolean;
+  system_ram_mb?: number;
   others?: string[];
   allocations?: GpuAllocation[];
 }
@@ -86,10 +88,34 @@ export interface DeploymentSummary {
   status: DeploymentStatus;
 }
 
+export interface ExoClusterNode {
+  id: string;
+  name: string;
+  chip?: string;
+  memory_mb: number;
+  available_mb: number;
+}
+
+export interface ExoProbeResp {
+  reachable: boolean;
+  url: string;
+  nodes: ExoClusterNode[];
+  node_count: number;
+  total_memory_mb: number;
+  available_memory_mb: number;
+  instances: any[];
+  models: string[];
+  error?: string | null;
+}
+
 export interface FitResp {
   fits: boolean;
   estimate?: boolean;
   level: "ok" | "tight" | "bad";
+  unified?: boolean;
+  wired_budget_mb?: number;
+  warnings?: string[];
+  exo_cluster?: ExoProbeResp;
   need: {
     gpus: PlacementGpu[];
     vram_mb: number;
@@ -98,7 +124,7 @@ export interface FitResp {
     ctx?: number;
   };
   free: {
-    gpus: { index: number; mb: number; total_mb: number; name: string }[];
+    gpus: { index: number; mb: number; total_mb: number; name: string; unified?: boolean }[];
     ram_mb: number;
     ram_total_mb: number;
   };
@@ -261,8 +287,29 @@ export interface LibraryFamily {
   models: LibraryModel[];
 }
 
+export interface MlxModelInfo {
+  id: string;
+  key: string;
+  repo_id: string;
+  name: string;
+  path: string;
+  model_type?: string;
+  bits?: number | null;
+  is_vlm?: boolean;
+  has_tokenizer?: boolean;
+  installed?: boolean;
+  shards?: number;
+  size_bytes: number;
+  size_mb?: number;
+  engines: string[];
+  used_by?: string[];
+  download?: DownloadJob | null;
+}
+
 export interface ModelsLibraryResp {
+  platform?: string;
   families: LibraryFamily[];
+  mlx_models?: MlxModelInfo[];
   hardware: {
     gpus: GpuInfo[];
     ram: RamInfo | null;
@@ -399,9 +446,10 @@ export interface StatsResp {
 
 export interface SetupResp {
   platform?: string;
+  sys_platform?: string;
   python?: string;
   nvidia_smi?: boolean;
-  gpus?: { index: number; name: string; mem_total_mb: number; mem_used_mb: number; driver: string; compute_cap: string }[];
+  gpus?: { index: number; name: string; mem_total_mb: number; mem_used_mb: number; driver?: string; compute_cap?: string; unified?: boolean; system_ram_mb?: number }[];
   ram?: RamInfo | null;
   packages?: Record<string, string | null>;
   files?: Record<string, { path: string; ok: boolean; problem?: string | null; size_mb?: number; features?: Record<string, boolean> }>;
@@ -588,6 +636,7 @@ export class ApiClient {
   startDownload(opts: {
     variant?: string;
     model_id?: string;
+    repo_id?: string;
     addon?: string;
     dest_dir?: string;
     include_vision?: boolean;
@@ -597,12 +646,24 @@ export class ApiClient {
     return this.req<{ ok: boolean; job: DownloadJob }>("POST", "/api/models/download", opts);
   }
 
-  cancelDownload(variantOrId: string, addon?: string) {
+  cancelDownload(variantOrId: string, addon?: string, repoId?: string) {
     return this.req<{ ok: boolean }>(
       "POST",
       "/api/models/download/cancel",
-      addon ? { variant: variantOrId, addon } : { variant: variantOrId, model_id: variantOrId },
+      repoId
+        ? { repo_id: repoId }
+        : addon
+        ? { variant: variantOrId, addon }
+        : { variant: variantOrId, model_id: variantOrId },
     );
+  }
+
+  deleteMlxModel(key: string) {
+    return this.req<{ ok: boolean }>("DELETE", `/api/models/mlx/${encodeURIComponent(key)}`);
+  }
+
+  probeExo(url?: string) {
+    return this.req<ExoProbeResp>("POST", "/api/exo/probe", url ? { url } : {});
   }
 
   addModelsFolder(dir: string) {

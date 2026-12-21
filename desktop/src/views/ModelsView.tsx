@@ -6,6 +6,7 @@ import {
   DownloadJob,
   LibraryAddon,
   LibraryVariant,
+  MlxModelInfo,
   ModelsLibraryResp,
   OverviewResp,
 } from "../api";
@@ -65,6 +66,8 @@ export function ModelsView(props: {
   const actionErr = signal("");
   const filter = signal<LibFilter>("all");
   const query = signal("");
+  const mlxRepoInput = signal("");
+  const mlxDownloading = signal(false);
 
   async function load() {
     try {
@@ -79,6 +82,7 @@ export function ModelsView(props: {
   setTimeout(load, 0);
 
   const hasDl = computed(() => {
+    if ((library()?.mlx_models ?? []).some((m) => isActiveDownload(m.download))) return true;
     for (const f of library()?.families ?? []) {
       for (const m of f.models ?? []) {
         if (m.variants.some((v) => isActiveDownload(v.download))) return true;
@@ -187,9 +191,40 @@ export function ModelsView(props: {
     }
   }
 
-  async function cancelDownload(key: string, addonId?: string) {
+  async function startMlxDownload() {
+    const repo = mlxRepoInput().trim();
+    if (!repo) {
+      actionErr.set("Enter a Hugging Face repo ID (e.g. mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit).");
+      return;
+    }
+    actionMsg.set("");
+    actionErr.set("");
+    mlxDownloading.set(true);
     try {
-      await props.api().cancelDownload(key, addonId);
+      await props.api().startDownload({ repo_id: repo, dest_dir: library()?.hardware.models_dir || undefined });
+      showToast(`Downloading ${repo}`);
+      mlxRepoInput.set("");
+      await load();
+    } catch (e: any) {
+      actionErr.set(String(e?.message || e));
+    } finally {
+      mlxDownloading.set(false);
+    }
+  }
+
+  async function removeMlxModel(key: string) {
+    try {
+      await props.api().deleteMlxModel(key);
+      showToast("Removed from list");
+      await load();
+    } catch (e: any) {
+      actionErr.set(String(e?.message || e));
+    }
+  }
+
+  async function cancelDownload(key: string, addonId?: string, repoId?: string) {
+    try {
+      await props.api().cancelDownload(key, addonId, repoId);
       showToast("Download cancelled");
       await load();
     } catch (e: any) {
@@ -273,6 +308,132 @@ export function ModelsView(props: {
               <View style={{ paddingHorizontal: 14 }}>
                 <Btn label="Change" variant="ghost" compact={true} onPress={changeModelsFolder} />
               </View>
+            </View>
+          </Panel>
+
+          {/* Generic MLX & Hugging Face Models */}
+          <Panel>
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: 16,
+                paddingVertical: 10,
+                borderBottomWidth: 1,
+                borderColor: P().line,
+              }}
+            >
+              <View style={{ gap: 2 }}>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg }}>
+                  MLX &amp; Hugging Face Models
+                </Text>
+                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                  Download any Hugging Face MLX repo, scan a folder, or deploy directly with Local MLX or exo.
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", gap: 6 }}>
+                <Btn label="New MLX" variant="ghost" compact={true} onPress={() => props.onDeployVariant("mlx:")} />
+                <Btn label="New exo" variant="ghost" compact={true} onPress={() => props.onDeployVariant("exo:")} />
+              </View>
+            </View>
+            <View style={{ padding: 12, gap: 10 }}>
+              <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                <Input
+                  value={mlxRepoInput()}
+                  onChange={(e) => mlxRepoInput.set(e.value)}
+                  placeholder="mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
+                  style={{
+                    flex: 1,
+                    height: 32,
+                    paddingHorizontal: 10,
+                    borderRadius: RADIUS.md,
+                    backgroundColor: P().input,
+                    borderWidth: 1,
+                    borderColor: P()["line-strong"],
+                    color: P().fg,
+                    placeholderColor: P()["fg-3"],
+                    fontFamily: FONT_MONO,
+                    fontSize: 12,
+                  }}
+                />
+                <Btn
+                  label={mlxDownloading() ? "Starting…" : "Download HF repo"}
+                  variant="primary"
+                  compact={true}
+                  disabled={mlxDownloading()}
+                  onPress={startMlxDownload}
+                />
+              </View>
+              <If when={(library()?.mlx_models ?? []).length > 0}>
+                <View style={{ gap: 6 }}>
+                  <Each of={library()?.mlx_models ?? []} key={(m) => m.key}>
+                    {(m: () => MlxModelInfo) => {
+                      const active = () => isActiveDownload(m().download);
+                      const refStr = () => m().repo_id || m().path || m().key;
+                      return (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 10,
+                            paddingHorizontal: 12,
+                            paddingVertical: 8,
+                            borderRadius: RADIUS.md,
+                            borderWidth: 1,
+                            borderColor: P().line,
+                            backgroundColor: P()["surface-2"],
+                          }}
+                        >
+                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                              <Text style={{ fontFamily: FONT_MONO, fontSize: 12.5, fontWeight: 600, color: P().fg, numberOfLines: 1 }}>
+                                {m().repo_id || m().name}
+                              </Text>
+                              <If when={m().bits != null}>
+                                <Badge label={`${m().bits}-bit`} tone="plain" />
+                              </If>
+                              <If when={Boolean(m().is_vlm)}>
+                                <Badge label="Vision" tone="accent" />
+                              </If>
+                            </View>
+                            <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: P()["fg-3"], numberOfLines: 1 }}>
+                              {m().path || ""}
+                            </Text>
+                          </View>
+                          <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P()["fg-2"], fontVariant: TABULAR }}>
+                            {m().size_bytes ? fmtBytes(m().size_bytes) : "—"}
+                          </Text>
+                          <If
+                            when={active()}
+                            else={
+                              <If
+                                when={(m() as any).installed !== false}
+                                else={
+                                  <Badge label="Download failed" tone="err" />
+                                }
+                              >
+                                <View style={{ flexDirection: "row", gap: 6 }}>
+                                  <Btn label="Deploy MLX" variant="primary" compact={true} onPress={() => props.onDeployVariant(`mlx:${refStr()}`)} />
+                                  <Btn label="exo" variant="secondary" compact={true} onPress={() => props.onDeployVariant(`exo:${m().repo_id || m().name}`)} />
+                                  <Btn label="×" variant="ghost" compact={true} onPress={() => removeMlxModel(m().key)} />
+                                </View>
+                              </If>
+                            }
+                          >
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                              <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                                {`${dlPct(m().download!)}%`}
+                              </Text>
+                              <Btn label="Cancel" variant="ghost" compact={true} onPress={() => cancelDownload(m().key, undefined, m().repo_id || m().key)} />
+                            </View>
+                          </If>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </If>
             </View>
           </Panel>
 

@@ -221,7 +221,7 @@ export function mount(root, r) {
       <div class="panel">
         <div class="srow wide">
           <div><div class="sl">Models folder</div><div class="sd">New downloads go here. Existing folders elsewhere can be added from the Models page.${free ? ` <span class="num">${esc(free)}.</span>` : ""}</div></div>
-          <div class="sc"><div class="input-group" style="width:100%"><input id="stDir" class="mono" value="${esc(storeForm.models_dir)}" placeholder="F:\\LLM" spellcheck="false"></div></div>
+          <div class="sc"><div class="input-group" style="width:100%"><input id="stDir" class="mono" value="${esc(storeForm.models_dir)}" placeholder="${navigator.platform && /win/i.test(navigator.platform) ? "F:\\LLM" : "~/Models"}" spellcheck="false"></div></div>
         </div>
         <div class="srow wide">
           <div><div class="sl">Hugging Face token</div><div class="sd">Only needed for gated repositories. ${esc(tokHint)}</div></div>

@@ -26,6 +26,8 @@ GROUPS = [
     ("files", "Model files and engine build"),
     ("m5", "Mistral 5 Nano (m5 engine)"),
     ("mg", "Muse Glimmer 1.5 (mg engine)"),
+    ("mlx", "MLX (Apple Silicon)"),
+    ("exo", "exo Cluster"),
     ("context", "Context and prompt reading"),
     ("drafting", "Drafting (MTP speculative decoding)"),
     ("gpus", "GPUs and memory"),
@@ -111,7 +113,9 @@ SETTINGS = [
     S("active_model", "Active model engine", "files", "choice", "qwen4",
       "Which model engine Load starts (one model fits in 24 GB VRAM at a time).",
       apply=SERVER, choices=[("qwen4", "Qwen4-35B-A3B"), ("m5", "Mistral 5 Nano (95B-A7B)"),
-                             ("mg", "Muse Glimmer 1.5 (30B NVFP4)")]),
+                             ("mg", "Muse Glimmer 1.5 (30B NVFP4)"),
+                             ("mlx", "Local MLX (Apple Silicon)"),
+                             ("exo", "exo Cluster (Distributed MLX)")]),
     S("m5_model", "Mistral 5 Nano safetensors folder", "files", "path", "",
       "Folder containing consolidated.safetensors.index.json, params.json, tekken.json and the shards from "
       "mistralai/NemoChonk-Nano-95B-A7B-Preview.", apply=SERVER),
@@ -183,6 +187,55 @@ SETTINGS = [
     S("mg_pf_chunk", "Prefill chunk size", "mg", "int", 256,
       "Tokens per batched prefill pass (256 balances scratch VRAM and Tensor Core utilization).",
       lo=64, hi=512, step=64, unit="tokens", advanced=True),
+
+    # ---- mlx (Apple Silicon local MLX via mlx-lm / mlx-vlm)
+    S("mlx_model", "MLX model (HF repo ID or local folder)", "mlx", "text", "",
+      "Hugging Face MLX repo ID (e.g. mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit) or local MLX model directory."),
+    S("mlx_draft_model", "Speculative draft model (optional)", "mlx", "text", "",
+      "Optional smaller MLX draft model repo ID or local directory for speculative decoding (text LLMs)."),
+    S("mlx_num_draft_tokens", "Speculative draft tokens", "mlx", "int", 3,
+      "Number of tokens proposed per speculative step when a draft model is loaded (0 = disabled).",
+      apply=LIVE, lo=0, hi=16, step=1),
+    S("mlx_ctx", "MLX context length", "mlx", "int", 32768,
+      "Maximum context window advertised and enforced by serve_mlx.py.", lo=1024, hi=262144, step=1024, unit="tokens"),
+    S("mlx_kv_bits", "KV cache quantization", "mlx", "choice", "none",
+      "Quantize the MLX prompt/KV cache to save unified memory on long contexts.",
+      apply=LIVE, choices=[("none", "FP16 / BF16 (default)"), ("8", "8-bit KV cache"), ("4", "4-bit KV cache")]),
+    S("mlx_kv_group_size", "KV cache group size", "mlx", "int", 64,
+      "Quantization group size when MLX KV cache quantization is enabled.",
+      apply=LIVE, lo=32, hi=128, step=32, advanced=True),
+    S("mlx_max_kv_size", "Rotating KV cache limit (0 = off)", "mlx", "int", 0,
+      "Optional rotating KV cache window cap in tokens to bound memory usage (0 = unlimited up to context).",
+      apply=LIVE, lo=0, hi=262144, step=1024, unit="tokens", advanced=True),
+    S("mlx_temp", "Default temperature", "mlx", "float", 0.7,
+      "Default sampling temperature when a request omits it (0 = greedy).", apply=LIVE, lo=0.0, hi=2.0, step=0.05),
+    S("mlx_top_p", "Default top-p (nucleus)", "mlx", "float", 0.95,
+      "Default top-p cutoff when a request omits it.", apply=LIVE, lo=0.0, hi=1.0, step=0.05),
+    S("mlx_top_k", "Default top-k (0 = off)", "mlx", "int", 0,
+      "Default top-k cutoff when a request omits it (0 = disabled).", apply=LIVE, lo=0, hi=500, step=1),
+    S("mlx_min_p", "Default min-p (0 = off)", "mlx", "float", 0.0,
+      "Default min-p cutoff relative to the top token probability (0 = disabled).", apply=LIVE, lo=0.0, hi=1.0, step=0.02),
+    S("mlx_repeat_penalty", "Repetition penalty", "mlx", "float", 1.0,
+      "Repetition penalty applied to recent tokens (1.0 = disabled).", apply=LIVE, lo=1.0, hi=2.0, step=0.05, advanced=True),
+    S("mlx_trust_remote_code", "Trust remote tokenizer code", "mlx", "bool", False,
+      "Pass trust_remote_code=True when loading tokenizers for custom architectures.", advanced=True),
+
+    # ---- exo (Distributed MLX cluster adapter)
+    S("exo_url", "exo cluster URL", "exo", "text", "http://127.0.0.1:52415",
+      "Base URL of a running exo node/cluster HTTP API (default http://127.0.0.1:52415)."),
+    S("exo_model", "exo model ID", "exo", "text", "",
+      "Model identifier or Hugging Face repo ID to place and serve on the exo cluster."),
+    S("exo_ctx", "exo context length", "exo", "int", 32768,
+      "Reported context window for the exo deployment.", lo=1024, hi=262144, step=1024, unit="tokens"),
+    S("exo_sharding", "Sharding strategy", "exo", "choice", "auto",
+      "Preferred placement sharding when selecting an exo instance preview.",
+      choices=[("auto", "Auto (best preview)"), ("pipeline", "Pipeline sharding"), ("tensor", "Tensor sharding")]),
+    S("exo_keep_instance", "Keep exo instance on stop", "exo", "bool", False,
+      "Leave the placed exo model instance running on the cluster when stopping this Whizzfer deployment."),
+    S("exo_temp", "Default temperature", "exo", "float", 0.7,
+      "Default sampling temperature forwarded to exo when a request omits it.", apply=LIVE, lo=0.0, hi=2.0, step=0.05),
+    S("exo_top_p", "Default top-p (nucleus)", "exo", "float", 0.95,
+      "Default top-p forwarded to exo when a request omits it.", apply=LIVE, lo=0.0, hi=1.0, step=0.05),
 
     # ---- context
     S("ctx", "Context length", "context", "int", 32768,
@@ -422,7 +475,7 @@ def load_config(path=None):
 
 
 # top-level sections of whizzfer.json besides "settings" (server/deployments.py owns them; kept by save_config)
-SECTIONS = ("deployments", "installs", "api_keys", "workspace")
+SECTIONS = ("deployments", "installs", "mlx_installs", "api_keys", "workspace")
 
 
 def load_raw(path=None):

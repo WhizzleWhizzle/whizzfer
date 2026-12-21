@@ -198,7 +198,11 @@ export function SystemView(props: {
   }
 
   const servingNames = computed(() => props.ov()?.serving ?? []);
-  const gpu0Name = computed(() => shortGpu(props.ov()?.gpus?.[0]?.name || "GPU 0"));
+  const gpu0Name = computed(() => {
+    const g = props.ov()?.gpus?.[0];
+    if (!g) return "GPU 0";
+    return g.unified ? `${shortGpu(g.name)} (Unified)` : shortGpu(g.name);
+  });
   const gpu1Name = computed(() => shortGpu(props.ov()?.gpus?.[1]?.name || "GPU 1"));
 
   return (

@@ -539,7 +539,7 @@ export function SettingsView(props: {
                         <Input
                           value={modelsDir()}
                           onChange={(e) => modelsDir.set(e.value)}
-                          placeholder="D:\\Models"
+                          placeholder={ServerHost.defaultModelsDir() || "~/Models"}
                           style={{
                             flex: 1,
                             height: 32,

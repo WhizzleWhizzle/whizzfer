@@ -1,5 +1,5 @@
 // Models library: catalog grouped by family -> model -> variants + add-ons, fit checks, downloads, add from folder.
-import { get, post } from "../api.js";
+import { get, post, del, enc } from "../api.js";
 import { state } from "../store.js";
 import { esc, gb, bytes, duration, icon, seg, switchEl, setSwitch, modal, patchHtml, emptyState, errorState, loadingState, toast, $ } from "../components.js";
 import { depHref, href } from "../router.js";
@@ -29,7 +29,9 @@ function dlProgressHtml(dl) {
 }
 
 function isDownloading(dl) {
-  return !!(dl && dl.state !== "done" && dl.state !== "complete" && dl.state !== "error" && dl.state !== "failed" && dl.state !== "cancelled");
+  if (!dl) return false;
+  const st = dl.status || dl.state;
+  return !!(st && !["done", "complete", "completed", "error", "failed", "cancelled"].includes(st));
 }
 
 function fmtAddonMem(mem) {
@@ -61,6 +63,7 @@ export function mount(root) {
       </div></div>
       <div id="libBanner"></div>
       <div class="panel lib-sum" id="libSum"></div>
+      <div class="panel" id="libMlxPanel" style="margin-bottom:16px"></div>
       <div class="toolbar">
         <div id="libSeg"></div><span class="sp"></span>
         <div class="input-group" style="width:240px;height:30px">${icon("search", "sm faint")}<input id="libQ" placeholder="Search models" aria-label="Search models"></div>
@@ -77,11 +80,64 @@ export function mount(root) {
     const ram = hw.ram || ov.ram || {};
     const modelsDir = hw.models_dir || (ws && ws.models_dir) || "Not set";
     const freeMb = hw.models_dir_free_mb != null ? hw.models_dir_free_mb : (ws ? ws.models_dir_free_mb : null);
+    const isUnified = !!(gpus[0] && gpus[0].unified);
     patchHtml($("#libSum", root), `
-      <div><div class="l">GPU memory</div><div class="v num">${gpuTotMb ? `${gb(gpuTotMb)} GB` : "–"}${gpuNames ? ` <span class="faint" style="font-weight:400">· ${esc(gpuNames)}</span>` : ""}</div></div>
+      <div><div class="l">${isUnified ? "Unified GPU budget" : "GPU memory"}</div><div class="v num">${gpuTotMb ? `${gb(gpuTotMb)} GB` : "–"}${gpuNames ? ` <span class="faint" style="font-weight:400">· ${esc(gpuNames)}</span>` : ""}</div></div>
       <div><div class="l">System memory</div><div class="v num">${ram.total_mb ? `${gb(ram.total_mb)} GB` : "–"}</div></div>
       <div><div class="l">Models folder</div><div class="v"><span class="mono" style="font-size:12.5px" title="${esc(modelsDir)}">${esc(modelsDir)}</span>${freeMb != null ? ` <span class="faint num" style="font-weight:400">· ${gb(freeMb, freeMb >= 102400 ? 0 : 1)} GB free</span>` : ""}</div></div>
       <div style="padding:0 14px"><a class="btn ghost sm" href="#/settings/storage">Change</a></div>`);
+  }
+
+  function renderMlxPanel() {
+    const el = $("#libMlxPanel", root);
+    if (!el || !data) return;
+    const mlxList = data.mlx_models || [];
+    const rows = mlxList.map((m) => {
+      const downloading = isDownloading(m.download);
+      const badges = [
+        m.bits ? `<span class="badge plain">${esc(m.bits)}-bit</span>` : "",
+        m.is_vlm ? `<span class="badge plain">Vision</span>` : "",
+      ].filter(Boolean).join(" ");
+      const used = m.used_by || [];
+      const statusHtml = downloading
+        ? dlProgressHtml(m.download)
+        : (m.download && (m.download.status === "error" || m.download.state === "error")
+          ? `<span class="errc" title="${esc(m.download.error || "")}">Download failed</span>`
+          : (used.length
+            ? `<div class="used">${used.map((u) => `<a href="${depHref(u)}">${esc(u)}</a>`).join("")}</div>`
+            : `<span class="faint">Ready locally</span>`));
+      const targetRef = m.repo_id || m.path || m.key;
+      const acts = downloading
+        ? `<button type="button" class="btn ghost sm" data-cancel-mlx="${esc(m.repo_id || m.key)}">${icon("x", "sm")}Cancel</button>`
+        : (m.installed === false
+          ? `<button type="button" class="btn secondary sm" data-retry-mlx="${esc(m.repo_id || m.key)}">${icon("download", "sm")}Retry</button>`
+          : `<a class="btn primary sm" href="${href("new")}?engine=mlx&model=${encodeURIComponent(targetRef)}">Deploy MLX</a>
+             <a class="btn secondary sm" href="${href("new")}?engine=exo&model=${encodeURIComponent(m.repo_id || m.name)}">exo</a>
+             <button type="button" class="ibtn sm" data-rm-mlx="${esc(m.key)}" title="Remove from list (keeps files on disk)">${icon("x", "sm")}</button>`);
+      return `<tr>
+        <td><div class="title-cell"><span class="tt">${esc(m.repo_id || m.name)} ${badges}</span><span class="id mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis" title="${esc(m.path || "")}">${esc(m.path || "")}</span></div></td>
+        <td class="r num">${m.size_bytes ? bytes(m.size_bytes) : "–"}</td>
+        <td>${statusHtml}</td>
+        <td class="r"><div style="display:flex;justify-content:flex-end;gap:4px">${acts}</div></td>
+      </tr>`;
+    }).join("");
+    patchHtml(el, `
+      <div class="panel-head">
+        <h3>MLX &amp; Hugging Face Models</h3>
+        <span class="sub">Generic Apple Silicon MLX &amp; exo repos (no fixed catalog)</span>
+        <span class="sp"></span>
+        <a class="btn ghost sm" href="${href("new")}?engine=mlx">New MLX</a>
+        <a class="btn ghost sm" href="${href("new")}?engine=exo">New exo</a>
+      </div>
+      <div style="padding:12px 18px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <div class="input-group" style="flex:1;min-width:260px">
+          <input id="mlxRepoIn" class="mono" placeholder="mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit" spellcheck="false" aria-label="Hugging Face MLX repo ID">
+        </div>
+        <button type="button" class="btn primary sm" id="mlxDlBtn">${icon("download", "sm")}Download HF repo</button>
+      </div>
+      ${mlxList.length
+        ? `<div style="overflow-x:auto"><table class="t compact"><thead><tr><th>Model</th><th class="r">Size</th><th>Status</th><th class="r"></th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : `<div style="padding:14px 18px;font-size:12.5px;color:var(--fg-3)">Enter any Hugging Face MLX repo ID above for a resumable download, scan a local folder with <b>Add from folder</b>, or pass a repo ID directly when creating a deployment.</div>`}`);
   }
 
   function countVariants() {
@@ -95,6 +151,9 @@ export function mount(root) {
   }
 
   function hasActiveDownloads() {
+    for (const m of (data && data.mlx_models) || []) {
+      if (isDownloading(m.download)) return true;
+    }
     for (const f of (data && data.families) || []) {
       for (const m of f.models || []) {
         for (const v of m.variants || []) if (isDownloading(v.download)) return true;
@@ -243,13 +302,14 @@ export function mount(root) {
     const title = found.kind === "variant"
       ? `Download ${found.model.label} · ${found.item.label}`
       : `Download ${found.item.label}`;
+    const pathHint = (data && data.platform === "win32") ? "F:\\LLM" : "~/Models";
     const dlg = modal({
       title,
       body: `<div style="display:flex;flex-direction:column;gap:14px">
         <div class="faint" style="font-size:12.5px">Size: <b class="num" style="color:var(--fg)">${bytes(found.item.size_bytes)}</b>${found.item.fit && found.item.fit.reason ? ` · ${esc(found.item.fit.reason)}` : ""}</div>
         <div class="field">
           <div class="fl"><span>Destination folder</span></div>
-          <div class="input-group"><input id="dlDir" class="mono" value="${esc(defaultDir)}" placeholder="F:\\LLM" spellcheck="false"></div>
+          <div class="input-group"><input id="dlDir" class="mono" value="${esc(defaultDir)}" placeholder="${esc(pathHint)}" spellcheck="false"></div>
           <div class="help">Leave as your models folder to keep downloads in one place.</div>
         </div>
         ${visAddon ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
@@ -292,13 +352,14 @@ export function mount(root) {
   // ---------------------------------------------------------------- add from folder dialog
   function openAddFolder() {
     const defDir = ((data && data.hardware && data.hardware.models_dir) || "");
+    const folderHint = (data && data.platform === "win32") ? "F:\\LLM\\my-model" : "~/Models";
     const dlg = modal({
       title: "Add models from folder",
       body: `<div style="display:flex;flex-direction:column;gap:12px">
-        <div style="font-size:12.5px">Scan a local directory for downloaded model weights, safetensors, GGUF files, or tokenizers and register anything recognized.</div>
+        <div style="font-size:12.5px">Scan a local directory for downloaded model weights, MLX safetensors, GGUF files, or tokenizers and register anything recognized.</div>
         <div class="field">
           <div class="fl"><span>Folder path</span></div>
-          <div class="input-group"><input id="afDir" class="mono" value="${esc(defDir)}" placeholder="F:\\LLM\\my-model" spellcheck="false"></div>
+          <div class="input-group"><input id="afDir" class="mono" value="${esc(defDir)}" placeholder="${esc(folderHint)}" spellcheck="false"></div>
         </div>
         <div id="afOut"></div>
       </div>`,
@@ -344,6 +405,44 @@ export function mount(root) {
     if (b) { filter = b.dataset.v; renderTable(); }
   });
   $("#libQ", root).addEventListener("input", (e) => { query = e.target.value.trim().toLowerCase(); renderTable(); });
+  $("#libMlxPanel", root).addEventListener("click", async (e) => {
+    const dlBtn = e.target.closest("#mlxDlBtn");
+    if (dlBtn) {
+      const inp = $("#mlxRepoIn", root);
+      const repo_id = inp ? inp.value.trim() : "";
+      if (!repo_id) { toast("Enter a Hugging Face repo ID (owner/repo)", "err"); return; }
+      dlBtn.classList.add("busy"); dlBtn.disabled = true;
+      try {
+        await post("/api/models/download", { repo_id });
+        toast(`Started downloading ${repo_id}`);
+        if (inp) inp.value = "";
+        await load();
+      } catch (err) {
+        toast("Download failed: " + err.message, "err");
+      } finally {
+        dlBtn.classList.remove("busy"); dlBtn.disabled = false;
+      }
+      return;
+    }
+    const canMlx = e.target.closest("[data-cancel-mlx]");
+    if (canMlx) {
+      try { await post("/api/models/download/cancel", { repo_id: canMlx.dataset.cancelMlx }); toast("Download cancelled"); load(); }
+      catch (err) { toast(err.message, "err"); }
+      return;
+    }
+    const retryMlx = e.target.closest("[data-retry-mlx]");
+    if (retryMlx) {
+      const repo_id = retryMlx.dataset.retryMlx;
+      try { await post("/api/models/download", { repo_id }); toast(`Retrying ${repo_id}`); load(); }
+      catch (err) { toast(err.message, "err"); }
+      return;
+    }
+    const rmMlx = e.target.closest("[data-rm-mlx]");
+    if (rmMlx) {
+      try { await del(`/api/models/mlx/${enc(rmMlx.dataset.rmMlx)}`); toast("Removed from list"); load(); }
+      catch (err) { toast(err.message, "err"); }
+    }
+  });
   $("#libPanel", root).addEventListener("click", async (e) => {
     const dlVar = e.target.closest("[data-dl-var]");
     if (dlVar && !dlVar.disabled) { openDownloadDialog({ variantKey: dlVar.dataset.dlVar }); return; }
@@ -374,6 +473,7 @@ export function mount(root) {
       loadErr = e;
     }
     renderSummary();
+    renderMlxPanel();
     renderTable();
     if (alive && hasActiveDownloads()) timer = setTimeout(() => { if (!document.hidden) load(); }, 1500);
   }

@@ -70,6 +70,15 @@ type PageId =
   | "settings"
   | "system";
 
+const IS_MACOS = (() => {
+  try {
+    return typeof (ServerHost as any).osName === "function" && (ServerHost as any).osName() === "macos";
+  } catch {
+    return false;
+  }
+})();
+const MOD_KEY = IS_MACOS ? "⌘" : "Ctrl+";
+
 function startHostOnce(): { ok: boolean; url: string; error: string } {
   try {
     // 0 = the host's default port (8093, or WHIZZFER_UI_PORT for a dev/demo server).
@@ -372,7 +381,7 @@ export function WhizzferApp() {
       keywords: ["theme", "appearance", "dark", "light"],
       hint: "Appearance",
     });
-    items.push({ id: "act:sidebar", label: sidebarCollapsed() ? "Expand sidebar" : "Collapse sidebar", group: "Actions", hint: "Ctrl+B" });
+    items.push({ id: "act:sidebar", label: sidebarCollapsed() ? "Expand sidebar" : "Collapse sidebar", group: "Actions", hint: `${MOD_KEY}B` });
     return items;
   });
 
@@ -542,8 +551,8 @@ export function WhizzferApp() {
       >
         <View
           style={{
-            width: Math.max(sidebarW(), TOP_CLUSTER_W),
-            paddingLeft: 12,
+            width: Math.max(sidebarW(), IS_MACOS ? TOP_CLUSTER_W + 66 : TOP_CLUSTER_W),
+            paddingLeft: IS_MACOS ? 78 : 12,
             flexDirection: "row",
             alignItems: "center",
             gap: 2,
@@ -565,7 +574,7 @@ export function WhizzferApp() {
           />
           <ChromeIconBtn icon={arrowLeftIcon} label="Back" disabled={!canBack()} onPress={() => goHistory(-1)} />
           <ChromeIconBtn icon={arrowRightIcon} label="Forward" disabled={!canFwd()} onPress={() => goHistory(1)} />
-          <ChromeIconBtn icon={searchIcon} label="Search (Ctrl+K)" active={paletteOpen()} onPress={() => paletteOpen.set(true)} />
+          <ChromeIconBtn icon={searchIcon} label={`Search (${MOD_KEY}K)`} active={paletteOpen()} onPress={() => paletteOpen.set(true)} />
         </View>
 
         {/* Breadcrumb, aligned with the canvas content */}
@@ -633,16 +642,18 @@ export function WhizzferApp() {
             label={themeMode() === "dark" ? "Switch to light theme" : "Switch to dark theme"}
             onPress={() => setThemeMode(themeMode() === "dark" ? "light" : "dark")}
           />
-          <View style={{ width: 1, height: 16, backgroundColor: P().line, marginHorizontal: 2 }} />
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
-            <WindowControlBtn control="minimize" icon={winMinIcon} label="Minimize" />
-            <WindowControlBtn
-              control="maximize"
-              icon={windowState()?.mode === "maximized" ? winRestoreIcon : winMaxIcon}
-              label={windowState()?.mode === "maximized" ? "Restore" : "Maximize"}
-            />
-            <WindowControlBtn control="close" icon={winCloseIcon} label="Close" />
-          </View>
+          <If when={!IS_MACOS}>
+            <View style={{ width: 1, height: 16, backgroundColor: P().line, marginHorizontal: 2 }} />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 2 }}>
+              <WindowControlBtn control="minimize" icon={winMinIcon} label="Minimize" />
+              <WindowControlBtn
+                control="maximize"
+                icon={windowState()?.mode === "maximized" ? winRestoreIcon : winMaxIcon}
+                label={windowState()?.mode === "maximized" ? "Restore" : "Maximize"}
+              />
+              <WindowControlBtn control="close" icon={winCloseIcon} label="Close" />
+            </View>
+          </If>
         </View>
       </View>
 
@@ -970,8 +981,8 @@ mount(() => (
   <Window
     id="main"
     title="Whizzfer"
-    // Hidden system title bar with app-drawn compact window controls (see WindowControlBtn).
-    titleBar={{ style: "hidden", height: TITLEBAR_H, controls: "app" }}
+    // Native traffic lights on macOS; app-drawn compact window controls on Windows/Linux.
+    titleBar={{ style: "hidden", height: TITLEBAR_H, controls: IS_MACOS ? "system" : "app" }}
     defaultSize={{ width: 1380, height: 860 }}
     minSize={{ width: 1080, height: 680 }}
     defaultPosition="center"

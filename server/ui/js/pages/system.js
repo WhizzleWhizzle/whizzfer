@@ -315,10 +315,15 @@ export function mount(root) {
           </div>`).join("") || `<div class="ri faint">No checks returned.</div>`}
         </div>
         <div style="display:flex;flex-direction:column">
-          <table class="t compact">
-            <thead><tr><th>#</th><th>GPU</th><th class="r">Memory</th><th>Compute</th><th>Driver</th></tr></thead>
-            <tbody>${gpus.length ? gpus.map((g) => `<tr><td class="num">${g.index}</td><td style="font-weight:500">${esc(shortGpu(g.name))}</td><td class="r num">${gb(g.mem_total_mb)} GB</td><td class="num">${esc(g.compute_cap || "–")}</td><td class="mono muted">${esc(g.driver || "–")}</td></tr>`).join("") : `<tr><td colspan="5" class="faint">nvidia-smi did not answer</td></tr>`}</tbody>
-          </table>
+          ${setup.sys_platform === "darwin" || (gpus[0] && gpus[0].unified)
+            ? `<table class="t compact">
+                <thead><tr><th>#</th><th>Apple Silicon</th><th class="r">GPU Budget</th><th class="r">Unified RAM</th></tr></thead>
+                <tbody>${gpus.length ? gpus.map((g) => `<tr><td class="num">${g.index}</td><td style="font-weight:500">${esc(shortGpu(g.name))} <span class="badge plain">Unified</span></td><td class="r num">${gb(g.mem_total_mb)} GB</td><td class="r num">${g.system_ram_mb ? gb(g.system_ram_mb) + " GB" : "–"}</td></tr>`).join("") : `<tr><td colspan="4" class="faint">No unified GPU information available</td></tr>`}</tbody>
+              </table>`
+            : `<table class="t compact">
+                <thead><tr><th>#</th><th>GPU</th><th class="r">Memory</th><th>Compute</th><th>Driver</th></tr></thead>
+                <tbody>${gpus.length ? gpus.map((g) => `<tr><td class="num">${g.index}</td><td style="font-weight:500">${esc(shortGpu(g.name))}</td><td class="r num">${gb(g.mem_total_mb)} GB</td><td class="num">${esc(g.compute_cap || "–")}</td><td class="mono muted">${esc(g.driver || "–")}</td></tr>`).join("") : `<tr><td colspan="5" class="faint">nvidia-smi did not answer</td></tr>`}</tbody>
+              </table>`}
           ${dll ? `<div style="padding:12px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--fg-3)">
             <b style="color:var(--fg-2);font-weight:500">Engine build:</b> ${dll.ok ? `Present${dll.modified ? ` (${esc(dateShort(dll.modified))})` : ""}${featText ? ` · ${esc(featText)}` : ""}` : `Missing${dll.problem ? ` (${esc(dll.problem)})` : ""}`}
           </div>` : ""}

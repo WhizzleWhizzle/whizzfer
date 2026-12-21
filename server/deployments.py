@@ -79,7 +79,7 @@ def migrate(raw):
         raw["installs"] = installs
         raw.setdefault("workspace", dict(WORKSPACE_DEFAULTS, models_dir=_guess_models_dir(s)))
         changed = True
-    for k, d in (("installs", {}), ("api_keys", []), ("workspace", dict(WORKSPACE_DEFAULTS))):
+    for k, d in (("installs", {}), ("mlx_installs", {}), ("api_keys", []), ("workspace", dict(WORKSPACE_DEFAULTS))):
         if k not in raw:
             raw[k] = d
             changed = True
@@ -165,6 +165,48 @@ class Store:
                              "or digit")
         if any(o["name"] == name for o in others):
             raise ValueError(f"name: a deployment named {name!r} already exists")
+        eng_req = (d.get("engine") or "").strip()
+        is_generic = catalog.is_generic_engine(eng_req)
+        if is_generic:
+            e = catalog.engine(eng_req)
+            if not e or not e.get("available"):
+                raise ValueError(f"engine: {eng_req!r} is not available")
+            sv = d.get("settings") or {}
+            if not isinstance(sv, dict):
+                raise ValueError("settings: must be an object")
+            bad = [k for k in sv if k in MANAGED]
+            if bad:
+                raise ValueError(f"settings: {', '.join(bad)} apply to the whole workspace, not a deployment")
+            vals, errs = cfg.validate(sv, partial=True)
+            if errs:
+                raise ValueError("settings: " + "; ".join(errs))
+            target_key = "mlx_model" if eng_req == "mlx" else "exo_model"
+            raw_model = str(d.get("model") or "").strip()
+            target_val = str(vals.get(target_key) or "").strip()
+            if not target_val and raw_model and raw_model not in ("mlx-custom", "exo-custom"):
+                target_val = raw_model
+            if not target_val:
+                raise ValueError(f"{target_key}: specify a Hugging Face repo ID or local MLX folder")
+            model_id = raw_model if (raw_model and raw_model not in ("mlx-custom", "exo-custom")) else target_val
+            vals[target_key] = target_val
+            variant_id = str(d.get("variant") or eng_req).strip() or eng_req
+            preset = d.get("preset") or None
+            if preset is not None and preset not in cfg.PRESETS:
+                raise ValueError(f"preset: unknown preset {preset!r} (presets: {', '.join(cfg.PRESETS)})")
+            gpus = d.get("gpus", "auto")
+            if gpus != "auto":
+                ok_gpus = (
+                    isinstance(gpus, list)
+                    and len(set(gpus)) == len(gpus)
+                    and all(isinstance(g, int) and not isinstance(g, bool) and 0 <= g < 64 for g in gpus)
+                    and ((eng_req == "mlx" and len(gpus) <= 1) or (eng_req == "exo" and len(gpus) == 0))
+                )
+                if not ok_gpus:
+                    raise ValueError(f"gpus: 'auto' or {'[]/[0]' if eng_req == 'mlx' else '[]'} for {eng_req}")
+            return {"name": name, "model": model_id, "variant": variant_id, "engine": eng_req, "preset": preset,
+                    "settings": vals, "gpus": gpus, "autostart": bool(d.get("autostart", False)),
+                    "created": int(d.get("created") or time.time())}
+
         m, v = catalog.variant(d.get("model"), d.get("variant"))
         if not m:
             raise ValueError(f"model: unknown model {d.get('model')!r}")
@@ -219,10 +261,10 @@ class Store:
             for k in ("name", "model", "variant", "engine", "preset", "gpus", "autostart"):
                 if k in patch:
                     cur[k] = patch[k]
-            if "model" in patch and "variant" not in patch:
+            if "model" in patch and "variant" not in patch and not catalog.is_generic_engine(cur.get("engine")):
                 m, v = catalog.variant(patch["model"])
                 cur["variant"] = v["id"] if v else None
-            if ("model" in patch or "variant" in patch) and "engine" not in patch:
+            if ("model" in patch or "variant" in patch) and "engine" not in patch and not catalog.is_generic_engine(cur.get("engine")):
                 cur["engine"] = None
             if "settings" in patch:
                 cur["settings"] = {k: v for k, v in (patch["settings"] or {}).items() if v is not None}
@@ -260,9 +302,46 @@ class Store:
             if errs:
                 raise ValueError("; ".join(errs))
             v.update(o)
-        if d["engine"] in ("qwen4", "m5", "mg"):
+        if d["engine"] in ("qwen4", "m5", "mg", "mlx", "exo"):
             v["active_model"] = d["engine"]
+        if d["engine"] == "mlx":
+            if not v.get("mlx_model"):
+                v["mlx_model"] = d["model"]
+            # If mlx_model matches a locally installed MLX repo_id, resolve to its local path on disk
+            mlx_inst = (self.raw().get("mlx_installs") or {}).get(v["mlx_model"])
+            if isinstance(mlx_inst, dict) and mlx_inst.get("path") and os.path.isdir(mlx_inst["path"]):
+                v["mlx_model"] = mlx_inst["path"]
+        elif d["engine"] == "exo":
+            if not v.get("exo_model"):
+                v["exo_model"] = d["model"]
         return v
+
+    # ---- generic MLX installs
+    def mlx_installs(self):
+        return {k: dict(v) for k, v in (self.raw().get("mlx_installs") or {}).items()}
+
+    def set_mlx_install(self, key, info):
+        key = str(key or "").strip()
+        if not key:
+            raise ValueError("mlx install key is required")
+        def fn(raw):
+            mi = dict(raw.get("mlx_installs") or {})
+            cur = dict(mi.get(key) or {})
+            cur.update(info or {})
+            cur.setdefault("id", key)
+            mi[key] = cur
+            raw["mlx_installs"] = mi
+            return cur
+        return self._edit(fn)
+
+    def remove_mlx_install(self, key):
+        def fn(raw):
+            mi = dict(raw.get("mlx_installs") or {})
+            if key not in mi:
+                raise KeyError(key)
+            del mi[key]
+            raw["mlx_installs"] = mi
+        self._edit(fn)
 
     # ---- installs
     def installs(self):
