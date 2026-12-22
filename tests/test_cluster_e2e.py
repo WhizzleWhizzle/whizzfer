@@ -2246,6 +2246,49 @@ class TestLaunchAgentPathAndThunderboltPreference(unittest.TestCase):
         self.assertEqual(failover_events, [])
         self.assertEqual(called_hosts[-2:], ["169.254.208.28", "192.168.1.242"])
 
+    def test_worker_self_restart_execv_runs_on_main_thread(self):
+        from server.cluster.tls import ClusterPKI
+        from server.cluster.worker import WorkerDaemon
+
+        home = os.path.join(self.tmp, "restart_worker")
+        pki = ClusterPKI(os.path.join(self.tmp, "pki"))
+        pki.ensure_initialized()
+        issued = pki.issue_node_cert("node_r", "restart-worker", ips=["127.0.0.1"])
+        os.makedirs(os.path.join(home, "pki"), exist_ok=True)
+        for fname, key in (("ca.crt", "ca_pem"), ("worker.crt", "cert_pem"), ("worker.key", "key_pem")):
+            with open(os.path.join(home, "pki", fname), "w", encoding="utf-8") as f:
+                f.write(issued[key])
+
+        port = _free_port()
+        worker = WorkerDaemon(home=home, host="127.0.0.1", port=port, advertise_mdns=False, allow_self_restart=True)
+        exec_calls = []
+        orig_execv = os.execv
+
+        def fake_execv(exe, argv):
+            exec_calls.append((exe, list(argv), threading.current_thread() is threading.main_thread()))
+
+        def trigger_restart():
+            time.sleep(0.15)
+            worker._restart_requested = True
+            worker.stop()
+
+        os.execv = fake_execv
+        try:
+            t = threading.Thread(target=trigger_restart, daemon=True)
+            t.start()
+            worker.start(blocking=True)
+            t.join(timeout=2.0)
+        finally:
+            os.execv = orig_execv
+
+        self.assertEqual(len(exec_calls), 1)
+        exe, argv, is_main = exec_calls[0]
+        self.assertEqual(exe, sys.executable)
+        self.assertTrue(is_main)
+        self.assertIn("--home", argv)
+        self.assertLess(argv.index("--home"), argv.index("serve"))
+        self.assertIn(str(port), argv)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

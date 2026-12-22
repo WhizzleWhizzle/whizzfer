@@ -300,6 +300,8 @@ class WorkerDaemon:
         self._server_thread: threading.Thread | None = None
         self._mdns_proc: subprocess.Popen | None = None
         self._stop_event = threading.Event()
+        self._blocking: bool = False
+        self._restart_requested: bool = False
         self.actual_port: int = self.port
 
     def _get_probe(self, force: bool = False) -> dict:
@@ -521,7 +523,8 @@ class WorkerDaemon:
 
         will_restart = bool(restart and self.allow_self_restart)
         if will_restart:
-            threading.Thread(target=self._delayed_restart, daemon=True).start()
+            self._restart_requested = True
+            threading.Thread(target=self._delayed_restart, daemon=False).start()
 
         return {
             "ok": True,
@@ -530,13 +533,30 @@ class WorkerDaemon:
             "restarting": will_restart,
         }
 
+    def _restart_argv(self) -> list[str]:
+        return [
+            sys.executable,
+            "-m",
+            "server.cluster.worker",
+            "--home",
+            str(self.paths.home),
+            "serve",
+            "--host",
+            str(self.host),
+            "--port",
+            str(self.port),
+        ]
+
     def _delayed_restart(self) -> None:
         time.sleep(0.5)
+        if self._blocking:
+            # Trigger serve_forever() to return so the main thread executes os.execv cleanly.
+            self.stop()
+            return
         try:
-            self.stop_rank({"all": True})
             self.stop()
         finally:
-            os.execv(sys.executable, [sys.executable, "-m", "server.cluster.worker", "serve", "--port", str(self.port)])
+            os.execv(sys.executable, self._restart_argv())
 
     def sync_shards(self, payload: dict) -> dict:
         """Download assigned model shards from HF or Primary's LAN Range proxy with SSD quota checks."""
@@ -836,10 +856,13 @@ class WorkerDaemon:
         self._start_mdns()
 
         if blocking:
+            self._blocking = True
             try:
                 self._server.serve_forever(poll_interval=0.25)
             finally:
                 self.stop()
+            if self._restart_requested:
+                os.execv(sys.executable, self._restart_argv())
         else:
             self._server_thread = threading.Thread(
                 target=self._server.serve_forever,
