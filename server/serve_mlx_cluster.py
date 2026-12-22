@@ -1248,7 +1248,7 @@ class ClusterMLXEngine:
                 yield detok.last_segment, None, False, None
 
     def _run_generation_core(self, prompt_str, tail_ids, sess, max_tokens, temp, top_p, top_k, min_p,
-                             repeat_penalty, images=None, msgs=None, seed=None):
+                             repeat_penalty, images=None, msgs=None, seed=None, use_spec=False):
         """Run distributed or local generation, yielding (piece, token_id, from_draft, resp_obj)."""
         if seed is not None:
             try:
@@ -1305,13 +1305,13 @@ class ClusterMLXEngine:
 
         # Fastpath 2: Distributed speculative decoding in TP mode with draft model on Primary
         if (
-            self.cluster_mode == "tp"
+            use_spec
+            and self.cluster_mode == "tp"
             and self.world_size > 1
             and self.spec_mode in ("auto", "draft")
             and self.num_draft_tokens > 0
             and fp is not None
             and hasattr(fp, "distributed_speculative_generate")
-            and (self.draft_model is not None or self.rank > 0)
         ):
             try:
                 import mlx.core as mx
@@ -1398,6 +1398,13 @@ class ClusterMLXEngine:
         """Rank 0 entry point: broadcasts generate command to workers, then runs lockstep generation."""
         if self.degraded:
             raise RuntimeError(self.degraded_reason or "cluster is in degraded state")
+        use_spec = bool(
+            self.cluster_mode == "tp"
+            and self.world_size > 1
+            and self.draft_model is not None
+            and self.spec_mode in ("auto", "draft")
+            and self.num_draft_tokens > 0
+        )
         if self.rank == 0 and self.world_size > 1:
             cmd = {
                 "cmd": "generate",
@@ -1411,12 +1418,13 @@ class ClusterMLXEngine:
                 "min_p": float(min_p),
                 "repeat_penalty": float(repeat_penalty),
                 "seed": seed,
+                "use_spec": use_spec,
             }
             self._safe_broadcast(cmd)
         try:
             yield from self._run_generation_core(
                 prompt_str, tail_ids, sess, max_tokens, temp, top_p, top_k, min_p,
-                repeat_penalty, images=images, msgs=msgs, seed=seed,
+                repeat_penalty, images=images, msgs=msgs, seed=seed, use_spec=use_spec,
             )
         except Exception as e:
             if self.world_size > 1:
@@ -1466,6 +1474,7 @@ class ClusterMLXEngine:
                         min_p=float(cmd.get("min_p") or 0.0),
                         repeat_penalty=float(cmd.get("repeat_penalty") or 1.0),
                         seed=cmd.get("seed"),
+                        use_spec=bool(cmd.get("use_spec", False)),
                     ):
                         if tok_id is not None:
                             gen_ids.append(int(tok_id))
