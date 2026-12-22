@@ -52,7 +52,9 @@ from httpguard import local_request_ok, read_body  # noqa: E402
 
 MODEL_ID = "mlx-cluster"
 LIVE_KEYS = [
+    "mlx_spec_mode",
     "mlx_num_draft_tokens",
+    "mlx_ngram_draft_tokens",
     "mlx_kv_bits",
     "mlx_kv_group_size",
     "mlx_max_kv_size",
@@ -748,9 +750,15 @@ class ClusterMLXEngine:
         if errs:
             raise ValueError("; ".join(errs))
         with self.state_lock:
+            if "mlx_spec_mode" in vals:
+                self.values["mlx_spec_mode"] = str(vals["mlx_spec_mode"]).lower()
+                if "cluster_spec_mode" not in vals:
+                    self.spec_mode = "off" if vals["mlx_spec_mode"] == "plain" else str(vals["mlx_spec_mode"]).lower()
             if "mlx_num_draft_tokens" in vals:
                 self.num_draft_tokens = vals["mlx_num_draft_tokens"]
                 self.values["mlx_num_draft_tokens"] = self.num_draft_tokens
+            if "mlx_ngram_draft_tokens" in vals:
+                self.values["mlx_ngram_draft_tokens"] = vals["mlx_ngram_draft_tokens"]
             if "mlx_kv_bits" in vals:
                 self.kv_bits_raw = str(vals["mlx_kv_bits"]).lower()
                 self.values["mlx_kv_bits"] = self.kv_bits_raw
@@ -1001,6 +1009,33 @@ class ClusterMLXEngine:
                 sess["tokens"] = []
 
             tail_ids = prompt_ids[reused:] if reused > 0 else prompt_ids
+            sess["_full_prompt_ids"] = list(prompt_ids)
+            if self.draft_model is not None and not self.is_vlm and self._cache_mod is not None:
+                d_cache = sess.get("draft_cache")
+                d_reused = 0
+                if d_cache is not None and cached_toks:
+                    cur_dl = _cache_len(d_cache)
+                    dlcp = min(_lcp_len(cached_toks, prompt_ids), cur_dl, max(0, len(prompt_ids) - 1))
+                    if dlcp > 0 and cur_dl >= dlcp:
+                        ddrop = cur_dl - dlcp
+                        if ddrop == 0:
+                            d_reused = dlcp
+                        elif (
+                            hasattr(self._cache_mod, "can_trim_prompt_cache")
+                            and self._cache_mod.can_trim_prompt_cache(d_cache)
+                            and self._cache_mod.trim_prompt_cache(d_cache, ddrop) == ddrop
+                        ):
+                            d_reused = dlcp
+                        else:
+                            d_cache = self._cache_mod.make_prompt_cache(self.draft_model)
+                    elif cur_dl > 0:
+                        d_cache = self._cache_mod.make_prompt_cache(self.draft_model)
+                else:
+                    d_cache = self._cache_mod.make_prompt_cache(self.draft_model)
+                sess["draft_cache"] = d_cache
+                sess["_draft_tail_ids"] = prompt_ids[d_reused:] if d_reused > 0 else prompt_ids
+            else:
+                sess["_draft_tail_ids"] = None
             return sess["id"], sess, reused, tail_ids
 
     def evict_sessions(self, sid=None, idle=False, broadcast=True):
@@ -1368,28 +1403,79 @@ class ClusterMLXEngine:
             except Exception as e:
                 print(f"[rank {self.rank}] MTPRunner fallback: {e}", flush=True)
 
-        # Standard mlx_lm.stream_generate across TP/PP/solo
+        # Standard mlx_lm.stream_generate or dual-cache spec / n-gram across solo/TP/PP
         mlx_lm = self._mlx_lm
-        use_solo_draft = (
+        ngram_k = int(self.values.get("mlx_ngram_draft_tokens") if self.values.get("mlx_ngram_draft_tokens") is not None else 6)
+        use_solo_spec = (
             self.world_size == 1
-            and self.draft_model is not None
-            and self.spec_mode in ("auto", "draft")
-            and self.num_draft_tokens > 0
+            and self.spec_mode not in ("off", "plain")
+            and (
+                (self.draft_model is not None and self.num_draft_tokens > 0 and self.spec_mode in ("auto", "draft", "spec", "hybrid"))
+                or (ngram_k > 0 and self.spec_mode in ("auto", "ngram", "hybrid"))
+            )
         )
+        if use_solo_spec:
+            try:
+                import mlx_spec as _mlx_spec
+                spec_mode = "ngram" if self.spec_mode == "ngram" else ("spec" if self.spec_mode == "draft" else "auto")
+                full_ids = (sess.get("_full_prompt_ids") if sess else None) or tail_ids
+                if self.draft_model is not None and sess is not None and sess.get("draft_cache") is None:
+                    sess["draft_cache"] = self._cache_mod.make_prompt_cache(self.draft_model) if self._cache_mod else None
+                rep = _mlx_spec.SpecDecodeReport()
+                gen = _mlx_spec.speculative_generate_tokens(
+                    self.model,
+                    self.tokenizer,
+                    full_ids,
+                    tail_ids=tail_ids,
+                    prompt_cache=cache,
+                    draft_model=self.draft_model if spec_mode in ("auto", "spec") else None,
+                    draft_cache=sess.get("draft_cache") if (sess and spec_mode in ("auto", "spec")) else None,
+                    draft_tail_ids=sess.get("_draft_tail_ids") if (sess and spec_mode in ("auto", "spec")) else None,
+                    mode=spec_mode,
+                    num_draft_tokens=self.num_draft_tokens,
+                    ngram_draft_tokens=ngram_k,
+                    max_tokens=max_tokens,
+                    sampler=sampler,
+                    logits_processors=logits_procs,
+                    temp=temp,
+                    kv_bits=self.kv_bits,
+                    kv_group_size=self.kv_group_size,
+                    seed=seed,
+                    report=rep,
+                )
+                detok = getattr(self.tokenizer, "detokenizer", None)
+                use_detok = detok is not None and hasattr(detok, "reset") and hasattr(detok, "add_token")
+                if use_detok:
+                    detok.reset()
+                for tid, from_draft, _src in gen:
+                    if use_detok:
+                        detok.add_token(tid)
+                        piece = detok.last_segment
+                    elif hasattr(self.tokenizer, "decode"):
+                        piece = self.tokenizer.decode([tid])
+                    else:
+                        piece = ""
+                    yield piece, tid, from_draft, rep
+                if use_detok and hasattr(detok, "finalize"):
+                    detok.finalize()
+                    if detok.last_segment:
+                        yield detok.last_segment, None, False, rep
+                return
+            except Exception as e:
+                print(f"[rank {self.rank}] solo mlx_spec fallback: {e}", flush=True)
+
         kw = {
             "max_tokens": max_tokens,
             "sampler": sampler,
             "logits_processors": logits_procs,
-            "prompt_cache": cache if not use_solo_draft else None,
+            "prompt_cache": cache,
             "kv_bits": self.kv_bits,
             "kv_group_size": self.kv_group_size if self.kv_bits is not None else None,
             "max_kv_size": self.max_kv_size if self.max_kv_size > 0 else None,
-            "draft_model": self.draft_model if use_solo_draft else None,
-            "num_draft_tokens": self.num_draft_tokens if use_solo_draft else None,
         }
         kw = {k: v for k, v in kw.items() if v is not None}
         kw = _filter_kwargs(mlx_lm.stream_generate, kw)
-        prompt_arg = tail_ids if (cache is not None and not use_solo_draft) else prompt_str
+        prompt_arg = tail_ids if (cache is not None) else prompt_str
         for resp in mlx_lm.stream_generate(self.model, self.tokenizer, prompt=prompt_arg, **kw):
             yield getattr(resp, "text", ""), getattr(resp, "token", None), bool(getattr(resp, "from_draft", False)), resp
 

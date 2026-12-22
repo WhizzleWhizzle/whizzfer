@@ -157,15 +157,15 @@ def snapshot_caches(caches: Sequence[Any]) -> CacheSnapshot:
     for c in caches:
         if c is None:
             entries.append({"kind": "none"})
-        elif isinstance(c, ArraysCache):
+        elif isinstance(c, ArraysCache) or (type(c).__name__ == "ArraysCache" and hasattr(c, "cache")):
             has_recurrent = True
             has_non_trimmable = True
             entries.append(
                 {
                     "kind": "arrays_cache",
                     "cache": [_cow_handle(a) for a in c.cache],
-                    "left_padding": _cow_handle(c.left_padding),
-                    "lengths": _cow_handle(c.lengths),
+                    "left_padding": _cow_handle(getattr(c, "left_padding", None)),
+                    "lengths": _cow_handle(getattr(c, "lengths", None)),
                 }
             )
         elif isinstance(c, RotatingKVCache):
@@ -261,8 +261,10 @@ def restore_caches(
             continue
         elif kind == "arrays_cache":
             c.cache = [_cow_handle(a) for a in entry["cache"]]
-            c.left_padding = _cow_handle(entry["left_padding"])
-            c.lengths = _cow_handle(entry["lengths"])
+            if hasattr(c, "left_padding"):
+                c.left_padding = _cow_handle(entry["left_padding"])
+            if hasattr(c, "lengths"):
+                c.lengths = _cow_handle(entry["lengths"])
             restored += 1
         elif kind == "rotating_kv":
             c.keys = _cow_handle(entry["keys"])
@@ -686,11 +688,14 @@ def distributed_speculative_generate(
             if n_acc < k_synced:
                 d_trim = max(k_synced - n_acc - 1, 0)
                 drb = restore_caches(draft_cache, draft_snap, trim_tokens=d_trim)
-                if drb["needs_replay"] and n_acc > 0:
-                    # Replay accepted tokens through draft model to keep recurrent state exact
-                    d_replay = mx.concatenate(
-                        [draft_y, mx.array(synced_draft_ids[: max(0, n_acc - 1)], dtype=mx.uint32)]
-                    )
+                if drb["needs_replay"]:
+                    # Replay draft_y + all accepted draft tokens so recurrent draft state stays exact
+                    if n_acc > 0:
+                        d_replay = mx.concatenate(
+                            [draft_y, mx.array(synced_draft_ids[:n_acc], dtype=mx.uint32)]
+                        )
+                    else:
+                        d_replay = draft_y
                     draft_model(d_replay[None], cache=draft_cache)
                     mx.eval([c.state for c in draft_cache])
 

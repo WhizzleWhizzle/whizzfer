@@ -36,13 +36,16 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import chat_parse as cparse  # noqa: E402
+import mlx_spec  # noqa: E402
 import responses_api as rapi  # noqa: E402
 import settings as cfg  # noqa: E402
 from httpguard import local_request_ok, read_body  # noqa: E402
 
 MODEL_ID = "mlx-local"
 LIVE_KEYS = [
+    "mlx_spec_mode",
     "mlx_num_draft_tokens",
+    "mlx_ngram_draft_tokens",
     "mlx_kv_bits",
     "mlx_kv_group_size",
     "mlx_max_kv_size",
@@ -53,7 +56,9 @@ LIVE_KEYS = [
     "mlx_repeat_penalty",
 ]
 MLX_MODES = {
+    "auto": {"label": "Auto (draft + n-gram)"},
     "spec": {"label": "Speculative (draft model)"},
+    "ngram": {"label": "Prompt lookup (n-gram, 0 RAM)"},
     "plain": {"label": "Plain decoding"},
     "off": {"label": "Plain decoding"},
 }
@@ -289,7 +294,9 @@ class MLXEngine:
             raise ValueError("mlx_model is required (set a Hugging Face repo ID or local MLX folder)")
         self.draft_ref = (draft_ref if draft_ref is not None else values.get("mlx_draft_model") or "").strip()
         self.ctx = int(values.get("mlx_ctx") or 32768)
-        self.num_draft_tokens = int(values.get("mlx_num_draft_tokens") or 3)
+        self.spec_mode = str(values.get("mlx_spec_mode") or "auto").strip().lower()
+        self.num_draft_tokens = int(values.get("mlx_num_draft_tokens") if values.get("mlx_num_draft_tokens") is not None else 5)
+        self.ngram_draft_tokens = int(values.get("mlx_ngram_draft_tokens") if values.get("mlx_ngram_draft_tokens") is not None else 8)
         self.kv_bits_raw = str(values.get("mlx_kv_bits") or "none").lower()
         self.kv_group_size = int(values.get("mlx_kv_group_size") or 64)
         self.max_kv_size = int(values.get("mlx_max_kv_size") or 0)
@@ -323,7 +330,9 @@ class MLXEngine:
         wants_vlm = bool(isinstance(self.config_obj.get("vision_config"), dict) or isinstance(self.config_obj.get("visual"), dict) or has_pre)
         self.is_vlm = False
         self.model = None
+        self.text_model = None
         self.tokenizer = None
+        self.text_tokenizer = None
         self.processor = None
         self.draft_model = None
         self._mlx_lm = None
@@ -338,23 +347,38 @@ class MLXEngine:
                 self.model, self.processor = loaded[0], loaded[1]
                 self.tokenizer = getattr(self.processor, "tokenizer", self.processor)
                 self.is_vlm = True
+                lm_sub = getattr(self.model, "language_model", None)
+                if lm_sub is not None and callable(lm_sub):
+                    self.text_model = lm_sub
             except Exception as e:
                 print(f"mlx-vlm load skipped ({e}); falling back to mlx-lm text mode", flush=True)
 
+        import mlx_lm
+        self._mlx_lm = mlx_lm
+        load_kw = _filter_kwargs(mlx_lm.load, {"tokenizer_config": tok_cfg} if tok_cfg else {})
+
         if not self.is_vlm:
-            import mlx_lm
-            self._mlx_lm = mlx_lm
-            load_kw = _filter_kwargs(mlx_lm.load, {"tokenizer_config": tok_cfg} if tok_cfg else {})
             loaded = mlx_lm.load(resolved_ref, **load_kw)
             self.model, self.tokenizer = loaded[0], loaded[1]
-            if self.draft_ref:
-                d_path = os.path.abspath(os.path.expanduser(self.draft_ref))
-                d_ref = d_path if os.path.isdir(d_path) else self.draft_ref
-                d_loaded = mlx_lm.load(d_ref, **load_kw)
-                self.draft_model = d_loaded[0]
+            self.text_model = self.model
+            self.text_tokenizer = self.tokenizer
+        elif self.text_model is not None:
+            try:
+                from mlx_lm.tokenizer_utils import TokenizerWrapper
+                self.text_tokenizer = (
+                    self.tokenizer if isinstance(self.tokenizer, TokenizerWrapper) else TokenizerWrapper(self.tokenizer)
+                )
+            except Exception:
+                self.text_tokenizer = self.tokenizer
+
+        if self.draft_ref and self.text_model is not None:
+            d_path = os.path.abspath(os.path.expanduser(self.draft_ref))
+            d_ref = d_path if os.path.isdir(d_path) else self.draft_ref
+            d_loaded = mlx_lm.load(d_ref, **load_kw)
+            self.draft_model = d_loaded[0]
 
         self._cache_mod = None
-        if not self.is_vlm:
+        if self.text_model is not None:
             try:
                 from mlx_lm.models import cache as cache_mod
                 self._cache_mod = cache_mod
@@ -369,11 +393,32 @@ class MLXEngine:
 
     @property
     def mode(self):
-        return "spec" if (self.draft_model is not None and self.num_draft_tokens > 0) else "plain"
+        if self.text_model is None or self.spec_mode in ("plain", "off"):
+            return "plain"
+        has_draft = self.draft_model is not None and self.num_draft_tokens > 0
+        has_ngram = self.ngram_draft_tokens > 0
+        if self.spec_mode in ("auto", "hybrid"):
+            if has_draft and has_ngram:
+                return "hybrid"
+            if has_draft:
+                return "spec"
+            if has_ngram:
+                return "ngram"
+            return "plain"
+        if self.spec_mode in ("spec", "draft"):
+            return "spec" if has_draft else "plain"
+        if self.spec_mode == "ngram":
+            return "ngram" if has_ngram else "plain"
+        return "plain"
 
     @property
     def active_drafts(self):
-        return self.num_draft_tokens if self.draft_model is not None else 0
+        m = self.mode
+        if m in ("hybrid", "spec"):
+            return self.num_draft_tokens
+        if m == "ngram":
+            return self.ngram_draft_tokens
+        return 0
 
     def set_live(self, patch):
         if not isinstance(patch, dict):
@@ -385,9 +430,15 @@ class MLXEngine:
         if errs:
             raise ValueError("; ".join(errs))
         with self.state_lock:
+            if "mlx_spec_mode" in vals:
+                self.spec_mode = str(vals["mlx_spec_mode"]).strip().lower()
+                self.values["mlx_spec_mode"] = self.spec_mode
             if "mlx_num_draft_tokens" in vals:
                 self.num_draft_tokens = vals["mlx_num_draft_tokens"]
                 self.values["mlx_num_draft_tokens"] = self.num_draft_tokens
+            if "mlx_ngram_draft_tokens" in vals:
+                self.ngram_draft_tokens = vals["mlx_ngram_draft_tokens"]
+                self.values["mlx_ngram_draft_tokens"] = self.ngram_draft_tokens
             if "mlx_kv_bits" in vals:
                 self.kv_bits_raw = str(vals["mlx_kv_bits"]).lower()
                 self.values["mlx_kv_bits"] = self.kv_bits_raw
@@ -459,18 +510,43 @@ class MLXEngine:
             ids = list(tok(prompt_str)["input_ids"])
         return prompt_str, ids
 
-    def _new_prompt_cache(self):
+    def _new_prompt_cache(self, target_model=None):
         if self._cache_mod is None or not hasattr(self._cache_mod, "make_prompt_cache"):
+            return None
+        mdl = target_model if target_model is not None else self.text_model
+        if mdl is None:
             return None
         kw = {}
         if self.max_kv_size > 0:
             kw["max_kv_size"] = self.max_kv_size
         return self._cache_mod.make_prompt_cache(
-            self.model, **_filter_kwargs(self._cache_mod.make_prompt_cache, kw)
+            mdl, **_filter_kwargs(self._cache_mod.make_prompt_cache, kw)
         )
 
+    def _reuse_or_reset_cache(self, cache, cached_toks, prompt_ids, target_model=None):
+        """Reuse longest common prefix in `cache` (zero-drop for ArraysCache, trim for KVCache)."""
+        if cache is not None and cached_toks and self.text_model is not None:
+            cur_len = _cache_len(cache)
+            lcp = _lcp_len(cached_toks, prompt_ids)
+            lcp = min(lcp, cur_len, max(0, len(prompt_ids) - 1))
+            if lcp > 0 and cur_len >= lcp:
+                drop = cur_len - lcp
+                if drop == 0:
+                    return cache, lcp
+                if (
+                    self._cache_mod is not None
+                    and hasattr(self._cache_mod, "can_trim_prompt_cache")
+                    and self._cache_mod.can_trim_prompt_cache(cache)
+                ):
+                    trimmed = self._cache_mod.trim_prompt_cache(cache, drop)
+                    if trimmed == drop:
+                        return cache, lcp
+        if self.text_model is not None:
+            return self._new_prompt_cache(target_model=target_model), 0
+        return None, 0
+
     def prepare_session_cache(self, prompt_ids, req_sid=None, preview=""):
-        """Find or create a session KV cache, trim to longest common prefix, and return (sid, sess, reused_n, tail_ids)."""
+        """Find or create a session dual KV cache, trim to longest common prefix, and return (sid, sess, reused_n, tail_ids)."""
         with self.state_lock:
             sess = None
             reused = 0
@@ -494,6 +570,7 @@ class MLXEngine:
                     "id": sid,
                     "tokens": [],
                     "cache": self._new_prompt_cache(),
+                    "draft_cache": self._new_prompt_cache(target_model=self.draft_model) if self.draft_model is not None else None,
                     "cache_cfg": (self.kv_bits_raw, self.kv_group_size, self.max_kv_size),
                     "n_tokens": 0,
                     "kv_bytes": 0,
@@ -507,6 +584,7 @@ class MLXEngine:
                 while len(self.sessions_map) > self.max_sessions:
                     old_sid, old_s = self.sessions_map.popitem(last=False)
                     old_s["cache"] = None
+                    old_s["draft_cache"] = None
                     if self.current_sid == old_sid:
                         self.current_sid = None
                 _mx_clear_cache()
@@ -515,55 +593,36 @@ class MLXEngine:
             if preview and not sess.get("preview"):
                 sess["preview"] = preview
 
-            # Reset session cache if KV quantization / rotating size settings changed since creation
+            # Reset session caches if KV quantization / rotating size settings changed since creation
             cur_cache_cfg = (self.kv_bits_raw, self.kv_group_size, self.max_kv_size)
             if sess.get("cache_cfg") != cur_cache_cfg:
-                sess["cache"] = self._new_prompt_cache() if (not self.is_vlm and self.draft_model is None) else None
+                sess["cache"] = self._new_prompt_cache() if self.text_model is not None else None
+                sess["draft_cache"] = (
+                    self._new_prompt_cache(target_model=self.draft_model)
+                    if (self.text_model is not None and self.draft_model is not None)
+                    else None
+                )
                 sess["cache_cfg"] = cur_cache_cfg
                 sess["tokens"] = []
 
-            # Compute reusable prefix against cached token sequence
             cached_toks = sess.get("tokens") or []
-            cache = sess.get("cache")
-            if cache is not None and cached_toks and not self.is_vlm and self.draft_model is None:
-                cur_len = _cache_len(cache)
-                lcp = _lcp_len(cached_toks, prompt_ids)
-                # Clamp to both actual KV cache length and len(prompt_ids) - 1 so off-by-one tail never wipes cache
-                lcp = min(lcp, cur_len, max(0, len(prompt_ids) - 1))
-                if lcp > 0 and cur_len >= lcp:
-                    drop = cur_len - lcp
-                    if drop == 0:
-                        reused = lcp
-                    elif self._cache_mod is not None and hasattr(self._cache_mod, "can_trim_prompt_cache"):
-                        if self._cache_mod.can_trim_prompt_cache(cache):
-                            trimmed = self._cache_mod.trim_prompt_cache(cache, drop)
-                            if trimmed == drop:
-                                reused = lcp
-                            else:
-                                sess["cache"] = self._new_prompt_cache()
-                                sess["tokens"] = []
-                                reused = 0
-                        else:
-                            sess["cache"] = self._new_prompt_cache()
-                            sess["tokens"] = []
-                            reused = 0
-                    else:
-                        sess["cache"] = self._new_prompt_cache()
-                        sess["tokens"] = []
-                        reused = 0
-                elif cur_len > 0:
-                    sess["cache"] = self._new_prompt_cache()
-                    sess["tokens"] = []
-                    reused = 0
+            sess["cache"], reused = self._reuse_or_reset_cache(
+                sess.get("cache"), cached_toks, prompt_ids, target_model=self.text_model
+            )
+            if self.draft_model is not None and self.text_model is not None:
+                sess["draft_cache"], draft_reused = self._reuse_or_reset_cache(
+                    sess.get("draft_cache"), cached_toks, prompt_ids, target_model=self.draft_model
+                )
+                sess["_draft_tail_ids"] = prompt_ids[draft_reused:] if draft_reused > 0 else prompt_ids
             else:
-                if not self.is_vlm and self.draft_model is None:
-                    sess["cache"] = self._new_prompt_cache()
-                else:
-                    sess["cache"] = None
+                sess["draft_cache"] = None
+                sess["_draft_tail_ids"] = None
+
+            if reused == 0:
                 sess["tokens"] = []
-                reused = 0
 
             tail_ids = prompt_ids[reused:] if reused > 0 else prompt_ids
+            sess["_full_prompt_ids"] = list(prompt_ids)
             return sess["id"], sess, reused, tail_ids
 
     def evict_sessions(self, sid=None, idle=False):
@@ -576,12 +635,14 @@ class MLXEngine:
                         s = self.sessions_map.pop(k)
                         freed += int(s.get("kv_bytes") or 0)
                         s["cache"] = None
+                        s["draft_cache"] = None
                         evicted.append(k)
             elif sid:
                 s = self.sessions_map.pop(sid, None)
                 if s is not None:
                     freed += int(s.get("kv_bytes") or 0)
                     s["cache"] = None
+                    s["draft_cache"] = None
                     evicted.append(sid)
                     if self.current_sid == sid:
                         self.current_sid = None
@@ -686,8 +747,8 @@ class MLXEngine:
             "position": pos,
             "loaded_s": round(self.loaded_s, 2),
             "uptime_s": round(time.time() - self.started, 1),
-            "mtp": has_draft,
-            "can_switch": has_draft,
+            "mtp": has_draft or (self.text_model is not None and self.ngram_draft_tokens > 0),
+            "can_switch": self.text_model is not None,
             "mode": self.mode,
             "modes": {k: m["label"] for k, m in MLX_MODES.items() if k != "off"},
             "spec": self.active_drafts,
@@ -701,6 +762,8 @@ class MLXEngine:
                 "mlx": True,
                 "vision": self.is_vlm,
                 "draft_model": has_draft,
+                "ngram_lookup": self.text_model is not None,
+                "dual_cache_spec": self.text_model is not None,
                 "responses_api": True,
                 "kv_cache": True,
                 "multi_session": True,
@@ -721,8 +784,9 @@ class MLXEngine:
             }
 
     def generate_stream(self, msgs, prompt_str, tail_ids, images, sess, max_tokens, temp, top_p, top_k, min_p, repeat_penalty):
-        """Yield (piece_text, token_id, from_draft, resp_obj) tuples from mlx_lm or mlx_vlm."""
-        if self.is_vlm:
+        """Yield (piece_text, token_id, from_draft, resp_obj) tuples from mlx_lm, mlx_spec, or mlx_vlm."""
+        # Use mlx_vlm when images are actually provided OR when no text_model sub-module exists
+        if self.is_vlm and (images or self.text_model is None):
             mlx_vlm = self._mlx_vlm
             # Format VLM prompt using mlx_vlm.prompt_utils when images are present
             vlm_prompt = prompt_str
@@ -757,24 +821,70 @@ class MLXEngine:
                 yield text, None, False, res
             return
 
-        # Text LLM via mlx_lm.stream_generate
-        mlx_lm = self._mlx_lm
+        # Text LLM (or VLM text-only fast-path): dual-cache speculative &/or zero-RAM n-gram
         sampler = _make_sampler(temp, top_p, top_k, min_p)
         logits_procs = _make_logits_processors(repeat_penalty)
+        active_mode = self.mode
+        text_model = self.text_model or self.model
+        text_tok = self.text_tokenizer or self.tokenizer
+
+        if active_mode in ("hybrid", "spec", "ngram") or self.is_vlm:
+            report = mlx_spec.SpecDecodeReport()
+            full_prompt_ids = (sess.get("_full_prompt_ids") if sess else None) or tail_ids
+            detok = getattr(text_tok, "detokenizer", None)
+            use_detok = detok is not None and hasattr(detok, "reset") and hasattr(detok, "add_token")
+            if use_detok:
+                detok.reset()
+
+            gen = mlx_spec.speculative_generate_tokens(
+                text_model,
+                text_tok,
+                full_prompt_ids,
+                tail_ids=tail_ids,
+                prompt_cache=sess.get("cache") if sess else None,
+                draft_model=self.draft_model if active_mode in ("hybrid", "spec") else None,
+                draft_cache=sess.get("draft_cache") if (sess and active_mode in ("hybrid", "spec")) else None,
+                draft_tail_ids=sess.get("_draft_tail_ids") if (sess and active_mode in ("hybrid", "spec")) else None,
+                mode=active_mode,
+                num_draft_tokens=self.num_draft_tokens,
+                ngram_draft_tokens=self.ngram_draft_tokens,
+                max_tokens=max_tokens,
+                sampler=sampler,
+                logits_processors=logits_procs,
+                temp=temp,
+                kv_bits=self.kv_bits,
+                kv_group_size=self.kv_group_size,
+                report=report,
+            )
+            for tok_id, from_draft, _src in gen:
+                if use_detok:
+                    detok.add_token(tok_id)
+                    piece = detok.last_segment
+                elif hasattr(text_tok, "decode"):
+                    piece = text_tok.decode([tok_id])
+                else:
+                    piece = ""
+                yield piece, tok_id, from_draft, report
+            if use_detok and hasattr(detok, "finalize"):
+                detok.finalize()
+                if detok.last_segment:
+                    yield detok.last_segment, None, False, report
+            return
+
+        # Plain text LLM via native mlx_lm.stream_generate
+        mlx_lm = self._mlx_lm
         kw = {
             "max_tokens": max_tokens,
             "sampler": sampler,
             "logits_processors": logits_procs,
-            "prompt_cache": sess.get("cache") if (sess and sess.get("cache") is not None and self.draft_model is None) else None,
+            "prompt_cache": sess.get("cache") if (sess and sess.get("cache") is not None) else None,
             "kv_bits": self.kv_bits,
             "kv_group_size": self.kv_group_size if self.kv_bits is not None else None,
             "max_kv_size": self.max_kv_size if self.max_kv_size > 0 else None,
-            "draft_model": self.draft_model if (self.draft_model is not None and self.num_draft_tokens > 0) else None,
-            "num_draft_tokens": self.num_draft_tokens if (self.draft_model is not None and self.num_draft_tokens > 0) else None,
         }
         kw = {k: v for k, v in kw.items() if v is not None}
         kw = _filter_kwargs(mlx_lm.stream_generate, kw)
-        prompt_arg = tail_ids if (sess and sess.get("cache") is not None and self.draft_model is None) else prompt_str
+        prompt_arg = tail_ids if (sess and sess.get("cache") is not None) else prompt_str
         for resp in mlx_lm.stream_generate(self.model, self.tokenizer, prompt=prompt_arg, **kw):
             piece = getattr(resp, "text", "")
             tok_id = getattr(resp, "token", None)
@@ -871,11 +981,21 @@ def make_handler(eng, port, defaults):
                         if m not in MLX_MODES:
                             return self._err(400, f"unknown mode {m!r}")
                         if m in ("plain", "off"):
-                            eng.set_live({"mlx_num_draft_tokens": 0})
+                            eng.set_live({"mlx_spec_mode": "plain"})
+                        elif m == "ngram":
+                            eng.set_live({
+                                "mlx_spec_mode": "ngram",
+                                "mlx_ngram_draft_tokens": max(1, eng.ngram_draft_tokens or 6),
+                            })
+                        elif m == "auto":
+                            eng.set_live({"mlx_spec_mode": "auto"})
                         else:
                             if eng.draft_model is None:
-                                return self._err(400, "cannot enable speculative mode: no mlx_draft_model is loaded")
-                            eng.set_live({"mlx_num_draft_tokens": max(1, eng.num_draft_tokens or 3)})
+                                return self._err(400, "cannot enable draft speculative mode: no mlx_draft_model is loaded (use mode 'ngram' for zero-RAM prompt lookup)")
+                            eng.set_live({
+                                "mlx_spec_mode": "spec",
+                                "mlx_num_draft_tokens": max(1, eng.num_draft_tokens or 4),
+                            })
                     else:
                         eng.set_live(body)
                 except ValueError as e:
@@ -1132,7 +1252,9 @@ def make_handler(eng, port, defaults):
                     g_tps = float(gen_tps_report) if gen_tps_report else (n_out / max(t2 - t_first, 1e-9))
 
                     drafting = None
-                    if req_drafts > 0 and draft_steps > 0:
+                    if isinstance(last_resp_obj, mlx_spec.SpecDecodeReport):
+                        drafting = last_resp_obj.to_drafting_dict(n_out)
+                    elif req_drafts > 0 and draft_steps > 0:
                         prop = draft_steps * req_drafts
                         rate = draft_acc / max(prop, 1)
                         drafting = {
@@ -1146,7 +1268,7 @@ def make_handler(eng, port, defaults):
                         "predicted_ms": gen_ms,
                         "prompt_per_second": p_tps,
                         "predicted_per_second": g_tps,
-                        "mode": "spec" if req_drafts > 0 else "plain",
+                        "mode": eng.mode,
                         "spec": req_drafts,
                         "drafting": drafting,
                         "sampling": {"temperature": temp, "top_p": top_p, "top_k": top_k, "min_p": min_p},
