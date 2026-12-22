@@ -2037,5 +2037,215 @@ class TestRegressionBugFixes(unittest.TestCase):
         self.assertIn('cluster: "cluster"', router_txt)
 
 
+class TestLaunchAgentPathAndThunderboltPreference(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="whz_test_tb_path_")
+        self.addCleanup(lambda: shutil.rmtree(self.tmp, ignore_errors=True))
+
+    def test_installer_and_launch_agent_include_usr_sbin_and_lint(self):
+        from server.cluster.installer import (
+            render_installer_script,
+            render_worker_launch_agent_plist,
+        )
+        from server.cluster.probes import _probe_env, extract_thunderbolt_ipv4
+
+        script = render_installer_script("https://192.168.1.236:8094", token="123456")
+        self.assertGreaterEqual(script.count("/usr/sbin:/sbin"), 3)
+        script_path = os.path.join(self.tmp, "install.sh")
+        with open(script_path, "w", encoding="utf-8") as f:
+            f.write(script)
+        chk = subprocess.run(["bash", "-n", script_path], capture_output=True, text=True)
+        self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
+        plist = render_worker_launch_agent_plist("/Users/testuser")
+        self.assertIn("<key>EnvironmentVariables</key>", plist)
+        self.assertIn("/usr/sbin:/sbin", plist)
+        self.assertIn("/Users/testuser/Applications/WhizzferWorker.app/Contents/MacOS/WhizzferWorker", plist)
+        plist_path = os.path.join(self.tmp, "com.whizzfer.worker.plist")
+        with open(plist_path, "w", encoding="utf-8") as f:
+            f.write(plist)
+        if shutil.which("plutil"):
+            pl = subprocess.run(["plutil", "-lint", plist_path], capture_output=True, text=True)
+            self.assertEqual(pl.returncode, 0, msg=pl.stdout + pl.stderr)
+
+        # Stripped LaunchAgent PATH must still get /usr/sbin and /sbin in _probe_env()
+        old_path = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = "/usr/bin:/bin"
+            env_path = _probe_env()["PATH"].split(os.pathsep)
+            self.assertIn("/usr/sbin", env_path)
+            self.assertIn("/sbin", env_path)
+        finally:
+            if old_path is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = old_path
+
+        # extract_thunderbolt_ipv4 prefers connected TB ports over merely interface_up ports
+        tb_probe = {
+            "thunderbolt": [
+                {"port": "Thunderbolt 1", "ipv4": "169.254.1.10", "connected": False, "interface_up": True},
+                {"port": "Thunderbolt 2", "ipv4": "169.254.208.28", "connected": True, "interface_up": True},
+            ]
+        }
+        self.assertEqual(extract_thunderbolt_ipv4(tb_probe), "169.254.208.28")
+        self.assertEqual(
+            extract_thunderbolt_ipv4({"thunderbolt": [tb_probe["thunderbolt"][0]]}),
+            "169.254.1.10",
+        )
+        self.assertIsNone(extract_thunderbolt_ipv4({"thunderbolt": []}))
+
+    def test_planner_prefers_thunderbolt_ips_and_falls_back_in_mixed_cluster(self):
+        from server.cluster.planner import plan_cluster_deployment
+
+        primary = {
+            "id": "node_primary",
+            "name": "Primary Mac",
+            "role": "primary",
+            "host": "192.168.1.236",
+            "lan_ip": "192.168.1.236",
+            "tb_ip": "169.254.217.199",
+            "ram_total_gb": 24.0,
+            "wired_limit_gb": 17.7,
+            "bandwidth_gbs": 273.0,
+            "online": True,
+            "enabled": True,
+        }
+        tb_worker = {
+            "id": "node_mini",
+            "name": "Mac mini",
+            "role": "secondary",
+            "host": "169.254.208.28",
+            "lan_ip": "192.168.1.242",
+            "tb_ip": "169.254.208.28",
+            "ram_total_gb": 16.0,
+            "wired_limit_gb": 11.8,
+            "bandwidth_gbs": 120.0,
+            "online": True,
+            "enabled": True,
+        }
+        wifi_worker = {
+            "id": "node_wifi",
+            "name": "MacBook Air",
+            "role": "secondary",
+            "host": "192.168.1.245",
+            "lan_ip": "192.168.1.245",
+            "tb_ip": "",
+            "ram_total_gb": 16.0,
+            "wired_limit_gb": 11.8,
+            "bandwidth_gbs": 100.0,
+            "online": True,
+            "enabled": True,
+        }
+        model_info = {"name": "test-32l", "num_layers": 32, "weights_gb": 20.0, "model_type": "qwen3"}
+
+        # All-TB cluster -> hostfile uses direct 169.254.x.x Thunderbolt IPs
+        plan_tb = plan_cluster_deployment(model_info, [primary, tb_worker], parallelism="pp")
+        self.assertEqual(plan_tb["backend"], "ring")
+        hosts_tb = [entry[0].split(":")[0] for entry in plan_tb["hostfile"]]
+        self.assertEqual(hosts_tb, ["169.254.217.199", "169.254.208.28"])
+
+        # Mixed TB + Wi-Fi cluster -> all ranks cleanly fall back to routable LAN IPs
+        plan_mixed = plan_cluster_deployment(model_info, [primary, tb_worker, wifi_worker], parallelism="pp")
+        hosts_mixed = [entry[0].split(":")[0] for entry in plan_mixed["hostfile"]]
+        self.assertEqual(hosts_mixed, ["192.168.1.236", "192.168.1.242", "192.168.1.245"])
+
+    def test_coordinator_auto_upgrades_to_thunderbolt_and_falls_back_to_lan(self):
+        import deployments as dep
+        from server.cluster.coordinator import ClusterCoordinator
+
+        cfg_path = os.path.join(self.tmp, "whizzfer.json")
+        store = dep.Store(cfg_path)
+        store.ensure_migrated()
+
+        coord = ClusterCoordinator(
+            store,
+            models_dir_fn=lambda: self.tmp,
+            work_dir_fn=lambda: os.path.join(self.tmp, "work"),
+            control_port=0,
+            bind_host="127.0.0.1",
+            heartbeat_interval_s=10.0,
+        )
+        # Simulate Primary having an active Thunderbolt IPv4
+        with coord._lock:
+            coord._live["node_primary"]["probe"] = {
+                "hostname": "primary",
+                "ips": ["192.168.1.236", "169.254.217.199"],
+                "thunderbolt": [
+                    {"port": "Thunderbolt 1", "ipv4": "169.254.217.199", "connected": True, "interface_up": True}
+                ],
+                "memory": {"total_gb": 24.0, "wired_limit_gb": 17.7, "wired_used_gb": 2.0},
+                "disk": {"total_gb": 500.0, "free_gb": 200.0},
+                "rdma": {"rdma_ready": False},
+            }
+
+        # Register a Secondary initially on LAN IP
+        def _seed(cl):
+            cl["nodes"]["node_sec"] = {
+                "id": "node_sec",
+                "name": "Mac mini",
+                "role": "secondary",
+                "host": "192.168.1.242",
+                "port": 8095,
+                "enabled": True,
+                "limits": {"ram_pct": 85, "wired_pct": 80, "ssd_pct": 80, "cpu_threads": 0},
+                "cert_fingerprint": "",
+                "added_at": time.time(),
+            }
+
+        coord._edit_cluster_state(_seed)
+
+        tb_worker_probe = {
+            "hostname": "mini",
+            "ips": ["192.168.1.242", "169.254.208.28"],
+            "thunderbolt": [
+                {"port": "Thunderbolt 2", "ipv4": "169.254.208.28", "connected": True, "interface_up": True}
+            ],
+            "memory": {"total_gb": 16.0, "wired_limit_gb": 11.8, "wired_used_gb": 1.0},
+            "disk": {"total_gb": 250.0, "free_gb": 100.0},
+            "rdma": {"rdma_ready": False},
+        }
+        tb_up = {"reachable": True}
+        called_hosts = []
+
+        def fake_tcp(host, port, timeout=0.5):
+            return host == "169.254.208.28" and tb_up["reachable"]
+
+        def fake_mtls(host, port, method, path, body=None, headers=None, timeout=5.0, raw_response=False):
+            called_hosts.append(host)
+            if host == "169.254.208.28" and not tb_up["reachable"]:
+                raise OSError("thunderbolt cable unplugged")
+            return 200, {"ok": True, "probe": tb_worker_probe, "jobs": {}}
+
+        coord._probe_tcp_reachable = fake_tcp
+        coord._raw_mtls_request = fake_mtls
+
+        # 1. Poll over LAN -> auto-upgrades stored host to direct TB IP & preserves fallback_host
+        node_before = coord._read_cluster_state()["nodes"]["node_sec"]
+        coord._poll_secondary("node_sec", node_before)
+        node_after = coord._read_cluster_state()["nodes"]["node_sec"]
+        self.assertEqual(node_after["host"], "169.254.208.28")
+        self.assertEqual(node_after["fallback_host"], "192.168.1.242")
+
+        # status() exposes tb_ip and lan_ip on both Primary and Secondary
+        st = coord.status()
+        by_id = {n["id"]: n for n in st["nodes"]}
+        self.assertEqual(by_id["node_primary"]["tb_ip"], "169.254.217.199")
+        self.assertEqual(by_id["node_sec"]["tb_ip"], "169.254.208.28")
+        self.assertEqual(by_id["node_sec"]["lan_ip"], "192.168.1.242")
+        self.assertEqual(by_id["node_sec"]["host"], "169.254.208.28")
+
+        # 2. Simulate TB disconnect -> _poll_secondary fails back seamlessly to LAN without going offline
+        tb_up["reachable"] = False
+        failover_events = []
+        coord.register_failover_callback(lambda nid, nd: failover_events.append(nid))
+        coord._poll_secondary("node_sec", node_after)
+        node_fb = coord._read_cluster_state()["nodes"]["node_sec"]
+        self.assertEqual(node_fb["host"], "192.168.1.242")
+        self.assertTrue(coord._live["node_sec"]["online"])
+        self.assertEqual(failover_events, [])
+        self.assertEqual(called_hosts[-2:], ["169.254.208.28", "192.168.1.242"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

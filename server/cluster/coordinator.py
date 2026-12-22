@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -16,8 +17,19 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from typing import Callable
 
-from .installer import build_worker_bundle_tarball, render_installer_script, render_tuning_plist
-from .probes import CLUSTER_REV, preflight_warnings, probe_local_node, run_link_microbenchmark
+from .installer import (
+    build_worker_bundle_tarball,
+    render_installer_script,
+    render_tuning_plist,
+    render_worker_launch_agent_plist,
+)
+from .probes import (
+    CLUSTER_REV,
+    extract_thunderbolt_ipv4,
+    preflight_warnings,
+    probe_local_node,
+    run_link_microbenchmark,
+)
 from .tls import (
     ClusterPKI,
     PairingTokenStore,
@@ -54,6 +66,25 @@ def _default_cluster_state(control_port: int) -> dict:
 
 def _repo_root() -> str:
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+def _is_link_local_ipv4(host: str | None) -> bool:
+    raw = str(host or "").strip()
+    if not raw:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw)
+        return addr.version == 4 and addr.is_link_local
+    except ValueError:
+        return False
+
+
+def _tcp_reachable(host: str, port: int, timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((str(host), int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def _validate_limits(patch: dict, base: dict | None = None) -> dict:
@@ -351,6 +382,51 @@ class ClusterCoordinator:
         if th is not None and th.is_alive() and th is not threading.current_thread():
             th.join(timeout=2.0)
 
+    def _probe_tcp_reachable(self, host: str, port: int, timeout: float = 0.5) -> bool:
+        return _tcp_reachable(host, port, timeout=timeout)
+
+    def _primary_tb_ipv4(self) -> str | None:
+        cl = self._read_cluster_state()
+        primary_id = cl.get("primary_id") or "node_primary"
+        with self._lock:
+            probe = (self._live.get(primary_id) or {}).get("probe")
+        return extract_thunderbolt_ipv4(probe)
+
+    def _maybe_prefer_thunderbolt_host(
+        self,
+        current_host: str,
+        port: int,
+        probe: dict | None,
+        fallback_host: str | None = None,
+    ) -> tuple[str, str | None]:
+        cur = str(current_host or "").strip()
+        fb = str(fallback_host or "").strip() or None
+        if cur and not _is_link_local_ipv4(cur) and not fb:
+            fb = cur
+        tb_ip = extract_thunderbolt_ipv4(probe)
+        if not tb_ip or tb_ip == cur:
+            return cur, fb
+        if not self._primary_tb_ipv4():
+            return cur, fb
+        if self._probe_tcp_reachable(tb_ip, port, timeout=0.5):
+            if cur and not _is_link_local_ipv4(cur):
+                fb = cur
+            return tb_ip, fb
+        return cur, fb
+
+    def _persist_node_host(self, nid: str, host: str, fallback_host: str | None = None) -> None:
+        def _upd(cl: dict):
+            nd = (cl.get("nodes") or {}).get(nid)
+            if not isinstance(nd, dict):
+                return
+            nd = dict(nd)
+            nd["host"] = host
+            if fallback_host:
+                nd["fallback_host"] = fallback_host
+            cl["nodes"][nid] = nd
+
+        self._edit_cluster_state(_upd)
+
     # ---- mTLS HTTP client to Secondary workers
     def worker_request(
         self,
@@ -370,16 +446,33 @@ class ClusterCoordinator:
             raise ValueError("cannot make remote worker_request to primary node")
         host = str(node["host"])
         port = int(node["port"])
-        return self._raw_mtls_request(
-            host,
-            port,
-            method,
-            path,
-            body=body,
-            headers=headers,
-            timeout=timeout,
-            raw_response=raw_response,
-        )
+        fallback_host = str(node.get("fallback_host") or "").strip()
+        try:
+            return self._raw_mtls_request(
+                host,
+                port,
+                method,
+                path,
+                body=body,
+                headers=headers,
+                timeout=timeout,
+                raw_response=raw_response,
+            )
+        except OSError:
+            if _is_link_local_ipv4(host) and fallback_host and fallback_host != host:
+                res = self._raw_mtls_request(
+                    fallback_host,
+                    port,
+                    method,
+                    path,
+                    body=body,
+                    headers=headers,
+                    timeout=timeout,
+                    raw_response=raw_response,
+                )
+                self._persist_node_host(node_id, fallback_host, fallback_host=fallback_host)
+                return res
+            raise
 
     def _raw_mtls_request(
         self,
@@ -467,31 +560,66 @@ class ClusterCoordinator:
     def _poll_secondary(self, nid: str, node: dict) -> None:
         t0 = time.perf_counter()
         was_online = bool((self._live.get(nid) or {}).get("online"))
+        active_host = str(node["host"])
+        port = int(node["port"])
+        fallback_host = str(node.get("fallback_host") or "").strip() or None
+        err = ""
+        code = 0
+        data: dict | bytes = {}
+
         try:
             code, data = self._raw_mtls_request(
-                str(node["host"]),
-                int(node["port"]),
+                active_host,
+                port,
                 "GET",
                 "/worker/health",
                 timeout=HEARTBEAT_HTTP_TIMEOUT_S,
             )
-            lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            if code == 200 and isinstance(data, dict) and data.get("ok"):
-                with self._lock:
-                    self._live[nid] = {
-                        "online": True,
-                        "status": "online",
-                        "last_seen": time.time(),
-                        "latency_ms": lat_ms,
-                        "probe": data.get("probe") or (self._live.get(nid) or {}).get("probe") or {},
-                        "jobs": data.get("jobs") or {},
-                        "versions": data.get("versions") or {},
-                        "error": None,
-                    }
-                return
-            err = f"HTTP {code}"
         except Exception as exc:
             err = str(exc)
+            # If the Thunderbolt link-local IP dropped, fail back seamlessly to LAN/fallback_host.
+            if _is_link_local_ipv4(active_host) and fallback_host and fallback_host != active_host:
+                try:
+                    t0 = time.perf_counter()
+                    code, data = self._raw_mtls_request(
+                        fallback_host,
+                        port,
+                        "GET",
+                        "/worker/health",
+                        timeout=HEARTBEAT_HTTP_TIMEOUT_S,
+                    )
+                    if code == 200 and isinstance(data, dict) and data.get("ok"):
+                        active_host = fallback_host
+                        self._persist_node_host(nid, fallback_host, fallback_host=fallback_host)
+                        err = ""
+                except Exception as fb_exc:
+                    err = f"{err}; fallback {fallback_host}: {fb_exc}"
+
+        lat_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if code == 200 and isinstance(data, dict) and data.get("ok"):
+            probe = data.get("probe") or (self._live.get(nid) or {}).get("probe") or {}
+            # Auto-upgrade Secondary from Wi-Fi/LAN to direct Thunderbolt IPv4 when reachable.
+            if not _is_link_local_ipv4(active_host):
+                new_host, new_fb = self._maybe_prefer_thunderbolt_host(
+                    active_host, port, probe, fallback_host=fallback_host
+                )
+                if new_host != active_host:
+                    self._persist_node_host(nid, new_host, fallback_host=new_fb)
+            with self._lock:
+                self._live[nid] = {
+                    "online": True,
+                    "status": "online",
+                    "last_seen": time.time(),
+                    "latency_ms": lat_ms,
+                    "probe": probe,
+                    "jobs": data.get("jobs") or {},
+                    "versions": data.get("versions") or {},
+                    "error": None,
+                }
+            return
+
+        if not err:
+            err = f"HTTP {code}"
 
         with self._lock:
             prev = dict(self._live.get(nid) or {})
@@ -654,13 +782,26 @@ class ClusterCoordinator:
                 "cluster_rev": vers.get("cluster_rev") or probe.get("cluster_rev") or CLUSTER_REV,
             }
             cert_fp = nd.get("cert_fingerprint") or ""
+            node_host = str(nd.get("host") or ("127.0.0.1" if is_primary else ""))
+            node_tb_ip = extract_thunderbolt_ipv4(probe) or ""
+            node_fb_host = str(nd.get("fallback_host") or "")
+            if node_fb_host and not _is_link_local_ipv4(node_fb_host):
+                node_lan_ip = node_fb_host
+            elif node_host and not _is_link_local_ipv4(node_host):
+                node_lan_ip = node_host
+            else:
+                picked_lan = pick_primary_lan_ip(probe.get("ips") or [])
+                node_lan_ip = picked_lan if picked_lan != "127.0.0.1" else node_host
 
             enriched.append({
                 "id": nid,
                 "node_id": nid,
                 "name": nd.get("name") or nid,
                 "role": "primary" if is_primary else "secondary",
-                "host": nd.get("host") or ("127.0.0.1" if is_primary else ""),
+                "host": node_host,
+                "tb_ip": node_tb_ip,
+                "lan_ip": node_lan_ip,
+                "fallback_host": node_fb_host,
                 "port": int(self.actual_port if is_primary else (nd.get("port") or DEFAULT_WORKER_PORT)),
                 "enabled": bool(nd.get("enabled", True)),
                 "online": online,
@@ -818,6 +959,11 @@ class ClusterCoordinator:
         if not host:
             host = client_ip if (client_ip and client_ip not in ("unknown", "")) else pick_primary_lan_ip(ips)
 
+        probe = payload.get("probe") if isinstance(payload.get("probe"), dict) else {}
+        tb_ip = extract_thunderbolt_ipv4(probe)
+        if tb_ip and tb_ip not in ips:
+            ips.append(tb_ip)
+
         node_id = "node_" + secrets.token_hex(4)
         issued = self._pki.issue_node_cert(
             node_id=node_id,
@@ -826,20 +972,23 @@ class ClusterCoordinator:
             dns_names=[hostname, name],
         )
 
-        probe = payload.get("probe") if isinstance(payload.get("probe"), dict) else {}
+        preferred_host, fallback_host = self._maybe_prefer_thunderbolt_host(host, port, probe)
 
         def _add(cl: dict):
-            cl.setdefault("nodes", {})[node_id] = {
+            rec = {
                 "id": node_id,
                 "name": name,
                 "role": "secondary",
-                "host": host,
+                "host": preferred_host,
                 "port": port,
                 "enabled": True,
                 "limits": dict(DEFAULT_NODE_LIMITS),
                 "cert_fingerprint": issued["fingerprint"],
                 "added_at": time.time(),
             }
+            if fallback_host:
+                rec["fallback_host"] = fallback_host
+            cl.setdefault("nodes", {})[node_id] = rec
 
         self._edit_cluster_state(_add)
 
@@ -886,19 +1035,27 @@ class ClusterCoordinator:
         name = str(data.get("name") or host)
         probe = data.get("probe") if isinstance(data.get("probe"), dict) else {}
 
+        existing_fb = str(((self._read_cluster_state().get("nodes") or {}).get(node_id) or {}).get("fallback_host") or "")
+        preferred_host, fallback_host = self._maybe_prefer_thunderbolt_host(
+            host, port, probe, fallback_host=existing_fb or None
+        )
+
         def _upsert(cl: dict):
             existing = cl.setdefault("nodes", {}).get(node_id) or {}
-            cl["nodes"][node_id] = {
+            rec = {
                 "id": node_id,
                 "name": existing.get("name") or name,
                 "role": "secondary",
-                "host": host,
+                "host": preferred_host,
                 "port": port,
                 "enabled": True,
                 "limits": dict(DEFAULT_NODE_LIMITS, **(existing.get("limits") or {})),
                 "cert_fingerprint": existing.get("cert_fingerprint") or "",
                 "added_at": existing.get("added_at") or time.time(),
             }
+            if fallback_host:
+                rec["fallback_host"] = fallback_host
+            cl["nodes"][node_id] = rec
             return cl["nodes"][node_id]
 
         rec = self._edit_cluster_state(_upsert)
@@ -955,6 +1112,8 @@ class ClusterCoordinator:
                 if not h:
                     raise ValueError("host cannot be empty")
                 nd["host"] = h
+                if not _is_link_local_ipv4(h):
+                    nd["fallback_host"] = h
             if "port" in patch and nd.get("role") != "primary":
                 p = int(patch["port"])
                 if not 1024 <= p <= 65535:
@@ -1082,6 +1241,9 @@ class ClusterCoordinator:
 
     def tuning_plist(self, ram_mb: int = 0, disable_bridge0: bool = False) -> str:
         return render_tuning_plist(wired_limit_mb=int(ram_mb or 0), disable_bridge0=bool(disable_bridge0))
+
+    def worker_launch_agent_plist(self, home_dir: str) -> str:
+        return render_worker_launch_agent_plist(home_dir)
 
     def push_worker_update(self, node_id: str, restart: bool = True) -> dict:
         tar_bytes, digest = self.worker_bundle_bytes()

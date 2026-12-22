@@ -48,12 +48,50 @@ _CHIP_BANDWIDTH_GBS: list[tuple[str, float]] = [
 _MAC_STUDIO_MODELS = {"Mac13,1", "Mac13,2", "Mac14,13", "Mac14,14", "Mac15,14", "Mac16,9"}
 
 
+_SYSTEM_PATH_ENTRIES = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def _probe_env() -> dict[str, str]:
+    env = dict(os.environ)
+    parts = [p for p in (env.get("PATH") or "").split(os.pathsep) if p]
+    for d in _SYSTEM_PATH_ENTRIES:
+        if d not in parts:
+            parts.append(d)
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+def _which_sys(name: str) -> str | None:
+    return shutil.which(name, path=_probe_env()["PATH"])
+
+
 def _run_cmd(cmd: list[str], timeout: float = 2.5) -> tuple[int, str, str]:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=_probe_env())
         return r.returncode, r.stdout or "", r.stderr or ""
     except (OSError, subprocess.TimeoutExpired) as exc:
         return -1, "", str(exc)
+
+
+def extract_thunderbolt_ipv4(probe: dict | None) -> str | None:
+    """Return the preferred IPv4 address of a connected/active Thunderbolt interface."""
+    if not isinstance(probe, dict):
+        return None
+    ports = probe.get("thunderbolt") or probe.get("tb_ports") or []
+    if isinstance(ports, dict):
+        ports = ports.get("ports") or []
+    fallback_ip: str | None = None
+    for port in ports:
+        if not isinstance(port, dict):
+            continue
+        ip = str(port.get("ipv4") or "").strip()
+        if not ip:
+            continue
+        if port.get("connected") or port.get("connected_to"):
+            return ip
+        if port.get("interface_up") and fallback_ip is None:
+            fallback_ip = ip
+    return fallback_ip
 
 
 def _sysctl(key: str, default: str = "") -> str:
@@ -344,7 +382,7 @@ def probe_rdma() -> dict:
     if platform.system() != "Darwin":
         return result
 
-    if shutil.which("rdma_ctl"):
+    if _which_sys("rdma_ctl"):
         rc, out, err = _run_cmd(["rdma_ctl", "status"], timeout=2.0)
         txt = (out or err).strip().lower()
         if "enabled" in txt:
@@ -354,7 +392,7 @@ def probe_rdma() -> dict:
         elif rc == 0 and txt:
             result["rdma_ctl_status"] = txt
 
-    if shutil.which("ibv_devices"):
+    if _which_sys("ibv_devices"):
         rc, out, _ = _run_cmd(["ibv_devices"], timeout=2.0)
         if rc == 0:
             for ln in out.splitlines():
@@ -368,7 +406,7 @@ def probe_rdma() -> dict:
                         "guid": parts[1] if len(parts) > 1 else "",
                     })
 
-    if shutil.which("ibv_devinfo") and result["devices"]:
+    if _which_sys("ibv_devinfo") and result["devices"]:
         rc, out, _ = _run_cmd(["ibv_devinfo", "-v"], timeout=2.5)
         if rc == 0 and out:
             cur_dev = None

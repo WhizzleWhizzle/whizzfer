@@ -116,7 +116,8 @@ def discover_local_ips() -> list[str]:
 
     # Parse ifconfig on macOS/BSD/Linux (fast, catches LAN, TB, and Tailscale 100.64.0.0/10)
     try:
-        r = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=2)
+        ifconfig_bin = shutil.which("ifconfig") or ("/sbin/ifconfig" if os.path.exists("/sbin/ifconfig") else "ifconfig")
+        r = subprocess.run([ifconfig_bin], capture_output=True, text=True, timeout=2)
         if r.returncode == 0:
             for m in IPV4_IFCONFIG_RE.finditer(r.stdout):
                 _add(m.group(1))

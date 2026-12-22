@@ -50,7 +50,7 @@ fi
 
 mkdir -p "$WORKER_HOME" "$RUNTIME_DIR" "$BIN_DIR" "$HOME/Applications"
 
-export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${{PATH:-}}"
 if ! command -v uv >/dev/null 2>&1; then
   echo "==> Installing uv..."
   curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -91,6 +91,7 @@ mv "$STAGE_DIR" "$RUNTIME_DIR"
 cat > "$BIN_DIR/whizzfer-worker" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${{PATH:-}}"
 WORKER_HOME="${{WHIZZFER_WORKER_HOME:-$HOME/.whizzfer-worker}}"
 export PYTHONPATH="$WORKER_HOME/runtime:${{PYTHONPATH:-}}"
 exec "$WORKER_HOME/.venv/bin/python" -m server.cluster.worker "$@"
@@ -102,6 +103,7 @@ mkdir -p "$APP_DIR/Contents/MacOS"
 cat > "$APP_DIR/Contents/MacOS/WhizzferWorker" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:${{PATH:-}}"
 WORKER_HOME="${{WHIZZFER_WORKER_HOME:-$HOME/.whizzfer-worker}}"
 export PYTHONPATH="$WORKER_HOME/runtime:${{PYTHONPATH:-}}"
 exec "$WORKER_HOME/.venv/bin/python" -m server.cluster.worker serve
@@ -153,6 +155,39 @@ else
   echo "    $BIN_DIR/whizzfer-worker join $PRIMARY_URL --token <6-DIGIT-CODE> --serve"
 fi
 """
+
+
+def render_worker_launch_agent_plist(home_dir: str) -> str:
+    """Render a user LaunchAgent plist for WhizzferWorker.app with /usr/sbin:/sbin in PATH."""
+    home = xml_escape(str(home_dir or "").rstrip("/"))
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+        '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+        '<plist version="1.0">\n'
+        "<dict>\n"
+        "  <key>Label</key>\n"
+        "  <string>com.whizzfer.worker</string>\n"
+        "  <key>ProgramArguments</key>\n"
+        "  <array>\n"
+        f"    <string>{home}/Applications/WhizzferWorker.app/Contents/MacOS/WhizzferWorker</string>\n"
+        "  </array>\n"
+        "  <key>EnvironmentVariables</key>\n"
+        "  <dict>\n"
+        "    <key>PATH</key>\n"
+        "    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n"
+        "  </dict>\n"
+        "  <key>RunAtLoad</key>\n"
+        "  <true/>\n"
+        "  <key>KeepAlive</key>\n"
+        "  <true/>\n"
+        "  <key>StandardOutPath</key>\n"
+        f"  <string>{home}/.whizzfer-worker/logs/worker.out.log</string>\n"
+        "  <key>StandardErrorPath</key>\n"
+        f"  <string>{home}/.whizzfer-worker/logs/worker.err.log</string>\n"
+        "</dict>\n"
+        "</plist>\n"
+    )
 
 
 def render_tuning_plist(wired_limit_mb: int = 0, disable_bridge0: bool = False) -> str:

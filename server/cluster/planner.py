@@ -378,7 +378,6 @@ def _normalize_nodes(nodes):
         chip = str(n.get("chip") or n.get("chip_name") or probe.get("chip") or "")
         bw_val = n.get("bw_gbps") or n.get("bandwidth_gbs") or probe.get("bandwidth_gbs")
         bw_gbps = float(bw_val) if (bw_val and float(bw_val) > 0) else infer_bandwidth_gbps(chip)
-        ip = str(n.get("tb_ip") or n.get("ip") or n.get("host") or n.get("lan_ip") or "127.0.0.1").strip()
 
         rdevs_raw = n.get("rdma_devices")
         if rdevs_raw is None:
@@ -387,6 +386,14 @@ def _normalize_nodes(nodes):
         tb_ports = n.get("tb_ports")
         if tb_ports is None:
             tb_ports = ptb_ports or probe.get("tb_ports") or []
+        tb_ip = str(n.get("tb_ip") or "").strip()
+        if not tb_ip:
+            for tp in tb_ports:
+                if isinstance(tp, dict) and tp.get("ipv4") and (tp.get("connected") or tp.get("connected_to")):
+                    tb_ip = str(tp["ipv4"]).strip()
+                    break
+        lan_ip = str(n.get("lan_ip") or n.get("ip") or n.get("host") or "127.0.0.1").strip()
+        ip = str(n.get("ip") or n.get("host") or lan_ip or "127.0.0.1").strip()
         rdma_ready = bool(n.get("rdma_ready") if "rdma_ready" in n else prdma.get("rdma_ready", False))
         tb_uuid = str(n.get("tb_uuid") or ptb.get("uuid") or ptb.get("domain_uuid") or "")
         if not tb_uuid:
@@ -410,7 +417,8 @@ def _normalize_nodes(nodes):
             "ssd_pct": round(ssd_pct, 1),
             "ssd_budget_gb": round(ssd_budget_gb, 2),
             "ip": ip,
-            "lan_ip": str(n.get("lan_ip") or ip),
+            "tb_ip": tb_ip,
+            "lan_ip": lan_ip,
             "ring_port": int(n.get("ring_port") or 32323),
             "tb_uuid": tb_uuid,
             "tb_ports": list(tb_ports),
@@ -435,6 +443,17 @@ def _normalize_nodes(nodes):
         p0 = primaries[0]
         rest = [n for n in active if n is not p0]
         ordered = [p0] + rest
+    # Prefer direct Thunderbolt link-local IPv4 across all ranks when every node has one;
+    # otherwise fall back any link-local host to its LAN IP so mixed TB + Wi-Fi clusters stay reachable.
+    if len(ordered) > 1 and all(n.get("tb_ip") for n in ordered):
+        for n in ordered:
+            n["ip"] = n["tb_ip"]
+    elif len(ordered) > 1:
+        for n in ordered:
+            if str(n.get("ip") or "").startswith("169.254."):
+                lan = str(n.get("lan_ip") or "").strip()
+                if lan and not lan.startswith("169.254."):
+                    n["ip"] = lan
     return ordered
 
 
