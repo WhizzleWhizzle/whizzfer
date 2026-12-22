@@ -204,6 +204,9 @@ SETTINGS = [
     S("mlx_ngram_draft_tokens", "Prompt-lookup n-gram draft tokens", "mlx", "int", 8,
       "Maximum tokens proposed per zero-RAM prompt-lookup n-gram match (0 = disabled).",
       apply=LIVE, lo=0, hi=16, step=1),
+    S("mlx_continuous_batching", "Continuous batching (concurrent requests)", "mlx", "bool", True,
+      "Automatically batch 2+ concurrent text requests via BatchGenerator to share a single weight read per step "
+      "(solo requests still use speculative + n-gram decoding).", apply=LIVE),
     S("mlx_ctx", "MLX context length", "mlx", "int", 32768,
       "Maximum context window advertised and enforced by serve_mlx.py.", lo=1024, hi=262144, step=1024, unit="tokens"),
     S("mlx_kv_bits", "KV cache quantization", "mlx", "choice", "none",

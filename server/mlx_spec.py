@@ -5,15 +5,18 @@ multiple lossless tokens per target forward pass via:
   1. ``PromptLookupNgram``: O(1) incremental CPU suffix index over prompt + generated
      tokens (0 extra GPU RAM, <0.05 ms lookup). Massive speedups on code edits,
      refactoring, RAG, JSON, and multi-turn chat.
-  2. Dual-cache draft-model speculation (e.g. ``Qwen3.5-0.8B-4bit`` -> ``Qwen3.5-9B-MLX-4bit``)
-     with confidence-gated adaptive draft length, full multi-turn prefix cache reuse
-     for BOTH target and draft models, and exact rollback on both pure ``KVCache``
-     (zero-copy trim) and hybrid SSM/GDN ``ArraysCache`` (snapshot + replay).
+  2. Dual-cache draft-model speculation (e.g. ``Qwen3.5-0.8B-4bit`` -> ``Qwen3.5-9B-MLX-4bit``
+     or ``Qwen3.5-35B-A3B``) with:
+       - Zero-replay ``GatedDeltaNet`` / ``ArraysCache`` speculative transactions
+         (``mlx_gdn_checkpoint.py``) eliminating the 2nd target/draft replay pass.
+       - Zero-sync GPU-pipelined draft + target verify bursts with ``@mx.compile``
+         reductions (one single ``mx.eval`` across K draft steps + target verify!).
+       - Full multi-turn prefix cache reuse for BOTH target and draft models.
   3. Hybrid cascade (``auto``): tries instant zero-RAM n-gram spans first, lazily
      batch-syncing the draft cache when falling back to the neural draft model.
 
 All modes are 100% lossless:
-  - ``temp == 0`` (greedy): exact argmax verification (bit-identical to plain decode).
+  - ``temp == 0`` (greedy): exact argmax verification.
   - ``temp > 0``: Leviathan et al. residual rejection sampling for draft models, and
     exact per-position target draw verification for n-gram candidates.
 """
@@ -63,6 +66,21 @@ except ImportError:
         snapshot_caches,
     )
 
+try:
+    import mlx_gdn_checkpoint as _gdn_ckpt
+except ImportError:
+    from server import mlx_gdn_checkpoint as _gdn_ckpt
+
+
+@mx.compile
+def _compiled_argmax_u32(logits: mx.array) -> mx.array:
+    return mx.argmax(logits, axis=-1).astype(mx.uint32)
+
+
+@mx.compile
+def _compiled_log_softmax(logits: mx.array) -> mx.array:
+    return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
 
 @dataclass
 class SpecDecodeReport:
@@ -80,6 +98,7 @@ class SpecDecodeReport:
     draft_steps: int = 0
     rollbacks: int = 0
     replays: int = 0
+    zero_replay_commits: int = 0
     skipped_low_conf: int = 0
     prompt_tps: float = 0.0
     generation_tps: float = 0.0
@@ -103,6 +122,7 @@ class SpecDecodeReport:
             "draft_accepted": self.draft_accepted,
             "rollbacks": self.rollbacks,
             "replays": self.replays,
+            "zero_replay_commits": self.zero_replay_commits,
         }
 
 
@@ -124,7 +144,6 @@ class PromptLookupNgram:
         self.min_n = max(1, int(min_n))
         self.max_n = max(self.min_n, int(max_n))
         self.tokens: List[int] = []
-        # n -> { tuple_of_n_ints : (latest_end_idx, prev_end_idx) }
         self._idx: Dict[int, Dict[Tuple[int, ...], Tuple[int, int]]] = {
             n: {} for n in range(self.min_n, self.max_n + 1)
         }
@@ -175,7 +194,6 @@ class PromptLookupNgram:
             if hit is None:
                 continue
             latest, prev = hit
-            # Never match the current tail itself; pick the most recent strictly earlier span.
             start = latest if latest < cur_len else prev
             if start < 0 or start >= cur_len:
                 continue
@@ -265,16 +283,10 @@ def _verify_ngram_candidates(
     sampler: Sampler,
     is_greedy: bool,
 ) -> Tuple[int, int]:
-    """100% lossless verification for distribution-free prompt-lookup n-gram candidates.
-
-    - Greedy (`temp == 0`): compares `cand_ids[i]` against `argmax(target_logits[i])`.
-    - Stochastic (`temp > 0`): draws one exact sample `s_i ~ sampler(target_logprobs[i])`
-      per position; accepts `cand_ids[i]` iff `cand_ids[i] == s_i`, else emits `s_i`.
-      By induction, every emitted token has the exact target conditional distribution.
-    """
+    """100% lossless verification for distribution-free prompt-lookup n-gram candidates."""
     k = len(cand_ids)
     if is_greedy:
-        preds = mx.argmax(target_logits, axis=-1)
+        preds = _compiled_argmax_u32(target_logits)
         mx.eval(preds)
         pred_list = [int(t) for t in preds.tolist()]
         n_acc = 0
@@ -282,8 +294,7 @@ def _verify_ngram_candidates(
             n_acc += 1
         return n_acc, pred_list[n_acc]
 
-    logprobs = target_logits - mx.logsumexp(target_logits, axis=-1, keepdims=True)
-    # Sample all K+1 positions in one batched call when sampler supports (N, V), else per-row
+    logprobs = _compiled_log_softmax(target_logits)
     sampled_list: List[int] = []
     try:
         sampled = sampler(logprobs)
@@ -317,10 +328,10 @@ def speculative_generate_tokens(
     draft_cache: Optional[List[Any]] = None,
     draft_tail_ids: Optional[Sequence[int]] = None,
     mode: str = "auto",
-    num_draft_tokens: int = 4,
-    ngram_draft_tokens: int = 6,
+    num_draft_tokens: int = 5,
+    ngram_draft_tokens: int = 8,
     min_ngram: int = 2,
-    max_ngram: int = 4,
+    max_ngram: int = 5,
     draft_confidence_threshold: Optional[float] = None,
     max_tokens: int = 256,
     sampler: Optional[Sampler] = None,
@@ -333,9 +344,8 @@ def speculative_generate_tokens(
     eos_token_ids: Optional[Iterable[int]] = None,
     report: Optional[SpecDecodeReport] = None,
 ) -> Generator[Tuple[int, bool, str], None, SpecDecodeReport]:
-    """Generate `(token_id, from_draft, source)` tuples using dual-cache spec &/or n-gram lookup.
+    """Generate `(token_id, from_draft, source)` tuples using zero-replay spec &/or n-gram lookup.
 
-    `source` is `"ngram"`, `"draft"`, or `"target"`.
     Both `prompt_cache` and `draft_cache` are updated in place and left strictly synced
     with the emitted token stream (so multi-turn session caching remains exact).
     """
@@ -343,6 +353,7 @@ def speculative_generate_tokens(
     is_greedy = (float(temp) <= 1e-6) or (sampler is None) or (sampler is greedy_sampler)
     active_sampler = greedy_sampler if is_greedy else sampler
     lp_guard = StatelessLogitsProcessorGuard(logits_processors)
+    has_lp = bool(lp_guard._processors)
     rng = np.random.default_rng(int(seed) if seed is not None else int(time.time_ns() & 0xFFFFFFFF))
     eos_set = _eos_id_set(tokenizer, eos_token_ids)
 
@@ -362,6 +373,9 @@ def speculative_generate_tokens(
     if not can_rollback_caches(model_cache):
         raise ValueError("Target model cache does not support rollback.")
     target_recurrent = _cache_has_recurrent(model_cache)
+    target_zero_replay = _gdn_ckpt.supports_zero_replay_speculation(model_cache)
+    # Needs costly 2nd replay pass ONLY if recurrent AND zero-replay checkpointing is unavailable
+    target_replay_costly = target_recurrent and not target_zero_replay
 
     d_cache = None
     if use_draft:
@@ -378,22 +392,25 @@ def speculative_generate_tokens(
     # Seed zero-RAM n-gram lookup with the FULL prompt (including reused prefix!)
     ngram_index: Optional[PromptLookupNgram] = None
     if use_ngram:
-        # On recurrent ArraysCache models (e.g. Qwen3.5), partial rejects trigger a replay pass,
-        # so require >=4-gram matches by default to keep precision high and prose overhead ~1%.
-        eff_min_n = max(int(min_ngram), 4 if target_recurrent else 2)
+        eff_min_n = max(int(min_ngram), 4 if target_replay_costly else (3 if target_recurrent else 2))
         eff_max_n = max(eff_min_n, max(int(max_ngram), 5 if target_recurrent else 4))
         ngram_index = PromptLookupNgram(full_prompt, min_n=eff_min_n, max_n=eff_max_n)
 
-    # Confidence gate for neural draft model:
-    # - On recurrent ArraysCache models, partial rejection costs a replay pass -> tighter first-token
-    #   and chain confidence gates eliminate uncertain guesses so P(all K accepted) stays high.
-    # - On trimmable KVCache models, rollback is free -> aggressive drafting maximizes tokens/pass.
+    # When zero-replay is active on greedy mode without stateful logits processors, we run the
+    # zero-sync GPU-pipelined draft + verify fast-path (ZERO CPU<->GPU stalls inside the draft loop!).
+    use_pipelined_greedy = (
+        is_greedy
+        and not has_lp
+        and not target_replay_costly
+        and (draft_confidence_threshold is None or float(draft_confidence_threshold) <= 0.0)
+    )
+
     if draft_confidence_threshold is None:
-        chain_conf_thresh = 0.65 if target_recurrent else 0.12
-        first_conf_thresh = 0.72 if target_recurrent else 0.0
+        chain_conf_thresh = 0.65 if target_replay_costly else 0.0
+        first_conf_thresh = 0.72 if target_replay_costly else 0.0
     else:
         chain_conf_thresh = float(draft_confidence_threshold)
-        first_conf_thresh = float(draft_confidence_threshold) if target_recurrent else 0.0
+        first_conf_thresh = float(draft_confidence_threshold) if target_replay_costly else 0.0
 
     # Prefill un-cached prompt tails into target (and draft) caches
     t_pf0 = time.perf_counter()
@@ -426,10 +443,7 @@ def speculative_generate_tokens(
     max_draft_k = max(0, int(num_draft_tokens))
     max_ngram_k = max(0, int(ngram_draft_tokens))
     cur_draft_k = max_draft_k
-    hybrid_min_ngram_span = 4 if target_recurrent else 2
-    # Adaptive replay cooldown for recurrent ArraysCache models:
-    # if consecutive draft steps trigger costly replays with low yield, briefly pause neural
-    # drafting (zero-cost plain steps) so uncertain prose stays at full native bandwidth.
+    hybrid_min_ngram_span = 3 if target_recurrent else 2
     draft_cooldown = 0
     consec_draft_replays = 0
 
@@ -439,22 +453,25 @@ def speculative_generate_tokens(
     while ntoks < max_tokens:
         rem_budget = max_tokens - ntoks
         cand_ids: List[int] = []
+        cand_vec: Optional[mx.array] = None
         cand_source = "target"
         draft_lps: Optional[List[mx.array]] = None
         draft_snap: Optional[CacheSnapshot] = None
+        draft_step_snaps: Optional[List[CacheSnapshot]] = None
         draft_step_pending: Optional[mx.array] = None
+        d_fed_tokens = 0
+        pipelined_k = 0
 
         # ---- Step A: Try zero-RAM prompt-lookup n-gram first (< 0.05 ms CPU)
         if ngram_index is not None and max_ngram_k > 0 and rem_budget > 1:
             k_ng = min(max_ngram_k, rem_budget - 1)
             ng_cands, _matched_n = ngram_index.propose(k_ng, exclude_tokens=eos_set)
-            # In hybrid mode, only bypass the neural draft model if n-gram gave a solid span
             if ng_cands and (not use_draft or len(ng_cands) >= hybrid_min_ngram_span):
                 cand_ids = ng_cands
                 cand_source = "ngram"
                 rep.ngram_hits += 1
 
-        # ---- Step B: Fall back to neural draft model if loaded and no n-gram hit
+        # ---- Step B: Neural draft model
         if draft_cooldown > 0:
             draft_cooldown -= 1
         if not cand_ids and draft_cooldown == 0 and use_draft and d_cache is not None and cur_draft_k > 0 and rem_budget > 1:
@@ -462,85 +479,129 @@ def speculative_generate_tokens(
             draft_snap = snapshot_caches(d_cache)
             draft_step_pending = mx.array(draft_pending, dtype=mx.uint32)
             cur_dy = draft_step_pending
-            draft_hist = _cow_handle(history_tokens)
-            chain_p = 1.0
-            d_ids: List[int] = []
-            d_lps: List[mx.array] = []
-            d_fed_tokens = 0
 
-            for step_i in range(k_dr):
-                d_logits = _extract_logits(draft_model(cur_dy[None], cache=d_cache))[:, -1, :]
-                d_fed_tokens += int(cur_dy.size)
-                if lp_guard._processors:
-                    draft_hist = (
-                        mx.concatenate([draft_hist, cur_dy])
-                        if draft_hist.size > 0
-                        else cur_dy
-                    )
-                    d_logits = lp_guard.apply(draft_hist, d_logits, isolated=True)
-
-                if is_greedy:
-                    if chain_conf_thresh > 0.0 or first_conf_thresh > 0.0:
-                        d_lp = d_logits - mx.logsumexp(d_logits, axis=-1, keepdims=True)
-                        d_tok = mx.argmax(d_lp, axis=-1)
-                        top_p_arr = mx.exp(mx.max(d_lp, axis=-1))
-                        mx.eval(d_tok, top_p_arr)
-                        p_i = float(top_p_arr.item())
-                    else:
-                        d_tok = mx.argmax(d_logits, axis=-1)
-                        mx.eval(d_tok)
-                        p_i = 1.0
-                    tok_int = int(d_tok.item())
-                    if step_i == 0 and p_i < first_conf_thresh:
-                        rep.skipped_low_conf += 1
-                        break
-                    chain_p *= p_i
-                    if step_i > 0 and chain_p < chain_conf_thresh:
-                        break
-                    d_ids.append(tok_int)
-                    if tok_int in eos_set:
-                        break
-                    cur_dy = mx.array([tok_int], dtype=mx.uint32)
-                else:
-                    d_lp = d_logits - mx.logsumexp(d_logits, axis=-1, keepdims=True)
-                    d_tok = active_sampler(d_lp)
-                    tok_p_arr = mx.exp(d_lp[0, d_tok[0]])
-                    mx.eval(d_tok, d_lp, tok_p_arr)
-                    tok_int = int(d_tok.item())
-                    p_i = float(tok_p_arr.item())
-                    if step_i == 0 and p_i < first_conf_thresh:
-                        rep.skipped_low_conf += 1
-                        break
-                    chain_p *= p_i
-                    if step_i > 0 and chain_p < chain_conf_thresh:
-                        break
-                    d_ids.append(tok_int)
-                    d_lps.append(d_lp.squeeze(0))
-                    if tok_int in eos_set:
-                        break
-                    cur_dy = mx.array([tok_int], dtype=mx.uint32)
-
-            if d_ids:
-                cand_ids = d_ids
+            if use_pipelined_greedy:
+                # ZERO-SYNC GPU-PIPELINED DRAFT BURST:
+                # No mx.eval() inside this loop! All K draft steps + lazy COW per-step cache
+                # snapshots queue directly onto Metal ahead of the target verification pass.
+                d_tok_arrs: List[mx.array] = []
+                step_snaps: List[CacheSnapshot] = []
+                for _step_i in range(k_dr):
+                    d_logits = _extract_logits(draft_model(cur_dy[None], cache=d_cache))[:, -1, :]
+                    d_fed_tokens += int(cur_dy.size)
+                    step_snaps.append(snapshot_caches(d_cache))
+                    d_tok = _compiled_argmax_u32(d_logits)  # shape (1,) uint32 on GPU
+                    d_tok_arrs.append(d_tok)
+                    cur_dy = d_tok
+                cand_vec = mx.concatenate(d_tok_arrs, axis=0)  # shape (k_dr,) uint32 on GPU
+                mx.async_eval(cand_vec)
+                draft_step_snaps = step_snaps
                 cand_source = "draft"
-                draft_lps = d_lps if not is_greedy else None
+                pipelined_k = k_dr
                 rep.draft_steps += 1
             else:
-                # Skipped drafting on low confidence: restore draft_cache to before cur_dy
-                restore_caches(d_cache, draft_snap, trim_tokens=d_fed_tokens)
-                draft_snap = None
-                draft_step_pending = None
+                draft_hist = _cow_handle(history_tokens)
+                chain_p = 1.0
+                d_ids: List[int] = []
+                d_lps: List[mx.array] = []
+                step_snaps = []
 
-        # ---- Step C: Target forward pass (plain 1-token OR batched K+1 verification!)
-        k_prop = len(cand_ids)
-        target_snap = snapshot_caches(model_cache) if k_prop > 0 else None
+                for step_i in range(k_dr):
+                    d_logits = _extract_logits(draft_model(cur_dy[None], cache=d_cache))[:, -1, :]
+                    d_fed_tokens += int(cur_dy.size)
+                    step_snaps.append(snapshot_caches(d_cache))
+                    if has_lp:
+                        draft_hist = (
+                            mx.concatenate([draft_hist, cur_dy])
+                            if draft_hist.size > 0
+                            else cur_dy
+                        )
+                        d_logits = lp_guard.apply(draft_hist, d_logits, isolated=True)
+
+                    if is_greedy:
+                        if chain_conf_thresh > 0.0 or first_conf_thresh > 0.0:
+                            d_lp = _compiled_log_softmax(d_logits)
+                            d_tok = _compiled_argmax_u32(d_lp)
+                            top_p_arr = mx.exp(mx.max(d_lp, axis=-1))
+                            mx.eval(d_tok, top_p_arr)
+                            p_i = float(top_p_arr.item())
+                        else:
+                            d_tok = _compiled_argmax_u32(d_logits)
+                            mx.eval(d_tok)
+                            p_i = 1.0
+                        tok_int = int(d_tok.item())
+                        if step_i == 0 and p_i < first_conf_thresh:
+                            rep.skipped_low_conf += 1
+                            break
+                        chain_p *= p_i
+                        if step_i > 0 and chain_p < chain_conf_thresh:
+                            break
+                        d_ids.append(tok_int)
+                        if tok_int in eos_set:
+                            break
+                        cur_dy = mx.array([tok_int], dtype=mx.uint32)
+                    else:
+                        d_lp = _compiled_log_softmax(d_logits)
+                        d_tok = active_sampler(d_lp)
+                        if chain_conf_thresh > 0.0 or first_conf_thresh > 0.0:
+                            tok_p_arr = mx.exp(d_lp[0, d_tok[0]])
+                            mx.eval(d_tok, d_lp, tok_p_arr)
+                            p_i = float(tok_p_arr.item())
+                        else:
+                            mx.eval(d_tok, d_lp)
+                            p_i = 1.0
+                        tok_int = int(d_tok.item())
+                        if step_i == 0 and p_i < first_conf_thresh:
+                            rep.skipped_low_conf += 1
+                            break
+                        chain_p *= p_i
+                        if step_i > 0 and chain_p < chain_conf_thresh:
+                            break
+                        d_ids.append(tok_int)
+                        d_lps.append(d_lp.squeeze(0))
+                        if tok_int in eos_set:
+                            break
+                        cur_dy = mx.array([tok_int], dtype=mx.uint32)
+
+                if d_ids:
+                    cand_ids = d_ids
+                    cand_source = "draft"
+                    draft_lps = d_lps if not is_greedy else None
+                    draft_step_snaps = step_snaps
+                    rep.draft_steps += 1
+                else:
+                    restore_caches(d_cache, draft_snap, trim_tokens=d_fed_tokens)
+                    draft_snap = None
+                    draft_step_pending = None
+
+        # ---- Step C: Target forward pass (plain 1-token OR zero-replay K+1 verification!)
+        k_prop = pipelined_k if cand_vec is not None else len(cand_ids)
         if k_prop > 0:
-            verify_input = mx.concatenate([y, mx.array(cand_ids, dtype=mx.uint32)])
+            if cand_vec is not None:
+                verify_input = mx.concatenate([y, cand_vec])
+            else:
+                verify_input = mx.concatenate([y, mx.array(cand_ids, dtype=mx.uint32)])
         else:
             verify_input = y
 
-        logits = _extract_logits(model(verify_input[None], cache=model_cache))
-        logits = logits[:, -(k_prop + 1) :, :].squeeze(0)  # (K+1, V)
+        target_snap: Optional[CacheSnapshot] = None
+        verify_tx: Optional[_gdn_ckpt.ZeroReplayTransaction] = None
+
+        if k_prop > 0 and target_zero_replay:
+            verify_tx = _gdn_ckpt.ZeroReplayTransaction(model_cache, block_len=k_prop + 1)
+            if not target_recurrent:
+                # Pure KVCache still fast-paths inside verify_tx.commit(); keep snapshot only if needed
+                target_snap = None
+            else:
+                # Lightweight COW fallback snapshot only in case a non-GDN ArraysCache wasn't hooked
+                target_snap = snapshot_caches(model_cache)
+            with verify_tx:
+                logits = _extract_logits(model(verify_input[None], cache=model_cache))
+                logits = logits[:, -(k_prop + 1) :, :].squeeze(0)
+        else:
+            target_snap = snapshot_caches(model_cache) if k_prop > 0 else None
+            logits = _extract_logits(model(verify_input[None], cache=model_cache))
+            logits = logits[:, -(k_prop + 1) :, :].squeeze(0)
 
         if kv_bits is not None and _maybe_quantize_kv_cache is not None:
             _maybe_quantize_kv_cache(
@@ -550,24 +611,38 @@ def speculative_generate_tokens(
                 kv_bits=kv_bits,
             )
 
-        if lp_guard._processors:
+        if has_lp:
             logits, commit_lp = lp_guard.apply_verify_sequence(history_tokens, verify_input, logits)
         else:
             commit_lp = None
 
-        # ---- Step D: Lossless acceptance evaluation
+        # ---- Step D: Lossless acceptance evaluation (SINGLE mx.eval for pipelined greedy!)
         rep.passes += 1
         if k_prop == 0:
             if is_greedy:
-                tok_arr = mx.argmax(logits[0:1], axis=-1)
+                tok_arr = _compiled_argmax_u32(logits[0:1])
                 mx.eval(tok_arr)
                 bonus_tok = int(tok_arr.item())
             else:
-                lp0 = logits[0:1] - mx.logsumexp(logits[0:1], axis=-1, keepdims=True)
+                lp0 = _compiled_log_softmax(logits[0:1])
                 tok_arr = active_sampler(lp0)
                 mx.eval(tok_arr)
                 bonus_tok = int(tok_arr.item())
             n_acc = 0
+        elif cand_vec is not None:
+            # Zero-sync pipelined greedy: evaluate draft_vec AND target_preds in ONE GPU sync!
+            target_preds = _compiled_argmax_u32(logits)
+            mx.eval(target_preds, cand_vec)
+            cand_ids = [int(t) for t in cand_vec.tolist()]
+            pred_list = [int(t) for t in target_preds.tolist()]
+            n_acc = 0
+            while n_acc < k_prop and pred_list[n_acc] == cand_ids[n_acc]:
+                n_acc += 1
+            bonus_tok = pred_list[n_acc]
+            rep.proposed += k_prop
+            rep.accepted += n_acc
+            rep.draft_proposed += k_prop
+            rep.draft_accepted += n_acc
         elif cand_source == "ngram":
             n_acc, bonus_tok = _verify_ngram_candidates(
                 logits, cand_ids, sampler=active_sampler, is_greedy=is_greedy
@@ -577,7 +652,7 @@ def speculative_generate_tokens(
             rep.ngram_proposed += k_prop
             rep.ngram_accepted += n_acc
         else:
-            target_logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            target_logprobs = _compiled_log_softmax(logits)
             n_acc, bonus_tok, _ = _evaluate_speculative_acceptance(
                 target_logprobs,
                 cand_ids,
@@ -597,11 +672,10 @@ def speculative_generate_tokens(
         if t_gen0 is None:
             t_gen0 = time.perf_counter()
 
-        # ---- Step E: Roll back target & draft caches on partial/full rejection
+        # ---- Step E: Determine exact tokens emitted (respect EOS & max_tokens)
         accepted_list = cand_ids[:n_acc]
         hit_eos = False
         emitted_count = 0
-        # Determine exact tokens that will actually be emitted (stop at EOS or max_tokens)
         emitted_pairs: List[Tuple[int, bool, str]] = []
         for tok in accepted_list:
             if ntoks + emitted_count >= max_tokens:
@@ -617,14 +691,26 @@ def speculative_generate_tokens(
             if bonus_tok in eos_set:
                 hit_eos = True
 
-        # Exact number of accepted draft tokens actually kept (clamped if EOS/max_tokens hit early)
         emitted_acc = sum(1 for _, is_fd, _ in emitted_pairs if is_fd)
         keep_acc = min(n_acc, emitted_acc)
         emitted_bonus = any(not is_fd for _, is_fd, _ in emitted_pairs)
+        kept_accepted = cand_ids[:keep_acc]
 
-        # Note: `y` itself + all accepted tokens BEFORE the final emitted token belong in cache,
-        # while the final emitted token becomes the next anchor `y` (or ends the turn).
-        if k_prop > 0 and keep_acc < k_prop and target_snap is not None:
+        # ---- Step F: O(1) Zero-Replay Target Commit / Rollback!
+        if verify_tx is not None:
+            ok_zero = verify_tx.commit(keep_acc + 1)
+            if keep_acc < k_prop:
+                rep.rollbacks += 1
+                if ok_zero:
+                    rep.zero_replay_commits += 1
+                elif target_snap is not None:
+                    rb = restore_caches(model_cache, target_snap, trim_tokens=k_prop - keep_acc)
+                    if rb["needs_replay"]:
+                        rep.replays += 1
+                        accepted_prefix = verify_input[: keep_acc + 1]
+                        model(accepted_prefix[None], cache=model_cache)
+                        mx.eval([c.state for c in model_cache])
+        elif k_prop > 0 and keep_acc < k_prop and target_snap is not None:
             rep.rollbacks += 1
             rb = restore_caches(model_cache, target_snap, trim_tokens=k_prop - keep_acc)
             if rb["needs_replay"]:
@@ -633,43 +719,43 @@ def speculative_generate_tokens(
                 model(accepted_prefix[None], cache=model_cache)
                 mx.eval([c.state for c in model_cache])
 
-        # Synchronize draft cache cleanly (handling both draft-step rollback and lazy n-gram buffering!)
-        kept_accepted = cand_ids[:keep_acc]
+        # ---- Step G: O(1) Zero-Replay Draft Cache Sync!
         if use_draft and d_cache is not None:
             if cand_source == "draft" and draft_snap is not None and draft_step_pending is not None:
                 want_kept = int(draft_step_pending.size) + keep_acc
                 if d_fed_tokens >= want_kept:
                     d_trim = d_fed_tokens - want_kept
                     if d_trim > 0:
-                        drb = restore_caches(d_cache, draft_snap, trim_tokens=d_trim)
-                        if drb["needs_replay"]:
-                            if keep_acc > 0:
-                                d_replay = mx.concatenate(
-                                    [draft_step_pending, mx.array(kept_accepted, dtype=mx.uint32)]
-                                )
-                            else:
-                                d_replay = draft_step_pending
-                            draft_model(d_replay[None], cache=d_cache)
-                            mx.eval([c.state for c in d_cache])
+                        if draft_step_snaps is not None and keep_acc < len(draft_step_snaps):
+                            # O(1) zero-replay COW restore directly to post-step `keep_acc`!
+                            restore_caches(d_cache, draft_step_snaps[keep_acc])
+                        else:
+                            drb = restore_caches(d_cache, draft_snap, trim_tokens=d_trim)
+                            if drb["needs_replay"]:
+                                if keep_acc > 0:
+                                    d_replay = mx.concatenate(
+                                        [draft_step_pending, mx.array(kept_accepted, dtype=mx.uint32)]
+                                    )
+                                else:
+                                    d_replay = draft_step_pending
+                                draft_model(d_replay[None], cache=d_cache)
+                                mx.eval([c.state for c in d_cache])
                     draft_pending = [bonus_tok] if emitted_bonus else []
                 else:
-                    # All k_prop draft tokens accepted without an early-stopped extra step:
-                    # d_cache holds up to cand_ids[-2], so cand_ids[-1] joins bonus_tok in draft_pending.
                     draft_pending = [cand_ids[-1], bonus_tok] if emitted_bonus else [cand_ids[-1]]
             else:
-                # Plain step or n-gram hit: lazily buffer tokens into draft_pending (0 draft forward passes!)
                 if kept_accepted:
                     draft_pending.extend(kept_accepted)
                 if emitted_bonus:
                     draft_pending.append(bonus_tok)
 
-        # Adaptive draft-length & recurrent-replay cooldown tuning for neural draft model
+        # ---- Step H: Adaptive draft length (and replay cooldown ONLY when replays are costly)
         if cand_source == "draft" and max_draft_k >= 2:
             if keep_acc == k_prop:
                 consec_draft_replays = 0
                 if k_prop == cur_draft_k and cur_draft_k < max_draft_k:
                     cur_draft_k = min(max_draft_k, cur_draft_k + 1)
-            elif target_recurrent and keep_acc <= 1:
+            elif target_replay_costly and keep_acc <= 1:
                 consec_draft_replays += 1
                 if consec_draft_replays >= 2:
                     draft_cooldown = min(6, 2 * consec_draft_replays)
@@ -677,6 +763,8 @@ def speculative_generate_tokens(
                     cur_draft_k = max(2, cur_draft_k - 1)
             elif keep_acc == 0 and cur_draft_k > 2:
                 cur_draft_k = max(2, cur_draft_k - 1)
+            elif keep_acc >= 2 and cur_draft_k < max_draft_k:
+                cur_draft_k = min(max_draft_k, cur_draft_k + 1)
 
         # Yield tokens to caller & update incremental n-gram table
         for tok, is_from_draft, src in emitted_pairs:
@@ -685,7 +773,6 @@ def speculative_generate_tokens(
                 ngram_index.append(tok)
             yield tok, is_from_draft, src
 
-        # Advance history & anchor token `y`
         if kept_accepted:
             consumed = mx.concatenate([y, mx.array(kept_accepted, dtype=mx.uint32)])
         else:

@@ -36,6 +36,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import chat_parse as cparse  # noqa: E402
+import mlx_batch  # noqa: E402
 import mlx_spec  # noqa: E402
 import responses_api as rapi  # noqa: E402
 import settings as cfg  # noqa: E402
@@ -46,6 +47,7 @@ LIVE_KEYS = [
     "mlx_spec_mode",
     "mlx_num_draft_tokens",
     "mlx_ngram_draft_tokens",
+    "mlx_continuous_batching",
     "mlx_kv_bits",
     "mlx_kv_group_size",
     "mlx_max_kv_size",
@@ -297,6 +299,7 @@ class MLXEngine:
         self.spec_mode = str(values.get("mlx_spec_mode") or "auto").strip().lower()
         self.num_draft_tokens = int(values.get("mlx_num_draft_tokens") if values.get("mlx_num_draft_tokens") is not None else 5)
         self.ngram_draft_tokens = int(values.get("mlx_ngram_draft_tokens") if values.get("mlx_ngram_draft_tokens") is not None else 8)
+        self.continuous_batching = bool(values.get("mlx_continuous_batching", True))
         self.kv_bits_raw = str(values.get("mlx_kv_bits") or "none").lower()
         self.kv_group_size = int(values.get("mlx_kv_group_size") or 64)
         self.max_kv_size = int(values.get("mlx_max_kv_size") or 0)
@@ -309,6 +312,7 @@ class MLXEngine:
 
         self.lock = threading.Lock()
         self.state_lock = threading.Lock()
+        self._inflight = 0
         self.started = time.time()
         self.loaded_s = 0.0
         self.active = None
@@ -385,6 +389,18 @@ class MLXEngine:
             except Exception:
                 self._cache_mod = None
 
+        self.batch_runner = None
+        if self.text_model is not None:
+            try:
+                self.batch_runner = mlx_batch.ContinuousBatchRunner(
+                    self.text_model,
+                    self.text_tokenizer or self.tokenizer,
+                    self.lock,
+                    max_kv_size=self.max_kv_size if self.max_kv_size > 0 else None,
+                )
+            except Exception:
+                self.batch_runner = None
+
     @property
     def kv_bits(self):
         if self.kv_bits_raw in ("4", "8"):
@@ -439,6 +455,9 @@ class MLXEngine:
             if "mlx_ngram_draft_tokens" in vals:
                 self.ngram_draft_tokens = vals["mlx_ngram_draft_tokens"]
                 self.values["mlx_ngram_draft_tokens"] = self.ngram_draft_tokens
+            if "mlx_continuous_batching" in vals:
+                self.continuous_batching = bool(vals["mlx_continuous_batching"])
+                self.values["mlx_continuous_batching"] = self.continuous_batching
             if "mlx_kv_bits" in vals:
                 self.kv_bits_raw = str(vals["mlx_kv_bits"]).lower()
                 self.values["mlx_kv_bits"] = self.kv_bits_raw
@@ -764,10 +783,12 @@ class MLXEngine:
                 "draft_model": has_draft,
                 "ngram_lookup": self.text_model is not None,
                 "dual_cache_spec": self.text_model is not None,
+                "continuous_batching": self.batch_runner is not None and self.continuous_batching,
                 "responses_api": True,
                 "kv_cache": True,
                 "multi_session": True,
             },
+            "batching": self.batch_runner.stats_dict() if self.batch_runner is not None else None,
         }
 
     def stats_dict(self):
@@ -1085,7 +1106,195 @@ def make_handler(eng, port, defaults):
             )
             rstream = None
 
+            use_batch = False
+            with eng.state_lock:
+                eng._inflight += 1
+                inflight_now = eng._inflight
+            if (
+                eng.continuous_batching
+                and eng.batch_runner is not None
+                and not images
+                and (inflight_now >= 2 or eng.batch_runner.is_busy or bool(body.get("x_batch")))
+            ):
+                use_batch = True
+
             try:
+                if use_batch:
+                    sampler = _make_sampler(temp, top_p, top_k, min_p)
+                    logits_procs = _make_logits_processors(repeat_penalty)
+                    sid = req_sid or ("b_" + uuid.uuid4().hex[:10])
+
+                    def send_chunk_b(data_bytes):
+                        self.wfile.write(f"{len(data_bytes):x}\r\n".encode() + data_bytes + b"\r\n")
+                        self.wfile.flush()
+
+                    def send_chat_sse_b(obj):
+                        raw_b = b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode("utf-8")) + b"\n\n"
+                        send_chunk_b(raw_b)
+
+                    def send_resp_sse_b(ev_type, payload):
+                        if not stream:
+                            return
+                        send_chunk_b(f"event: {ev_type}\ndata: {json.dumps(payload)}\n\n".encode("utf-8"))
+
+                    if stream:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.send_header("Cache-Control", "no-cache")
+                        self.send_header("Transfer-Encoding", "chunked")
+                        self.send_header("X-Session-Id", sid)
+                        self.end_headers()
+
+                    if resp_req is not None:
+                        thinking_on = (eng.parse_fmt == "qwen4") and (
+                            bool(kw_tpl.get("enable_thinking")) or (resp_req.effort not in (None, "none", "minimal"))
+                        )
+                        rstream = rapi.Stream(resp_req, send_resp_sse_b, thinking=thinking_on, model_id=MODEL_ID)
+                        if stream:
+                            rstream.begin()
+
+                    t0 = time.perf_counter()
+                    t_first = None
+                    gen_ids = []
+                    finish = "stop"
+                    hit_stop = False
+                    peak_b = 1
+                    try:
+                        for piece, tok_id, _fd, binfo in eng.batch_runner.stream_request(
+                            prompt_ids,
+                            max_tokens=max_tokens,
+                            sampler=sampler,
+                            logits_processors=logits_procs,
+                        ):
+                            now = time.perf_counter()
+                            if t_first is None:
+                                t_first = now
+                            if isinstance(binfo, dict) and binfo.get("batch_size"):
+                                peak_b = max(peak_b, int(binfo["batch_size"]))
+                            if tok_id is not None:
+                                gen_ids.append(int(tok_id))
+                            n_tok = len(gen_ids)
+                            if piece:
+                                if rstream is not None:
+                                    rstream.piece(piece)
+                                    if rstream.done:
+                                        hit_stop = True
+                                        finish = "stop"
+                                        break
+                                elif parser is not None:
+                                    events = parser.feed(piece)
+                                    if stream:
+                                        for ev in events:
+                                            if ev["kind"] == "reasoning":
+                                                delta = {"reasoning_content": ev["text"]}
+                                            elif ev["kind"] == "content":
+                                                delta = {"content": ev["text"]}
+                                            elif ev["kind"] == "tool_call":
+                                                delta = {"tool_calls": [ev["tool_call"]]}
+                                            else:
+                                                continue
+                                            send_chat_sse_b({
+                                                "id": cid, "object": "chat.completion.chunk", "created": created,
+                                                "model": MODEL_ID,
+                                                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                                "n_tokens": n_tok,
+                                            })
+                                    if parser.stopped:
+                                        hit_stop = True
+                                        finish = "stop"
+                                        break
+                        if not hit_stop and len(gen_ids) >= max_tokens:
+                            finish = "length"
+                    except OSError:
+                        return
+                    except Exception as e:
+                        if not stream:
+                            return self._err(500, f"MLX batch generation error: {e}", "server_error")
+                        try:
+                            send_chat_sse_b({"error": {"message": f"MLX batch generation error: {e}", "type": "server_error"}})
+                            send_chat_sse_b(b"[DONE]")
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            pass
+                        return
+
+                    t2 = time.perf_counter()
+                    if t_first is None:
+                        t_first = t2
+                    n_out = len(gen_ids)
+                    prompt_ms = max(0.0, (t_first - t0) * 1e3)
+                    gen_ms = max(0.0, (t2 - t_first) * 1e3)
+                    p_tps = max(1, len(prompt_ids)) / max(t_first - t0, 1e-9)
+                    g_tps = n_out / max(t2 - t_first, 1e-9)
+                    timings = {
+                        "prompt_ms": prompt_ms,
+                        "predicted_ms": gen_ms,
+                        "prompt_per_second": p_tps,
+                        "predicted_per_second": g_tps,
+                        "mode": "batch",
+                        "batch_size": peak_b,
+                        "spec": 0,
+                        "drafting": None,
+                        "sampling": {"temperature": temp, "top_p": top_p, "top_k": top_k, "min_p": min_p},
+                    }
+                    usage = {
+                        "prompt_tokens": len(prompt_ids),
+                        "completion_tokens": n_out,
+                        "total_tokens": len(prompt_ids) + n_out,
+                        "prompt_tokens_details": {"cached_tokens": 0},
+                    }
+                    if parser is not None:
+                        tail_events = parser.finish()
+                        if stream and tail_events:
+                            for ev in tail_events:
+                                delta = {"content": ev["text"]} if ev["kind"] == "content" else (
+                                    {"reasoning_content": ev["text"]} if ev["kind"] == "reasoning" else None
+                                )
+                                if delta:
+                                    send_chat_sse_b({
+                                        "id": cid, "object": "chat.completion.chunk", "created": created,
+                                        "model": MODEL_ID,
+                                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                                        "n_tokens": n_out,
+                                    })
+                        final_finish = parser.finish_reason(finish)
+                    else:
+                        final_finish = finish
+
+                    eng.record(dict(
+                        timings, t=time.time(), endpoint=endpoint,
+                        prompt_tokens=len(prompt_ids), reused_tokens=0, matched_tokens=0,
+                        prev_seq_tokens=0, completion_tokens=n_out, finish=final_finish,
+                        stream=stream, position=len(prompt_ids) + n_out, pass_hist={}, rates=[],
+                    ), sess=None, full_tokens=None)
+
+                    if resp_req is not None:
+                        u = rapi.usage(len(prompt_ids), 0, n_out, 0)
+                        done = finish == "stop" or rstream.done
+                        r_obj, reasoning, _ = rstream.finish("completed" if done else "incomplete", u, None if done else "max_output_tokens")
+                        if stream:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        else:
+                            self._json(200, dict(r_obj, timings=timings), extra_headers={"X-Session-Id": sid})
+                    elif stream:
+                        send_chat_sse_b({
+                            "id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish}],
+                            "usage": usage, "timings": timings,
+                        })
+                        send_chat_sse_b(b"[DONE]")
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    else:
+                        self._json(200, {
+                            "id": cid, "object": "chat.completion", "created": created, "model": MODEL_ID,
+                            "choices": [{"index": 0, "message": parser.openai_message(), "finish_reason": final_finish}],
+                            "usage": usage, "timings": timings,
+                        }, extra_headers={"X-Session-Id": sid})
+                    return
+
                 with eng.lock, eng.run_guard():
                     sid, sess, reused, tail_ids = eng.prepare_session_cache(prompt_ids, req_sid=req_sid, preview=preview)
                     eng.begin_request(endpoint, len(prompt_ids), reused=reused, sid=sid)
@@ -1346,6 +1555,8 @@ def make_handler(eng, port, defaults):
                             "usage": usage, "timings": timings,
                         }, extra_headers={"X-Session-Id": sid} if sid else None)
             finally:
+                with eng.state_lock:
+                    eng._inflight = max(0, eng._inflight - 1)
                 for tf in temp_files:
                     try:
                         os.remove(tf)

@@ -11,6 +11,8 @@ from xml.sax.saxutils import escape as xml_escape
 BUNDLE_SERVER_FILES = (
     "serve_mlx_cluster.py",
     "mlx_spec.py",
+    "mlx_gdn_checkpoint.py",
+    "mlx_batch.py",
     "chat_parse.py",
     "responses_api.py",
     "settings.py",

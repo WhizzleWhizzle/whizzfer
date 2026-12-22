@@ -17,6 +17,8 @@ if str(REPO_ROOT) not in sys.path:
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
+import mlx_batch  # noqa: E402
+import mlx_gdn_checkpoint  # noqa: E402
 import mlx_spec  # noqa: E402
 import settings as cfg  # noqa: E402
 
@@ -25,6 +27,9 @@ class _DummyTokenizer:
     def __init__(self, eos_ids=(0,)):
         self.eos_token_ids = set(eos_ids)
         self.eos_token_id = next(iter(eos_ids)) if eos_ids else None
+
+    def decode(self, ids):
+        return " ".join(str(i) for i in ids)
 
 
 def _plain_greedy(model, prompt_ids, max_tokens, eos_ids=(0,)):
@@ -209,6 +214,10 @@ class TestDualCacheSpeculativeAndNgram(unittest.TestCase):
                 )
             ]
             self.assertEqual(got_t1, ref_t1, msg=f"Qwen3.5 ArraysCache Turn 1 mismatch in mode={mode}")
+            # Zero-replay GatedDeltaNet trajectory checkpointing must eliminate ALL replay passes!
+            self.assertEqual(rep.replays, 0, msg=f"expected 0 replays in mode={mode}, got {rep.replays}")
+            if mode in ("spec", "hybrid"):
+                self.assertGreater(rep.zero_replay_commits, 0, msg=f"expected zero-replay commits in mode={mode}")
 
             # Multi-turn zero-drop continuation on ArraysCache (drop == 0!)
             t2_prompt = prompt + got_t1 + [12, 13]
@@ -270,12 +279,100 @@ class TestDualCacheSpeculativeAndNgram(unittest.TestCase):
 
         # Verify new settings validate cleanly
         vals, errs = cfg.validate(
-            {"mlx_spec_mode": "ngram", "mlx_num_draft_tokens": 5, "mlx_ngram_draft_tokens": 8},
+            {
+                "mlx_spec_mode": "ngram",
+                "mlx_num_draft_tokens": 5,
+                "mlx_ngram_draft_tokens": 8,
+                "mlx_continuous_batching": True,
+            },
             partial=True,
         )
         self.assertEqual(errs, [])
         self.assertEqual(vals["mlx_spec_mode"], "ngram")
         self.assertEqual(vals["mlx_ngram_draft_tokens"], 8)
+        self.assertTrue(vals["mlx_continuous_batching"])
+
+    def test_zero_replay_metal_kernel_dk32_parity(self):
+        # Verify the custom Metal kernel (Dk=32, Dv=32) matches plain Qwen3.5 decode with 0 replays
+        mx.random.seed(77)
+        target = qwen3_5.TextModel(
+            qwen3_5.TextModelArgs(
+                model_type="qwen3_5_text",
+                hidden_size=64,
+                num_hidden_layers=4,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                vocab_size=96,
+                rms_norm_eps=1e-6,
+                linear_num_value_heads=4,
+                linear_num_key_heads=2,
+                linear_key_head_dim=32,
+                linear_value_head_dim=32,
+                linear_conv_kernel_dim=4,
+                full_attention_interval=4,
+                tie_word_embeddings=True,
+            )
+        )
+        mx.eval(target.parameters())
+        draft = _build_tiny_qwen3_5(seed=88)
+        tok = _DummyTokenizer(eos_ids=(0,))
+        prompt = [3, 4, 5, 6, 7, 8, 9, 10]
+        ref, _ = _plain_greedy(target, prompt, max_tokens=16, eos_ids=(0,))
+
+        rep = mlx_spec.SpecDecodeReport()
+        got = [
+            tid
+            for tid, _fd, _src in mlx_spec.speculative_generate_tokens(
+                target,
+                tok,
+                prompt,
+                draft_model=draft,
+                mode="spec",
+                num_draft_tokens=4,
+                max_tokens=16,
+                temp=0.0,
+                report=rep,
+            )
+        ]
+        self.assertEqual(got, ref)
+        self.assertEqual(rep.replays, 0)
+        self.assertGreater(rep.zero_replay_commits, 0)
+
+    def test_continuous_batch_runner_concurrent_parity(self):
+        import concurrent.futures
+        import threading
+
+        for name, mdl in (("qwen3", _build_tiny_qwen3(seed=91)), ("qwen3_5", _build_tiny_qwen3_5(seed=92))):
+            tok = _DummyTokenizer(eos_ids=(0,))
+            eng_lock = threading.Lock()
+            runner = mlx_batch.ContinuousBatchRunner(mdl, tok, eng_lock, completion_batch_size=8)
+            self.addCleanup(runner.shutdown)
+
+            prompts = [
+                [1, 2, 3, 4, 5],
+                [6, 7, 8, 9, 10, 11],
+                [12, 13, 14, 15],
+                [16, 17, 18, 19, 20, 21, 22],
+            ]
+            refs = [_plain_greedy(mdl, p, max_tokens=10, eos_ids=(0,))[0] for p in prompts]
+
+            def _run_one(p):
+                return [
+                    tid
+                    for _pc, tid, _fd, _info in runner.stream_request(p, max_tokens=10)
+                    if tid is not None
+                ]
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                gots = list(ex.map(_run_one, prompts))
+
+            for idx, (got, ref) in enumerate(zip(gots, refs)):
+                # Note: BatchGenerator stops before emitting EOS (0), whereas _plain_greedy appends EOS
+                ref_no_eos = [t for t in ref if t != 0]
+                self.assertEqual(got, ref_no_eos, msg=f"{name} batch req {idx} mismatch")
+            self.assertGreaterEqual(runner.stats_dict()["peak_batch_size"], 2)
 
 
 if __name__ == "__main__":
