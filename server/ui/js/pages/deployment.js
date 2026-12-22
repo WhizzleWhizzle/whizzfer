@@ -18,15 +18,24 @@ export function logHtml(lines, { src = false } = {}) {
 }
 
 export function sessionRows(list, { withDep = false } = {}) {
+  const gs = (state.overview && state.overview.gpus) || [];
+  const unified = !!(gs[0] && gs[0].unified);
   return list.map((s) => {
     const pct = s.ctx ? Math.max(2, Math.round((100 * (s.n_tokens || 0)) / s.ctx)) : 0;
-    const badge = s.state === "generating" ? `<span class="badge accent"><span class="dot live"></span>Generating</span>` : s.where === "gpu" ? `<span class="badge plain"><span class="dot ok"></span>On GPU</span>` : `<span class="badge plain">Parked</span>`;
+    const badge = s.state === "generating"
+      ? `<span class="badge accent"><span class="dot live"></span>Generating</span>`
+      : s.where === "gpu"
+        ? `<span class="badge plain"><span class="dot ok"></span>${unified ? "Active" : "On GPU"}</span>`
+        : s.where === "ssd"
+          ? `<span class="badge warn">Parked on SSD</span>`
+          : `<span class="badge plain">Parked in RAM</span>`;
+    const locLabel = s.where === "gpu" ? (unified ? "In memory" : "On GPU") : s.where === "ssd" ? "On SSD" : "In RAM";
     return `<tr class="click" data-id="${esc(s.id)}" data-dep="${esc(s.deployment)}">
       <td><div class="title-cell"><span class="tt" style="max-width:260px">${esc(s.preview || "Conversation")}</span><span class="id mono">${esc(s.id)}</span></div></td>
       ${withDep ? `<td><span class="mono" style="color:var(--fg-2)">${esc(s.deployment)}</span></td>` : ""}
       <td>${badge}</td>
       <td><div class="ctx"><div class="bar"><i class="a" style="width:${pct}%"></i></div><span class="lbl num">${kfmt(s.n_tokens || 0)} <span class="faint">/ ${s.ctx ? kfmt(s.ctx) : "–"}</span></span></div></td>
-      <td class="r num">${bytes(s.kv_bytes)}<div class="faint" style="font-size:12px;line-height:14px">${s.where === "gpu" ? "On GPU" : "In RAM"}</div></td>
+      <td class="r num">${bytes(s.kv_bytes)}<div class="faint" style="font-size:12px;line-height:14px">${esc(locLabel)}</div></td>
       <td class="r num">${s.decode_tps ? fmt(s.decode_tps, 1) : "–"}</td>
       <td class="r num">${s.prefill_tps ? fmt(s.prefill_tps, 0) : "–"}</td>
       ${withDep ? `<td class="r num">${fmt(s.requests || 0)}</td>` : ""}
@@ -144,9 +153,33 @@ export function mount(root, r) {
     try { stats = await get(`/api/deployments/${enc(name)}/stats`); } catch (e) { stats = null; }
     if (tab === "overview") renderOverview($("#dTab", body), false);
   }
+  function modeItemsFor(d, st) {
+    const src = (st && st.modes && Object.keys(st.modes).length ? st.modes : null)
+      || (sch && sch.engine_modes && sch.engine_modes[d.engine])
+      || (d.engine === "mlx-cluster"
+        ? { auto: "Auto", draft: "Draft", ngram: "N-gram", dflash2: "DFlash-2", mtp: "MTP", off: "Plain" }
+        : { auto: "Auto", spec: "Draft", ngram: "N-gram", plain: "Plain" });
+    return Object.entries(src).map(([v, info]) => ({
+      value: v,
+      label: typeof info === "string" ? info : (info && info.label ? info.label : v),
+    }));
+  }
+
   function renderOverview(el, full) {
     const d = mergedDep(), s = depState(d), st = d.status || {};
-    if (full) { el.innerHTML = `<div id="ovState"></div><div class="panel metrics" id="ovM"></div><div class="two even"><div class="panel" id="ovPlace"></div><div class="panel"><div class="panel-head"><h3>Decode speed</h3><span class="sub">Per request</span><span class="sp"></span><span class="faint num" id="ovAvg"></span></div><div class="chart-wrap" id="ovChart"></div></div></div>`; loadStats(); }
+    const isMlx = d.engine === "mlx" || d.engine === "mlx-cluster";
+    const unified = !!((state.overview && state.overview.gpus && state.overview.gpus[0] && state.overview.gpus[0].unified) || isMlx);
+    if (full) {
+      el.innerHTML = `<div id="ovState"></div>
+        <div class="panel metrics" id="ovM"></div>
+        <div id="ovMlxCard"></div>
+        <div id="ovClCard"></div>
+        <div class="two even">
+          <div class="panel" id="ovPlace"></div>
+          <div class="panel"><div class="panel-head"><h3>Decode speed</h3><span class="sub">Per request</span><span class="sp"></span><span class="faint num" id="ovAvg"></span></div><div class="chart-wrap" id="ovChart"></div></div>
+        </div>`;
+      loadStats();
+    }
     // state banner
     let banner = "";
     if (s.key === "error") banner = `<div class="errbox"><div class="et">${icon("alert")}The engine stopped with an error${st.exit_code != null ? ` (exit ${st.exit_code})` : ""}</div><div class="ed">${esc(String(st.error || "").split("\n").slice(-1)[0] || "See the log for details.")}</div><pre>${esc(((det.log_tail || []).slice(-14).map((l) => (typeof l === "string" ? l : l.msg)).join("\n")) || st.error || "")}</pre><div style="display:flex;gap:8px"><button class="btn primary sm" data-act2="start">${icon("play", "sm fill")}Start again</button><a class="btn secondary sm" href="${depHref(name, "logs")}">Open log</a></div></div>`;
@@ -157,17 +190,110 @@ export function mount(root, r) {
     patchHtml($("#ovState", el), banner);
     const reqs = (stats && stats.engine && stats.engine.requests) || [];
     const last = reqs[reqs.length - 1];
-    const tpp = last && last.drafting ? last.drafting.tokens_per_pass : null;
+    const tpp = (st.drafting && st.drafting.tokens_per_pass) || (last && last.drafting ? last.drafting.tokens_per_pass : null);
     const ttfts = reqs.map((x) => x.prompt_ms).filter((x) => x != null).sort((a, b) => a - b);
     const p50 = ttfts.length ? ttfts[Math.floor(ttfts.length / 2)] : null;
     const myS = (sess && sess.sessions || []).filter((x) => x.deployment === name);
-    const kv = myS.reduce((a, x) => a + (x.kv_bytes || 0), 0), onG = myS.filter((x) => x.where === "gpu").length;
+    const kv = myS.reduce((a, x) => a + (x.kv_bytes || 0), 0);
+    const onG = myS.filter((x) => x.where === "gpu").length;
+    const onSsd = myS.filter((x) => x.where === "ssd").length;
+    const inRam = Math.max(0, myS.length - onG - onSsd);
     const run = s.running && s.key !== "starting";
+    const sessFoot = myS.length
+      ? `${onG} ${unified ? "active" : "on GPU"} · ${inRam} in RAM${onSsd ? ` · ${onSsd} on SSD` : ""}`
+      : (run ? "No cached conversations" : "Not running");
     patchHtml($("#ovM", el), `
       <div class="metric"><div class="lbl">Decode</div><div class="val num ${run && st.decode_tps ? "" : "nil"}">${run && st.decode_tps ? fmt(st.decode_tps, 1) : "–"}<small>tok/s</small></div><div class="foot">${s.key === "live" ? "Live" : run ? "Last request" : "Not running"}${tpp ? ` · ${fmt(tpp, 2)} tokens per pass` : ""}</div>${run ? sparkline(tpsHistory(name), { w: 80, h: 26 }) : ""}</div>
       <div class="metric"><div class="lbl">Prefill</div><div class="val num ${run && st.prefill_tps ? "" : "nil"}">${run && st.prefill_tps ? fmt(st.prefill_tps, 0) : "–"}<small>tok/s</small></div><div class="foot">${last ? `Last prompt · ${fmt(last.prompt_tokens)} tokens` : "No requests yet"}</div></div>
-      <div class="metric"><div class="lbl">Sessions</div><div class="val num ${run ? "" : "nil"}">${run ? fmt(st.sessions || myS.length) : "–"}${myS.length ? `<small>${bytes(kv)}</small>` : ""}</div><div class="foot">${myS.length ? `${onG} on GPU · ${myS.length - onG} in RAM` : run ? "No cached conversations" : "Not running"}</div></div>
+      <div class="metric"><div class="lbl">Sessions</div><div class="val num ${run ? "" : "nil"}">${run ? fmt(st.sessions || myS.length) : "–"}${myS.length ? `<small>${bytes(kv)}</small>` : ""}</div><div class="foot">${esc(sessFoot)}</div></div>
       <div class="metric"><div class="lbl">Requests</div><div class="val num ${run ? "" : "nil"}">${fmt(st.requests || 0)}<small>since start</small></div><div class="foot">${p50 != null ? `p50 first token ${fmt(p50, 0)} ms` : st.ctx ? `Context ${fmt(st.position || 0)} / ${fmt(st.ctx)}` : "–"}</div></div>`);
+
+    // MLX Acceleration & Telemetry card
+    const mlxCard = $("#ovMlxCard", el);
+    if (isMlx) {
+      const dr = st.drafting || {};
+      const batch = st.batching || {};
+      const ef = st.engine_features || {};
+      const modes = modeItemsFor(d, st);
+      const curMode = st.mode || (d.resolved && (d.resolved.mlx_spec_mode || d.resolved.cluster_spec_mode)) || "auto";
+      const canSwitch = !!(run && st.can_switch !== false);
+      const accRate = dr.accept_rate != null ? dr.accept_rate : dr.drafts_kept;
+      const accPct = accRate != null ? `${fmt(accRate <= 1 ? accRate * 100 : accRate, 0)}%` : "–";
+      const featChips = [];
+      if (ef.dual_cache_spec) featChips.push(`<span class="badge accent">Dual-cache Spec</span>`);
+      if (ef.ngram_lookup) featChips.push(`<span class="badge plain">0-RAM N-gram</span>`);
+      if (ef.dual_cache_spec || dr.zero_replay_commits != null) featChips.push(`<span class="badge plain">Zero-replay GDN</span>`);
+      if (ef.continuous_batching) featChips.push(`<span class="badge accent">Continuous Batching</span>`);
+      if (ef.vision) featChips.push(`<span class="badge plain">Vision</span>`);
+      if (ef.ssd_kv_park) featChips.push(`<span class="badge plain">SSD KV Park</span>`);
+      if (ef.draft_model || st.mlx_draft_model) featChips.push(`<span class="badge plain">Draft: <span class="mono">${esc(st.mlx_draft_model || "loaded")}</span></span>`);
+
+      patchHtml(mlxCard, `<div class="panel">
+        <div class="panel-head lined">
+          <h3>MLX Acceleration &amp; Telemetry</h3>
+          <span class="sub">${run ? (st.last_mode ? `Last pass: ${esc(st.last_mode)}` : "Live engine") : "Start deployment to switch live"}</span>
+          <span class="sp"></span>
+          <div class="seg" id="ovMlxModeSeg" role="radiogroup">${modes.map((m) => `<button type="button" role="radio" aria-checked="${String(m.value) === String(curMode)}" class="${String(m.value) === String(curMode) ? "on" : ""}" data-live-mode="${esc(m.value)}"${canSwitch ? "" : " disabled"}>${esc(m.label)}</button>`).join("")}</div>
+        </div>
+        <div style="padding:16px 18px;display:flex;flex-direction:column;gap:14px">
+          <div class="mlx-tel-grid">
+            <div class="mlx-tel-stat">
+              <div class="l">Tokens / pass</div>
+              <div class="v num">${dr.tokens_per_pass != null ? fmt(dr.tokens_per_pass, 2) : "–"}</div>
+              <div class="s num">${dr.passes != null ? `${fmt(dr.passes)} passes` : "No passes yet"}</div>
+            </div>
+            <div class="mlx-tel-stat">
+              <div class="l">Draft accept rate</div>
+              <div class="v num">${esc(accPct)}</div>
+              <div class="s num">${dr.proposed != null ? `${fmt(dr.accepted || 0)} / ${fmt(dr.proposed)} accepted` : "Draft + N-gram"}</div>
+            </div>
+            <div class="mlx-tel-stat">
+              <div class="l">N-gram / Draft accepted</div>
+              <div class="v num">${fmt(dr.ngram_accepted || 0)} <span class="faint" style="font-weight:400">/</span> ${fmt(dr.draft_accepted || 0)}</div>
+              <div class="s num">${dr.ngram_hits != null ? `${fmt(dr.ngram_hits)} n-gram hits` : "0-RAM lookup"}</div>
+            </div>
+            <div class="mlx-tel-stat">
+              <div class="l">Zero-replay / Batching</div>
+              <div class="v num">${fmt(dr.zero_replay_commits || 0)} <span class="faint" style="font-weight:400">·</span> ${batch.active != null ? `×${fmt(batch.active)}` : "–"}</div>
+              <div class="s num">${dr.rollbacks || dr.replays ? `${fmt(dr.rollbacks || 0)} rollbacks · ${fmt(dr.replays || 0)} replays` : (batch.peak_batch_size ? `Peak ×${fmt(batch.peak_batch_size)} · ${fmt(batch.batches || 0)} batches` : (ef.continuous_batching ? "Batching ready" : "Single-stream"))}</div>
+            </div>
+          </div>
+          ${featChips.length ? `<div class="feat-chips">${featChips.join("")}</div>` : ""}
+        </div>
+      </div>`);
+    } else {
+      patchHtml(mlxCard, "");
+    }
+
+    // Cluster Placement card for mlx-cluster
+    const clCard = $("#ovClCard", el);
+    if (d.engine === "mlx-cluster") {
+      const cl = st.cluster || {};
+      const ranks = Array.isArray(cl.ranks) ? cl.ranks : [];
+      const isSpill = (cl.memory_mode || d.memory_mode) === "ssd_spill" || (cl.memory_mode || d.memory_mode) === "spill";
+      patchHtml(clCard, `<div class="panel">
+        <div class="panel-head lined">
+          <h3>Cluster Placement</h3>
+          <span class="sub">${cl.world_size ? `${cl.world_size} Macs · ${esc(cl.backend || "mlx.distributed")}` : "Distributed MLX"}</span>
+          <span class="sp"></span>
+          ${cl.degraded ? `<span class="badge warn">Degraded</span>` : ""}
+          <span class="badge ${isSpill ? "warn" : "plain"}">${isSpill ? "SSD Spill" : "Peak RAM"}</span>
+          <a class="btn ghost sm" href="#/cluster">Cluster ›</a>
+        </div>
+        <div style="padding:14px 18px;display:flex;flex-direction:column;gap:12px">
+          <div class="kv two-col">
+            <div class="k">Strategy</div><div class="v">${esc(cl.mode || d.parallelism || "auto")}${cl.split ? ` <span class="badge plain mono">${esc(cl.split)}</span>` : ""}${cl.fast_synch ? ` <span class="badge accent">Fast Synch</span>` : ""}</div>
+            <div class="k">Transport</div><div class="v">${esc(cl.transport || cl.backend || "–")}</div>
+            <div class="k">Pooled budget</div><div class="v num">${cl.pooled_ram_gb != null ? `${fmt(cl.pooled_ram_gb, 1)} GB wired RAM` : "–"}${cl.pooled_ssd_gb ? ` · ${fmt(cl.pooled_ssd_gb, 0)} GB SSD` : ""}</div>
+            ${cl.kv_park ? `<div class="k">KV parking</div><div class="v num">${esc(typeof cl.kv_park === "string" ? cl.kv_park : JSON.stringify(cl.kv_park))}</div>` : ""}
+          </div>
+          ${ranks.length ? `<div class="cl-shard-bar">${ranks.map((rk, i) => `<div class="cl-shard-seg${i % 2 === 1 ? " alt" : ""}" style="flex:${Math.max(1, Number(rk.weight || rk.ram_gb || 1))}">${esc(rk.name || rk.node_id || `Rank ${rk.rank ?? i}`)}${rk.layers ? ` · ${esc(Array.isArray(rk.layers) ? `[${rk.layers[0]}..${rk.layers[1]}]` : rk.layers)}` : ""}</div>`).join("")}</div>` : ""}
+        </div>
+      </div>`);
+    } else {
+      patchHtml(clCard, "");
+    }
+
     // placement
     const p = st.placement, sp = splitFromLog(det.log_tail), names = servingNames();
     let pl = `<div class="panel-head"><h3>Placement</h3><span class="sub">${d.engine === "qwen4" ? "40 layers + MTP head" : esc(d.engine_label || "")}</span>${p && p.estimate ? `<span class="sp"></span><span class="faint" style="font-size:12px">Estimate</span>` : ""}</div><div style="padding:16px 18px;display:flex;flex-direction:column;gap:16px">`;
@@ -177,10 +303,22 @@ export function mount(root, r) {
       pl += `<div><div class="layers">${cells}</div><div class="legend">${run ? (sp ? `<span><i style="background:var(--accent)"></i>${esc(gpuName(g0 ? g0.index : 0))} · layers 0–${sp.split - 1}</span><span><i style="background:var(--chart-2)"></i>${esc(gpuName(g1 ? g1.index : 1))} · layers ${sp.split}–${sp.last}</span>` : `<span><i style="background:var(--accent)"></i>${esc(gpuName(g0 ? g0.index : 0))}</span>`) : `<span>Not loaded</span>`}</div></div>`;
     }
     const kvr = [];
-    if (p && p.gpus) for (const g of p.gpus) kvr.push([gpuName(g.index), `${gb(g.mb)} GB`]);
-    if (p && p.ram_mb) kvr.push(["Memory", `${gb(p.ram_mb)} GB`]);
-    if (!kvr.length) kvr.push(["GPUs", d.gpus === "auto" || !d.gpus ? "Automatic" : (Array.isArray(d.gpus) ? d.gpus : [d.gpus]).map((i) => gpuName(+i)).join(", ")]);
-    if (det.fit && det.fit.need && !run) kvr.push(["Needs", `${gb(det.fit.need.vram_mb || 0)} GB GPU · ${gb(det.fit.need.ram_mb || 0)} GB RAM (estimate)`]);
+    if (unified) {
+      const activeMb = st.mlx_active_mb || (p && p.gpus && p.gpus[0] && p.gpus[0].mb) || 0;
+      const g0Name = (state.overview && state.overview.gpus && state.overview.gpus[0] && state.overview.gpus[0].name) || "Apple Silicon";
+      if (activeMb > 0) kvr.push(["Unified wired", `${gb(activeMb)} GB · ${g0Name}`]);
+      else kvr.push(["Compute", g0Name]);
+      if (st.mlx_draft_model) kvr.push(["Draft model", st.mlx_draft_model]);
+    } else {
+      if (p && p.gpus) for (const g of p.gpus) kvr.push([gpuName(g.index), `${gb(g.mb)} GB`]);
+      if (p && p.ram_mb) kvr.push(["Memory", `${gb(p.ram_mb)} GB`]);
+      if (!kvr.length) kvr.push(["GPUs", d.gpus === "auto" || !d.gpus ? "Automatic" : (Array.isArray(d.gpus) ? d.gpus : [d.gpus]).map((i) => gpuName(+i)).join(", ")]);
+    }
+    if (det.fit && det.fit.need && !run) {
+      kvr.push(["Needs", unified
+        ? `${gb(det.fit.need.vram_mb || det.fit.need.ram_mb || 0)} GB unified (estimate)`
+        : `${gb(det.fit.need.vram_mb || 0)} GB GPU · ${gb(det.fit.need.ram_mb || 0)} GB RAM (estimate)`]);
+    }
     pl += `<div class="kv two-col">${kvr.map(([k, v]) => `<div class="k">${esc(k)}</div><div class="v num">${esc(v)}</div>`).join("")}</div></div>`;
     patchHtml($("#ovPlace", el), pl);
     // chart
@@ -198,7 +336,19 @@ export function mount(root, r) {
   }
   body.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-act2]");
-    if (b && b.dataset.act2 === "start") { await startDeployment(name, b); refreshSoon(); }
+    if (b && b.dataset.act2 === "start") { await startDeployment(name, b); refreshSoon(); return; }
+    const lm = e.target.closest("[data-live-mode]");
+    if (lm && !lm.disabled) {
+      const mode = lm.dataset.liveMode;
+      try {
+        await post(`/api/deployments/${enc(name)}/live`, { mode });
+        toast(`Switched mode to ${lm.textContent.trim()}`);
+        poke();
+        refreshSoon();
+      } catch (err) {
+        toast("Could not switch mode: " + err.message, "err");
+      }
+    }
   });
   const lastLog = (lines) => { const l = (lines || []).slice(-1)[0]; return l ? (typeof l === "string" ? l : l.msg) : ""; };
 
@@ -269,27 +419,33 @@ export function mount(root, r) {
     const engines = (cur && cur.engines && cur.engines.length ? cur.engines : [{ id: meta.engine, label: det.engine_label || meta.engine }]);
     const gpus = (state.overview && state.overview.gpus) || [];
     const gsel = meta.gpus === "auto" || !meta.gpus ? [] : (Array.isArray(meta.gpus) ? meta.gpus : String(meta.gpus).split(",")).map(Number);
+    const isMlx = meta.engine === "mlx" || meta.engine === "mlx-cluster";
     const presets = presetsFor(sch, meta.engine);
     const advHidden = lay.advanced.length;
+    const showGpuPicker = !isMlx;
+    const advCount = advHidden + (showGpuPicker ? 1 : 0);
+    const advDesc = isMlx
+      ? `Engine tuning and diagnostics. ${advHidden} setting${advHidden === 1 ? "" : "s"}.`
+      : `GPU placement${advHidden ? ", MoE kernels, kernel switches and diagnostics" : ""}. ${advCount} setting${advCount === 1 ? "" : "s"}.`;
     el.innerHTML = `<div id="setRoot" style="display:flex;flex-direction:column;gap:20px">
       <div id="setBanner"></div>
       <div class="panel">
         <div class="srow" data-meta="name"><div><div class="sl"><span class="mod hidden"></span>Name</div><div class="sd">Clients send this as <span class="mono">model</span>. Renaming breaks clients that use the old name.</div></div>
           <div class="sc"><div class="input-group" style="width:100%"><input class="mono" data-m="name" value="${esc(meta.name)}" spellcheck="false" aria-label="Name"></div></div></div>
-        <div class="srow" data-meta="variant_key"><div><div class="sl"><span class="mod hidden"></span>Model <span class="badge plain">Restart</span></div><div class="sd">Any installed variant of a model this engine supports.</div></div>
-          <div class="sc"><select class="select" data-m="variant_key" aria-label="Model">${vs.map((v) => `<option value="${esc(v.key)}"${v.key === meta.variant_key ? " selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div></div>
+        <div class="srow" data-meta="variant_key"><div><div class="sl"><span class="mod hidden"></span>Model <span class="badge plain">Restart</span></div><div class="sd">${isMlx ? "Configured MLX model or local folder." : "Any installed variant of a model this engine supports."}</div></div>
+          <div class="sc"><select class="select" data-m="variant_key" aria-label="Model"${isMlx && vs.length < 2 ? " disabled" : ""}>${vs.map((v) => `<option value="${esc(v.key)}"${v.key === meta.variant_key ? " selected" : ""}>${esc(v.label)}</option>`).join("")}</select></div></div>
         <div class="srow" data-meta="engine"><div><div class="sl"><span class="mod hidden"></span>Engine <span class="badge plain">Restart</span></div><div class="sd">${engines.length > 1 ? "Picked from the model. Several engines can run it." : "The only engine that runs this model."}</div></div>
           <div class="sc"><select class="select" data-m="engine" aria-label="Engine"${engines.length < 2 ? " disabled" : ""}>${engines.map((x, i) => `<option value="${esc(x.id)}"${x.id === meta.engine ? " selected" : ""}${x.available === false ? " disabled" : ""}>${esc(x.label || x.id)}${i === 0 && engines.length > 1 ? " · recommended" : ""}</option>`).join("")}</select></div></div>
-        <div class="srow" data-meta="autostart"><div><div class="sl"><span class="mod hidden"></span>Start automatically</div><div class="sd">Start this deployment when Whizzfer opens, if the GPUs have room.</div></div>
+        <div class="srow" data-meta="autostart"><div><div class="sl"><span class="mod hidden"></span>Start automatically</div><div class="sd">Start this deployment when Whizzfer opens, if memory has room.</div></div>
           <div class="sc"><button type="button" role="switch" class="switch ${meta.autostart ? "on" : ""}" aria-checked="${meta.autostart}" data-m="autostart" aria-label="Start automatically"></button></div></div>
       </div>
       ${presets.length ? `<div class="presets" id="presets">${presets.map(([id, p]) => presetCard(id, p, presetOn(p, form))).join("")}</div>` : ""}
       ${lay.groups.map((g) => `<div class="group"><h3>${esc(g.title)}</h3>${g.desc ? `<p>${esc(g.desc)}</p>` : ""}<div class="panel">${g.items.map((s) => row(s, form[s.key])).join("")}</div></div>`).join("")}
-      <div class="group"><h3>Advanced</h3><p>GPU placement${advHidden ? ", MoE kernels, kernel switches and diagnostics" : ""}. ${advHidden + 1} setting${advHidden ? "s" : ""}.</p><div class="panel" id="advPanel">
-        <div class="srow" data-meta="gpus"><div><div class="sl"><span class="mod hidden"></span>GPUs <span class="badge plain">Restart</span></div><div class="sd">Which GPUs this deployment may use. Automatic splits by free memory.</div></div>
-          <div class="sc"><div class="seg" id="gpuSeg"><button type="button" data-g="auto" class="${gsel.length ? "" : "on"}">Automatic</button>${gpus.map((g) => `<button type="button" data-g="${g.index}" class="${gsel.includes(g.index) ? "on" : ""}">${esc(g.name.replace(/^(NVIDIA )?(GeForce )?/i, ""))}</button>`).join("")}</div></div></div>
+      ${advCount > 0 ? `<div class="group"><h3>Advanced</h3><p>${esc(advDesc)}</p><div class="panel" id="advPanel">
+        ${showGpuPicker ? `<div class="srow" data-meta="gpus"><div><div class="sl"><span class="mod hidden"></span>GPUs <span class="badge plain">Restart</span></div><div class="sd">Which GPUs this deployment may use. Automatic splits by free memory.</div></div>
+          <div class="sc"><div class="seg" id="gpuSeg"><button type="button" data-g="auto" class="${gsel.length ? "" : "on"}">Automatic</button>${gpus.map((g) => `<button type="button" data-g="${g.index}" class="${gsel.includes(g.index) ? "on" : ""}">${esc(g.name.replace(/^(NVIDIA )?(GeForce )?/i, ""))}</button>`).join("")}</div></div></div>` : ""}
         ${showAdv ? groupedAdvanced() : advHidden ? `<div class="srow single"><button class="link" id="advToggle">Show all advanced settings${icon("chev-down", "sm")}</button></div>` : ""}
-      </div></div>
+      </div></div>` : ""}
       <div id="saveSlot"></div></div>`;
     $$("input.range", el).forEach(syncRange);
     updateSettingMarks();
@@ -409,7 +565,7 @@ export function mount(root, r) {
       for (const k of ch) b[k] = form[k];
       if (["drafts", "p_draft", "p_verify"].some((k) => k in b)) for (const k of ["drafts", "p_draft", "p_verify"]) if (k in form) b[k] = form[k];
       btn.classList.add("busy");
-      try { await post(`/api/deployments/${enc(name)}/live`, b); toast("Applied to the running engine (not saved)"); await load(); updateSettingMarks(); }
+      try { await post(`/api/deployments/${enc(name)}/live`, b); toast("Applied live to the running engine"); poke(); await load(); updateSettingMarks(); }
       catch (e) { toast("Not applied: " + e.message, "err"); }
       finally { btn.classList.remove("busy"); }
       return;

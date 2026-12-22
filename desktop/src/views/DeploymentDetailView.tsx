@@ -1,7 +1,7 @@
 import { cleanup, computed, Scroll, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { Line, Plot } from "nsh/base/plot";
-import { ApiClient, DeploymentDetail, LogEntry, OverviewResp, SchemaResp, SessionsResp } from "../api";
+import { ApiClient, DeploymentDetail, LogEntry, OverviewResp, SchemaResp, SessionsResp, StatsResp } from "../api";
 import {
   getTpsHistory,
   presetLabelOf,
@@ -64,6 +64,7 @@ export function DeploymentDetailView(props: {
   ov: () => OverviewResp | null;
   schema: () => SchemaResp | null;
   sessions: () => SessionsResp | null;
+  sidebarCollapsed?: () => boolean;
   onBack: () => void;
   onRefresh: () => void;
   onRenamed: (nextName: string) => void;
@@ -72,6 +73,8 @@ export function DeploymentDetailView(props: {
 }) {
   const tab = signal<DetailTab>(props.initialTab ?? "overview");
   const detail = signal<DeploymentDetail | null>(null);
+  const depStats = signal<StatsResp | null>(null);
+  const modeSwitching = signal(false);
   const loadErr = signal("");
   const logs = signal<(LogEntry | string)[]>([]);
   const confirmDelete = signal(false);
@@ -122,6 +125,9 @@ export function DeploymentDetailView(props: {
         initializedFor = n;
         seedForm(d);
       }
+      if (d.status.state === "ready" && (d.engine === "mlx" || d.engine === "mlx-cluster")) {
+        props.api().getDeploymentStats(n).then((st) => depStats.set(st)).catch(() => {});
+      }
     } catch (e: any) {
       loadErr.set(String(e?.message || e));
     }
@@ -161,6 +167,98 @@ export function DeploymentDetailView(props: {
 
   const stInfo = computed(() => depStateInfo(dep()));
   const depSessions = computed(() => (props.sessions()?.sessions ?? []).filter((s) => s.deployment === props.name()));
+  const isUnified = computed(() => Boolean(props.ov()?.gpus?.[0]?.unified));
+  const isMlx = computed(() => {
+    const eng = dep()?.engine;
+    return eng === "mlx" || eng === "mlx-cluster";
+  });
+  const isCluster = computed(() => dep()?.engine === "mlx-cluster");
+
+  const engineFeatures = computed(() => dep()?.status.engine_features ?? depStats()?.engine?.engine_features ?? null);
+  const draftingStats = computed(() => dep()?.status.drafting ?? depStats()?.engine?.drafting ?? depStats()?.engine?.active?.drafting ?? null);
+  const batchingStats = computed(() => dep()?.status.batching ?? depStats()?.engine?.batching ?? null);
+  const clusterStatus = computed(() => dep()?.status.cluster ?? depStats()?.engine?.cluster ?? null);
+
+  const liveModeOptions = computed<{ value: string; label: string }[]>(() => {
+    const d = dep();
+    if (!d) return [];
+    const schemaModes = props.schema()?.engine_modes?.[d.engine];
+    if (schemaModes && Object.keys(schemaModes).length > 0) {
+      return Object.entries(schemaModes).map(([value, info]) => ({ value, label: info.label || value }));
+    }
+    if (d.engine === "mlx-cluster") {
+      return [
+        { value: "auto", label: "Auto" },
+        { value: "spec", label: "Draft" },
+        { value: "ngram", label: "N-gram" },
+        { value: "dflash", label: "DFlash-2" },
+        { value: "mtp", label: "MTP" },
+        { value: "plain", label: "Plain" },
+      ];
+    }
+    return [
+      { value: "auto", label: "Auto" },
+      { value: "spec", label: "Draft" },
+      { value: "ngram", label: "N-gram" },
+      { value: "plain", label: "Plain" },
+    ];
+  });
+
+  const currentLiveMode = computed(() => dep()?.status.mode || dep()?.resolved?.mlx_spec_mode || "auto");
+
+  async function switchLiveMode(mode: string) {
+    const d = dep();
+    if (!d || modeSwitching() || !stInfo().running) return;
+    modeSwitching.set(true);
+    try {
+      await props.api().setDeploymentLive(d.name, { mode });
+      showToast(`Switched mode to ${mode}`);
+      await loadDetail(false);
+      props.onRefresh();
+    } catch (e: any) {
+      showToast(`Could not switch mode: ${e?.message || e}`, "err");
+    } finally {
+      modeSwitching.set(false);
+    }
+  }
+
+  const featureBadges = computed<string[]>(() => {
+    const f = engineFeatures();
+    if (!f) return [];
+    const out: string[] = [];
+    if (f.dual_cache_spec) out.push("Dual-cache Spec");
+    if (f.draft_model) out.push("Draft Model");
+    if (f.ngram_lookup) out.push("0-RAM N-gram");
+    if ((draftingStats()?.zero_replay_commits ?? 0) > 0 || f.mlx) out.push("Zero-replay GDN");
+    if (f.continuous_batching) out.push("Continuous Batching");
+    if (f.vision) out.push("Vision");
+    if (f.ssd_kv_park) out.push("SSD KV Park");
+    return out;
+  });
+
+  const placementSubtext = computed(() => {
+    const d = dep();
+    if (!d) return "";
+    if (d.engine === "mlx-cluster") {
+      const cl = clusterStatus();
+      const nodes =
+        cl?.world_size != null
+          ? `${cl.world_size} Macs`
+          : Array.isArray(d.cluster_nodes) && d.cluster_nodes.length > 0
+          ? `${d.cluster_nodes.length} nodes`
+          : "Auto cluster";
+      const par = (cl?.mode || d.parallelism || "auto").toUpperCase();
+      const mem = (cl?.memory_mode || d.memory_mode) === "ssd_spill" ? "SSD Spill" : "Peak RAM";
+      return `${nodes} · ${par} · ${mem}`;
+    }
+    if (d.engine === "mlx") {
+      const draft = d.status.mlx_draft_model || d.resolved?.mlx_draft_model;
+      return draft ? `Unified memory · Draft: ${draft}` : "Apple Silicon unified memory";
+    }
+    return d.gpus === "auto"
+      ? "Automatic placement"
+      : `GPUs: ${Array.isArray(d.gpus) ? (d.gpus as number[]).join(", ") : String(d.gpus)}`;
+  });
 
   const layout = computed(() => {
     const sc = props.schema();
@@ -247,8 +345,10 @@ export function DeploymentDetailView(props: {
         }
         if (Object.keys(patch).length > 0) {
           await props.api().setDeploymentLive(d.name, patch);
+          origValues.update((prev) => ({ ...prev, ...patch }));
           showToast("Applied live settings");
           saveMsg.set("Applied live settings to the running engine.");
+          await loadDetail(true);
           props.onRefresh();
         }
         return;
@@ -400,8 +500,8 @@ export function DeploymentDetailView(props: {
                   <Text style={{ fontFamily: FONT_SANS, fontSize: 13.5, fontWeight: 600, color: P().fg }}>
                     {dep()!.engine_label || dep()!.engine}
                   </Text>
-                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
-                    {dep()!.gpus === "auto" ? "Automatic placement" : `GPUs: ${Array.isArray(dep()!.gpus) ? (dep()!.gpus as number[]).join(", ") : String(dep()!.gpus)}`}
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"], numberOfLines: 1 }}>
+                    {placementSubtext()}
                   </Text>
                 </View>
                 <View style={{ flex: 1, paddingHorizontal: 16, paddingVertical: 13, gap: 3 }}>
@@ -488,6 +588,92 @@ export function DeploymentDetailView(props: {
                 </View>
               </Panel>
 
+              {/* MLX Acceleration & Telemetry card */}
+              <If when={isMlx()}>
+                <Panel>
+                  <PanelHead
+                    title="MLX Acceleration & Telemetry"
+                    sub={
+                      dep()!.status.mlx_draft_model || dep()!.resolved?.mlx_draft_model
+                        ? `Draft model: ${dep()!.status.mlx_draft_model || dep()!.resolved?.mlx_draft_model}`
+                        : "Speculative decoding, 0-RAM n-gram lookup, and continuous batching"
+                    }
+                    right={
+                      <Segmented
+                        disabled={!stInfo().running || modeSwitching()}
+                        value={currentLiveMode()}
+                        onChange={(v) => switchLiveMode(v)}
+                        options={liveModeOptions()}
+                      />
+                    }
+                  />
+                  <View style={{ padding: 16, gap: 14 }}>
+                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 16 }}>
+                      <View style={{ minWidth: 110, gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Tokens / pass</Text>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                          {draftingStats()?.tokens_per_pass != null ? fmtNum(draftingStats()!.tokens_per_pass, 2) : "—"}
+                        </Text>
+                      </View>
+                      <View style={{ minWidth: 110, gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Accept rate</Text>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                          {draftingStats()?.accept_rate != null
+                            ? `${fmtNum(draftingStats()!.accept_rate! * (draftingStats()!.accept_rate! <= 1 ? 100 : 1), 0)}%`
+                            : draftingStats()?.drafts_kept != null
+                            ? `${fmtNum(draftingStats()!.drafts_kept! * (draftingStats()!.drafts_kept! <= 1 ? 100 : 1), 0)}%`
+                            : "—"}
+                        </Text>
+                      </View>
+                      <View style={{ minWidth: 120, gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Draft accepted</Text>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                          {draftingStats()?.draft_accepted != null ? fmtNum(draftingStats()!.draft_accepted) : "—"}
+                        </Text>
+                      </View>
+                      <View style={{ minWidth: 140, gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>N-gram accepted / hits</Text>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                          {draftingStats()?.ngram_accepted != null || draftingStats()?.ngram_hits != null
+                            ? `${fmtNum(draftingStats()?.ngram_accepted ?? 0)} / ${fmtNum(draftingStats()?.ngram_hits ?? 0)}`
+                            : "—"}
+                        </Text>
+                      </View>
+                      <View style={{ minWidth: 135, gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Zero-replay commits</Text>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                          {draftingStats()?.zero_replay_commits != null ? fmtNum(draftingStats()!.zero_replay_commits) : "—"}
+                        </Text>
+                      </View>
+                      <View style={{ minWidth: 130, gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Rollbacks / replays</Text>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 15, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                          {draftingStats()?.rollbacks != null || draftingStats()?.replays != null
+                            ? `${fmtNum(draftingStats()?.rollbacks ?? 0)} / ${fmtNum(draftingStats()?.replays ?? 0)}`
+                            : "—"}
+                        </Text>
+                      </View>
+                      <View style={{ minWidth: 150, gap: 2 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Continuous batching</Text>
+                        <Text style={{ fontFamily: FONT_MONO, fontSize: 13.5, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                          {batchingStats()
+                            ? `Active ${fmtNum(batchingStats()!.active ?? 0)} · Peak ${fmtNum(batchingStats()!.peak_batch_size ?? 0)} · ${fmtNum(batchingStats()!.batches ?? 0)} batches`
+                            : "Ready"}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <If when={featureBadges().length > 0}>
+                      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingTop: 4, borderTopWidth: 1, borderColor: P().line }}>
+                        <Each of={featureBadges()} key={(b) => b}>
+                          {(b) => <Badge label={b()} tone="plain" />}
+                        </Each>
+                      </View>
+                    </If>
+                  </View>
+                </Panel>
+              </If>
+
               <View style={{ flexDirection: "row", gap: 16 }}>
                 <View style={{ flex: 1.3 }}>
                   <Panel>
@@ -524,35 +710,96 @@ export function DeploymentDetailView(props: {
 
                 <View style={{ flex: 0.9 }}>
                   <Panel>
-                    <PanelHead title="Placement" />
+                    <PanelHead title={isCluster() ? "Cluster Placement" : "Placement"} />
                     <View style={{ padding: 16, gap: 12 }}>
                       <If
-                        when={Boolean(dep()!.status.placement?.gpus?.length)}
+                        when={isCluster() && clusterStatus() != null}
                         else={
-                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-3"] }}>
-                            {dep()!.fit?.reason || "Not currently running."}
-                          </Text>
+                          <If
+                            when={Boolean(dep()!.status.placement?.gpus?.length)}
+                            else={
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-3"] }}>
+                                {dep()!.status.mlx_active_mb
+                                  ? `${fmtGbNum(dep()!.status.mlx_active_mb!)} GB active unified memory`
+                                  : dep()!.fit?.reason || "Not currently running."}
+                              </Text>
+                            }
+                          >
+                            <Each of={dep()!.status.placement?.gpus ?? []} key={(g) => String(g.index)}>
+                              {(pg) => {
+                                const gpu = () => props.ov()?.gpus.find((x) => x.index === pg().index);
+                                const tot = () => gpu()?.mem_total_mb || Math.max(pg().mb, 1);
+                                return (
+                                  <MeterBar
+                                    label={gpu() ? `${shortGpu(gpu()!.name)}${gpu()!.unified ? " (Wired)" : ""}` : `GPU ${pg().index}`}
+                                    rightText={`${fmtGbNum(pg().mb)} / ${fmtGbNum(tot())} GB`}
+                                    segments={[
+                                      {
+                                        key: props.name(),
+                                        pct: (100 * pg().mb) / tot(),
+                                        color: depColor(props.name(), props.ov()?.serving ?? []),
+                                      },
+                                    ]}
+                                  />
+                                );
+                              }}
+                            </Each>
+                          </If>
                         }
                       >
-                        <Each of={dep()!.status.placement?.gpus ?? []} key={(g) => String(g.index)}>
-                          {(pg) => {
-                            const gpu = () => props.ov()?.gpus.find((x) => x.index === pg().index);
-                            const tot = () => gpu()?.mem_total_mb || Math.max(pg().mb, 1);
-                            return (
-                              <MeterBar
-                                label={gpu() ? shortGpu(gpu()!.name) : `GPU ${pg().index}`}
-                                rightText={`${fmtGbNum(pg().mb)} / ${fmtGbNum(tot())} GB`}
-                                segments={[
-                                  {
-                                    key: props.name(),
-                                    pct: (100 * pg().mb) / tot(),
-                                    color: depColor(props.name(), props.ov()?.serving ?? []),
-                                  },
-                                ]}
-                              />
-                            );
-                          }}
-                        </Each>
+                        <View style={{ gap: 10 }}>
+                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                            <Badge label={(clusterStatus()!.mode || dep()!.parallelism || "PP").toUpperCase()} tone="accent" />
+                            <Badge label={clusterStatus()!.backend || "jaccl"} tone="plain" />
+                            <If when={Boolean(clusterStatus()!.transport)}>
+                              <Badge label={clusterStatus()!.transport!} tone="plain" />
+                            </If>
+                            <If when={Boolean(clusterStatus()!.world_size)}>
+                              <Badge label={`${clusterStatus()!.world_size} Macs`} tone="plain" />
+                            </If>
+                            <If when={Boolean(clusterStatus()!.split)}>
+                              <Badge label={clusterStatus()!.split!} tone="plain" mono={true} />
+                            </If>
+                            <Badge
+                              label={clusterStatus()!.memory_mode === "ssd_spill" ? "SSD Spill" : "Peak RAM"}
+                              tone={clusterStatus()!.memory_mode === "ssd_spill" ? "warn" : "plain"}
+                            />
+                          </View>
+                          <If when={clusterStatus()!.pooled_ram_gb != null || clusterStatus()!.pooled_ssd_gb != null}>
+                            <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P()["fg-2"] }}>
+                              {[
+                                clusterStatus()!.pooled_ram_gb != null ? `${fmtNum(clusterStatus()!.pooled_ram_gb, 1)} GB pooled RAM` : "",
+                                clusterStatus()!.pooled_ssd_gb ? `${fmtNum(clusterStatus()!.pooled_ssd_gb, 1)} GB SSD` : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </Text>
+                          </If>
+                          <If when={(clusterStatus()!.ranks?.length ?? 0) > 0}>
+                            <View style={{ gap: 6 }}>
+                              <Each of={clusterStatus()!.ranks ?? []} key={(r, i) => r.node_id || r.id || String(i)}>
+                                {(rk) => {
+                                  const used = () => Number(rk().wired_gb ?? rk().active_wired_gb ?? rk().ram_gb ?? 0);
+                                  const cap = () => Math.max(0.1, Number(rk().wired_cap_gb ?? rk().cap_gb ?? rk().budget_gb ?? used()) || 1);
+                                  const ly = () => {
+                                    const l = rk().layers;
+                                    if (Array.isArray(l)) return `PP [${l[0]}..${l[1]}]`;
+                                    if (l) return String(l);
+                                    return rk().split || rk().shard || "";
+                                  };
+                                  return (
+                                    <MeterBar
+                                      label={`${rk().name || rk().node_id || rk().id || "Rank"}${ly() ? ` · ${ly()}` : ""}`}
+                                      rightText={`${fmtNum(used(), 1)} / ${fmtNum(cap(), 1)} GB`}
+                                      segments={[{ key: rk().node_id || rk().id || "rk", pct: Math.min(100, (100 * used()) / cap()), color: P().accent }]}
+                                      height={5}
+                                    />
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          </If>
+                        </View>
                       </If>
                     </View>
                   </Panel>
@@ -600,7 +847,17 @@ export function DeploymentDetailView(props: {
                           </Text>
                         </View>
                         <Badge
-                          label={s().state === "generating" ? "Generating" : s().where === "gpu" ? "On GPU" : "Parked"}
+                          label={
+                            s().state === "generating"
+                              ? "Generating"
+                              : s().where === "gpu"
+                              ? isUnified()
+                                ? "Active (Unified)"
+                                : "On GPU"
+                              : s().where === "ssd"
+                              ? "Parked on SSD"
+                              : "Parked in RAM"
+                          }
                           tone={s().state === "generating" ? "accent" : "plain"}
                           dot={s().state === "generating" ? "live" : s().where === "gpu" ? "ok" : undefined}
                         />
@@ -861,7 +1118,7 @@ export function DeploymentDetailView(props: {
           style={{
             position: "fixed",
             bottom: 18,
-            left: 260,
+            left: props.sidebarCollapsed?.() ? 80 : 260,
             right: 28,
             alignItems: "center",
             pointerEvents: "box-none",

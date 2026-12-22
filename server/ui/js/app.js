@@ -34,7 +34,16 @@ const PAGE_LABEL = {
 
 const appEl = $("#app");
 const main = $("#main");
+const IS_MAC = /mac|darwin/i.test(navigator.platform || navigator.userAgent || "");
+const MOD_KEY = IS_MAC ? "⌘" : "Ctrl+";
+const ALT_KEY = IS_MAC ? "⌥" : "Alt+";
 let cur = null, curPage = null, curRoute = null, seq = 0;
+
+if (IS_MAC) {
+  $("#histBack").title = `Back (${ALT_KEY}←)`;
+  $("#histFwd").title = `Forward (${ALT_KEY}→)`;
+  $("#cmdBtn").title = `Search (${MOD_KEY}K)`;
+}
 
 // ---------------------------------------------------------------- history (Back / Forward)
 const navHistory = [];
@@ -124,10 +133,11 @@ async function onRoute(r) {
 // ---------------------------------------------------------------- sidebar collapse
 function setCollapsed(on) {
   appEl.classList.toggle("collapsed", on);
-  $("#sideToggle").title = on ? "Expand sidebar (Ctrl+B)" : "Collapse sidebar (Ctrl+B)";
+  $("#sideToggle").title = on ? `Expand sidebar (${MOD_KEY}B)` : `Collapse sidebar (${MOD_KEY}B)`;
   $("#sideToggle").setAttribute("aria-label", on ? "Expand sidebar" : "Collapse sidebar");
   try { localStorage.setItem("mdl-side-collapsed", on ? "1" : "0"); } catch (e) {}
 }
+$("#sideToggle").title = `Collapse sidebar (${MOD_KEY}B)`;
 try { if (localStorage.getItem("mdl-side-collapsed") === "1") setCollapsed(true); } catch (e) {}
 $("#sideToggle").addEventListener("click", () => setCollapsed(!appEl.classList.contains("collapsed")));
 
@@ -156,7 +166,7 @@ function renderSide(ov) {
   $("#navDeps").textContent = ov ? deps.length : "";
   const cl = ov && ov.cluster;
   const navCl = $("#navCluster");
-  if (navCl) navCl.textContent = cl && cl.node_count > 0 ? `${cl.online_count ?? cl.node_count}` : "";
+  if (navCl) navCl.textContent = cl && cl.node_count > 0 ? `${cl.online_count ?? cl.online_nodes ?? cl.node_count}` : "";
   const ns = ov && ov.totals ? ov.totals.sessions : null;
   $("#navSess").textContent = ns ? ns : "";
 
@@ -172,36 +182,64 @@ function renderSide(ov) {
   }).join("");
   patchHtml($("#servingList"), servingHtml);
 
-  // Hardware meters (GPU + Memory, segments colored by deployment, warning colors >= 85% / >= 95%)
+  // Hardware meters (Apple Silicon unified memory OR discrete GPU + Memory)
   const names = servingNames();
+  const gpus = (ov && ov.gpus) || [];
+  const isUnified = !!(gpus[0] && gpus[0].unified);
   let m = "";
-  for (const g of (ov && ov.gpus) || []) {
-    const tot = g.mem_total_mb || 1;
+  if (isUnified) {
+    const g = gpus[0];
+    const wiredTot = g.wired_limit_mb || g.mem_total_mb || 1;
+    const wiredUsed = g.mem_used_mb || 0;
+    const sysRamTot = g.system_ram_mb || (ov && ov.ram && ov.ram.total_mb) || wiredTot;
     let used = 0;
     const segs = (g.allocations || []).filter((a) => a.mb > 0).map((a) => {
       used += a.mb;
-      return `<i style="width:${(100 * a.mb) / tot}%;background:${depColor(a.deployment, names)}" title="${esc(a.deployment)} · ${gb(a.mb)} GB"></i>`;
+      return `<i style="width:${Math.min(100, (100 * a.mb) / wiredTot)}%;background:${depColor(a.deployment, names)}" title="${esc(a.deployment)} · ${gb(a.mb)} GB"></i>`;
     }).join("");
-    const other = Math.max(0, (g.mem_used_mb || 0) - used);
-    const pct = (100 * (g.mem_used_mb || 0)) / tot;
-    m += `<div class="meter ${meterLevel(pct)}" title="${esc(g.name)}${g.others && g.others.length ? "\nAlso used by " + esc(g.others.join(", ")) : ""}">
-      <div class="row"><span>${esc(shortGpu(g.name))}</span><span class="num">${gb(g.mem_used_mb)} / ${gb(g.mem_total_mb)} GB</span></div>
-      <div class="bar">${segs}${other > 0 ? `<i class="o" style="width:${(100 * other) / tot}%"></i>` : ""}</div>
+    const other = Math.max(0, wiredUsed - used);
+    const pct = (100 * wiredUsed) / wiredTot;
+    m += `<div class="meter ${meterLevel(pct)}" title="${esc(g.name)} · ${gb(wiredTot)} GB wired budget of ${gb(sysRamTot)} GB unified RAM">
+      <div class="row"><span>${esc(shortGpu(g.name))}</span><span class="num">${gb(wiredUsed)} / ${gb(wiredTot)} GB</span></div>
+      <div class="bar">${segs}${other > 0 ? `<i class="o" style="width:${Math.min(100, (100 * other) / wiredTot)}%"></i>` : ""}</div>
     </div>`;
-  }
-  if (ov && ov.ram && ov.ram.total_mb) {
-    const r = ov.ram, tot = r.total_mb, usedMb = Math.max(0, tot - r.free_mb);
-    let alloc = 0;
-    const segs = (r.allocations || []).filter((a) => a.mb > 0).map((a) => {
-      alloc += a.mb;
-      return `<i style="width:${(100 * a.mb) / tot}%;background:${depColor(a.deployment, names)}" title="${esc(a.deployment)} · ${gb(a.mb)} GB"></i>`;
-    }).join("");
-    const other = Math.max(0, usedMb - alloc);
-    const pct = (100 * usedMb) / tot;
-    m += `<div class="meter ${meterLevel(pct)}">
-      <div class="row"><span>Memory</span><span class="num">${gb(usedMb)} / ${gb(tot)} GB</span></div>
-      <div class="bar">${segs}${other > 0 ? `<i class="o" style="width:${(100 * other) / tot}%"></i>` : ""}</div>
-    </div>`;
+    if (ov && ov.ram && ov.ram.total_mb) {
+      const r = ov.ram, tot = r.total_mb, usedMb = Math.max(0, tot - r.free_mb);
+      const rPct = (100 * usedMb) / tot;
+      m += `<div class="meter ${meterLevel(rPct)}" title="Unified system memory">
+        <div class="row"><span>Unified RAM</span><span class="num">${gb(usedMb)} / ${gb(tot)} GB</span></div>
+        <div class="bar"><i class="o" style="width:${Math.min(100, rPct)}%"></i></div>
+      </div>`;
+    }
+  } else {
+    for (const g of gpus) {
+      const tot = g.mem_total_mb || 1;
+      let used = 0;
+      const segs = (g.allocations || []).filter((a) => a.mb > 0).map((a) => {
+        used += a.mb;
+        return `<i style="width:${(100 * a.mb) / tot}%;background:${depColor(a.deployment, names)}" title="${esc(a.deployment)} · ${gb(a.mb)} GB"></i>`;
+      }).join("");
+      const other = Math.max(0, (g.mem_used_mb || 0) - used);
+      const pct = (100 * (g.mem_used_mb || 0)) / tot;
+      m += `<div class="meter ${meterLevel(pct)}" title="${esc(g.name)}${g.others && g.others.length ? "\nAlso used by " + esc(g.others.join(", ")) : ""}">
+        <div class="row"><span>${esc(shortGpu(g.name))}</span><span class="num">${gb(g.mem_used_mb)} / ${gb(g.mem_total_mb)} GB</span></div>
+        <div class="bar">${segs}${other > 0 ? `<i class="o" style="width:${(100 * other) / tot}%"></i>` : ""}</div>
+      </div>`;
+    }
+    if (ov && ov.ram && ov.ram.total_mb) {
+      const r = ov.ram, tot = r.total_mb, usedMb = Math.max(0, tot - r.free_mb);
+      let alloc = 0;
+      const segs = (r.allocations || []).filter((a) => a.mb > 0).map((a) => {
+        alloc += a.mb;
+        return `<i style="width:${(100 * a.mb) / tot}%;background:${depColor(a.deployment, names)}" title="${esc(a.deployment)} · ${gb(a.mb)} GB"></i>`;
+      }).join("");
+      const other = Math.max(0, usedMb - alloc);
+      const pct = (100 * usedMb) / tot;
+      m += `<div class="meter ${meterLevel(pct)}">
+        <div class="row"><span>Memory</span><span class="num">${gb(usedMb)} / ${gb(tot)} GB</span></div>
+        <div class="bar">${segs}${other > 0 ? `<i class="o" style="width:${(100 * other) / tot}%"></i>` : ""}</div>
+      </div>`;
+    }
   }
   $("#hwSection").classList.toggle("hidden", !m);
   patchHtml($("#meters"), m);
@@ -267,7 +305,7 @@ function buildPaletteItems() {
   const light = document.documentElement.dataset.theme === "light";
   items.push({ id: "act:theme", label: light ? "Switch to dark theme" : "Switch to light theme", group: "Actions", kw: "theme appearance dark light", hint: "Appearance" });
   const collapsed = appEl.classList.contains("collapsed");
-  items.push({ id: "act:sidebar", label: collapsed ? "Expand sidebar" : "Collapse sidebar", group: "Actions", kw: "sidebar rail", hint: "Ctrl+B" });
+  items.push({ id: "act:sidebar", label: collapsed ? "Expand sidebar" : "Collapse sidebar", group: "Actions", kw: "sidebar rail", hint: `${MOD_KEY}B` });
   return items;
 }
 

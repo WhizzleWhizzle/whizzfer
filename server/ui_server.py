@@ -755,6 +755,20 @@ class DeploymentProc:
             "reused_tokens": totals.get("reused_tokens", 0),
             "position": (es or {}).get("position", 0),
             "ctx": (es or {}).get("ctx") or self.est.get("ctx"),
+            "mode": (es or {}).get("mode"),
+            "modes": (es or {}).get("modes"),
+            "can_switch": (es or {}).get("can_switch"),
+            "spec": (es or {}).get("spec"),
+            "drafts": (es or {}).get("drafts"),
+            "mtp": (es or {}).get("mtp"),
+            "mlx_active_mb": (es or {}).get("mlx_active_mb"),
+            "mlx_draft_model": (es or {}).get("mlx_draft_model"),
+            "engine_features": (es or {}).get("engine_features"),
+            "batching": (es or {}).get("batching"),
+            "drafting": (act or {}).get("drafting") or last.get("drafting"),
+            "last_mode": last.get("mode"),
+            "last_batch_size": last.get("batch_size"),
+            "cluster": (es or {}).get("cluster"),
             "exit_code": self.exit_code if st in ("stopped", "error") else None,
             "error": self.error if st == "error" else None,
             "port": self.port if st in ("starting", "ready", "stopping") else None,
@@ -837,11 +851,24 @@ class Manager:
             resolved_path = mi["path"]
         elif target and os.path.isdir(os.path.expanduser(target)):
             resolved_path = os.path.abspath(os.path.expanduser(target))
+        else:
+            hf_snap = hfdl.resolve_hf_cache_path(target)
+            if hf_snap:
+                resolved_path = hf_snap
         if resolved_path:
             inspected = hfdl.inspect_mlx_dir(resolved_path, repo_id=(mi.get("repo_id") if isinstance(mi, dict) else target))
             if isinstance(inspected, dict):
                 return inspected
             return {"name": target or os.path.basename(resolved_path), "path": resolved_path}
+        cat_ent = catalog.mlx_catalog_entry(target)
+        if cat_ent:
+            return {
+                "name": cat_ent.get("label") or target,
+                "path": target,
+                "size_bytes": cat_ent.get("size_bytes", 0),
+                "bits": cat_ent.get("bits"),
+                "is_vlm": bool(cat_ent.get("is_vlm")),
+            }
         return {"name": target or "mlx-cluster", "path": target}
 
     def _next_port(self):
@@ -954,6 +981,18 @@ class Manager:
                 free_by_idx[g["index"]] = max(0.0, g["mem_total_mb"] - alloc_used)
             else:
                 free_by_idx[g["index"]] = max(0.0, g["mem_total_mb"] - g["mem_used_mb"])
+
+        eng_meta = catalog.engine(eid) or {}
+        if MAC and not FAKE and eng_meta.get("platform") == "cuda":
+            return {
+                "fits": False, "estimate": True, "level": "bad", "platform_incompatible": True,
+                "need": {"gpus": [{"index": i, "mb": need_mbs[i]} for i in range(min(need_n, len(need_mbs)))],
+                         "vram_mb": sum(need_mbs), "ram_mb": est["ram_mb"]},
+                "free": {"gpus": [{"index": g["index"], "mb": round(free_by_idx[g["index"]]), "total_mb": round(g["mem_total_mb"]), "name": g["name"]} for g in gl],
+                         "ram_mb": round(free_ram), "ram_total_mb": round(ram["total_mb"])},
+                "conflicts": [], "assigned_gpus": [],
+                "reason": "Requires NVIDIA CUDA GPUs (Linux/Windows); use Apple Silicon MLX instead.",
+            }
 
         if len(gl) < need_n:
             return {
@@ -1077,7 +1116,17 @@ class Manager:
         if isinstance(mi, dict) and mi.get("path") and os.path.isdir(mi["path"]):
             values["mlx_model"] = mi["path"]
         elif target:
-            values["mlx_model"] = target
+            hf_snap = hfdl.resolve_hf_cache_path(target)
+            values["mlx_model"] = hf_snap if hf_snap else target
+        draft_target = (values.get("mlx_draft_model") or "").strip()
+        if draft_target:
+            dmi = (self.store.mlx_installs()).get(draft_target)
+            if isinstance(dmi, dict) and dmi.get("path") and os.path.isdir(dmi["path"]):
+                values["mlx_draft_model"] = dmi["path"]
+            else:
+                dhf = hfdl.resolve_hf_cache_path(draft_target)
+                if dhf:
+                    values["mlx_draft_model"] = dhf
 
         est = catalog.estimate(None, "mlx", values)
         gl = gpus(self.all_pids())
@@ -1140,10 +1189,22 @@ class Manager:
         if not MAC and not FAKE:
             warnings.append("Local MLX requires Apple Silicon macOS.")
         if est.get("weights_known"):
+            cl_ov = self.coordinator.overview_summary() if self.coordinator is not None else None
+            cl_online = int((cl_ov or {}).get("online_count") or (cl_ov or {}).get("online_nodes") or 0)
+            cl_pooled_gb = float((cl_ov or {}).get("pooled_wired_gb") or 0.0)
             if wired_budget_mb > 0 and need_mb > wired_budget_mb:
-                warnings.append(
+                msg = (
                     f"Estimated {need_mb / 1024:.1f} GB exceeds Apple Silicon GPU wired budget (~{wired_budget_mb / 1024:.1f} GB). "
-                    "Consider a smaller quant, quantized KV cache, or raising sysctl iogpu.wired_limit_mb."
+                )
+                if cl_online >= 2 and cl_pooled_gb * 1024 > need_mb:
+                    msg += f"Recommended: deploy on Whizzfer Cluster ({cl_online} Macs · {cl_pooled_gb:.1f} GB pooled wired RAM)."
+                else:
+                    msg += "Consider a smaller quant, quantized KV cache, or Whizzfer Cluster."
+                warnings.append(msg)
+            elif wired_budget_mb > 0 and need_mb > wired_budget_mb * 0.72 and cl_online >= 2 and cl_pooled_gb * 1024 > need_mb:
+                warnings.append(
+                    f"Estimated {need_mb / 1024:.1f} GB is tight on a single Mac ({wired_budget_mb / 1024:.1f} GB wired budget) and may page under desktop load. "
+                    f"Recommended: deploy on Whizzfer Cluster ({cl_online} Macs · {cl_pooled_gb:.1f} GB pooled)."
                 )
             elif free_gpu_mb > 0 and need_mb > free_gpu_mb:
                 warnings.append(
@@ -1329,10 +1390,11 @@ class Manager:
                     blocked = {"reason": fit["reason"], "conflicts": fit["conflicts"]}
             except ValueError:
                 pass
+        cat_mlx = catalog.mlx_catalog_entry(d["model"]) if is_generic else None
         out_dep = {
             "name": d["name"],
             "model": d["model"],
-            "model_label": m["label"] if m else d["model"],
+            "model_label": m["label"] if m else ((cat_mlx or {}).get("label") or d["model"]),
             "variant": d["variant"],
             "variant_label": v["label"] if v else d["variant"],
             "variant_key": catalog.key(d["model"], d["variant"]),
@@ -1620,6 +1682,7 @@ class _FallbackCoordinator:
             "running": st["running"],
             "control_port": st["control_port"],
             "node_count": len(nodes),
+            "online_count": st["online_nodes"],
             "online_nodes": st["online_nodes"],
             "pooled_wired_gb": pooled_gb,
             "error": self.error,
@@ -1900,7 +1963,10 @@ def models_library(store, mgr, dl_mgr):
                     "install_paths": inst,
                     "problems": probs if inst else [],
                     "used_by": used_by,
-                    "fit": {"fits": fit["fits"], "level": fit["level"], "reason": fit["reason"], "need": fit["need"]},
+                    "fit": {
+                        "fits": fit["fits"], "level": fit["level"], "reason": fit["reason"],
+                        "need": fit["need"], "platform_incompatible": bool(fit.get("platform_incompatible")),
+                    },
                     "download": dl,
                     "default_deployment": v.get("default_deployment"),
                 })
@@ -1935,39 +2001,159 @@ def models_library(store, mgr, dl_mgr):
                 "params": m.get("params", ""),
                 "context_max": m.get("context_max"),
                 "description": m.get("description", ""),
+                "platform": m.get("platform", fam.get("platform", "cuda")),
                 "variants": variants_out,
                 "addons": addons_out,
             })
         families_out.append({"id": fam["id"], "label": fam["label"], "publisher": fam.get("publisher", ""),
-                             "models": models_out})
-    mlx_models_out = []
+                             "platform": fam.get("platform", "cuda"), "models": models_out})
+    # ---- Apple Silicon MLX models: merge store.mlx_installs + auto-discovered HF cache + curated mlx_catalog
+    mlx_catalog_by_repo = {e["repo_id"]: e for e in catalog.mlx_catalog() if e.get("repo_id")}
+    cl_ov = mgr.coordinator.overview_summary() if mgr.coordinator is not None else None
+    cl_online = int((cl_ov or {}).get("online_count") or (cl_ov or {}).get("online_nodes") or 0)
+    cl_pooled_gb = float((cl_ov or {}).get("pooled_wired_gb") or 0.0)
+    local_wired_gb = (gl[0]["mem_total_mb"] / 1024.0) if (gl and gl[0].get("mem_total_mb")) else (
+        (_mac_wired_limit_mb()[0] / 1024.0) if MAC else 0.0
+    )
+
+    def _mlx_fit_meta(size_bytes, cat_entry=None):
+        w_gb = (float(size_bytes or 0) / (1024.0 ** 3))
+        # ~10% runtime overhead + ~0.8 GB baseline KV
+        est_gb = round(w_gb * 1.1 + (0.6 if w_gb > 0 else 0.0), 1)
+        role = (cat_entry or {}).get("role") or ("draft" if 0 < w_gb <= 1.2 else "chat")
+        rec_eng = (cat_entry or {}).get("recommended_engine") or (
+            "mlx-cluster" if (local_wired_gb > 0 and est_gb > local_wired_gb * 0.72) else "mlx"
+        )
+        if not MAC and not FAKE:
+            fit_local = {"fits": False, "level": "bad", "est_gb": est_gb,
+                         "reason": "Requires Apple Silicon macOS (Metal / MLX)."}
+        elif w_gb <= 0:
+            fit_local = {"fits": True, "level": "ok", "est_gb": 0.0,
+                         "reason": "Apple Silicon MLX (size determined on download)."}
+        elif local_wired_gb > 0 and est_gb > local_wired_gb:
+            if cl_online >= 2 and cl_pooled_gb >= est_gb:
+                fit_local = {"fits": False, "level": "tight", "est_gb": est_gb,
+                             "reason": f"~{est_gb:.1f} GB exceeds single-Mac {local_wired_gb:.1f} GB wired — fits on {cl_online}-Mac Cluster ({cl_pooled_gb:.1f} GB pooled)."}
+            else:
+                fit_local = {"fits": False, "level": "bad", "est_gb": est_gb,
+                             "reason": f"Needs ~{est_gb:.1f} GB; single-Mac wired budget is {local_wired_gb:.1f} GB."}
+        elif local_wired_gb > 0 and est_gb > local_wired_gb * 0.72:
+            if cl_online >= 2 and cl_pooled_gb >= est_gb:
+                fit_local = {"fits": True, "level": "tight", "est_gb": est_gb,
+                             "reason": f"Tight solo (~{est_gb:.1f} / {local_wired_gb:.1f} GB wired) · fits cleanly on {cl_online}-Mac Cluster ({cl_pooled_gb:.1f} GB pooled)."}
+            else:
+                fit_local = {"fits": True, "level": "tight", "est_gb": est_gb,
+                             "reason": f"Tight on single Mac (~{est_gb:.1f} / {local_wired_gb:.1f} GB wired); close heavy apps or use Cluster."}
+        else:
+            fit_local = {"fits": True, "level": "ok", "est_gb": est_gb,
+                         "reason": f"Fits on this Mac (~{est_gb:.1f} / {local_wired_gb:.1f} GB wired)."}
+        fit_cluster = None
+        if cl_online >= 2 and cl_pooled_gb > 0:
+            if w_gb <= 0 or est_gb <= cl_pooled_gb * 0.9:
+                fit_cluster = {"fits": True, "level": "ok", "est_gb": est_gb,
+                               "reason": f"Fits on {cl_online}-Mac Cluster (~{est_gb:.1f} / {cl_pooled_gb:.1f} GB pooled)."}
+            elif est_gb <= cl_pooled_gb:
+                fit_cluster = {"fits": True, "level": "tight", "est_gb": est_gb,
+                               "reason": f"Tight on {cl_online}-Mac Cluster (~{est_gb:.1f} / {cl_pooled_gb:.1f} GB pooled)."}
+            else:
+                fit_cluster = {"fits": False, "level": "bad", "est_gb": est_gb,
+                               "reason": f"Needs ~{est_gb:.1f} GB; Cluster pooled wired RAM is {cl_pooled_gb:.1f} GB (SSD Spill required)."}
+        return role, rec_eng, fit_local, fit_cluster
+
+    def _enrich_mlx_item(item, source, installed):
+        rk = item.get("repo_id") or item.get("key") or item.get("id") or ""
+        cat = mlx_catalog_by_repo.get(rk) or {}
+        used_by = [d["name"] for d in deps if d["engine"] in ("mlx", "mlx-cluster") and (
+            d["model"] == rk or d["model"] == item.get("key")
+            or (d.get("settings") or {}).get("mlx_model") in (rk, item.get("key"), item.get("path"))
+            or (d.get("settings") or {}).get("mlx_draft_model") in (rk, item.get("key"), item.get("path"))
+        )]
+        sz = item.get("size_bytes") or cat.get("size_bytes") or 0
+        role, rec_eng, fit_local, fit_cluster = _mlx_fit_meta(sz, cat)
+        item.update({
+            "key": item.get("key") or rk,
+            "id": item.get("id") or rk,
+            "repo_id": rk,
+            "label": cat.get("label") or item.get("name") or rk.split("/")[-1],
+            "family": cat.get("family") or "",
+            "publisher": cat.get("publisher") or (rk.split("/")[0] if "/" in rk else "Local folder"),
+            "license": cat.get("license") or "",
+            "params": cat.get("params") or "",
+            "modalities": cat.get("modalities") or (["text", "vision"] if item.get("is_vlm") else ["text"]),
+            "context_max": cat.get("context_max"),
+            "description": cat.get("description") or "",
+            "draft_model": cat.get("draft_model") or "",
+            "draft_for": cat.get("draft_for") or [],
+            "role": role,
+            "recommended_engine": rec_eng,
+            "curated": bool(cat),
+            "source": source,
+            "installed": installed,
+            "size_bytes": sz,
+            "size_mb": round(sz / (1024 * 1024), 1) if sz else 0.0,
+            "used_by": sorted(set(used_by)),
+            "fit": fit_local,
+            "fit_cluster": fit_cluster,
+            "download": dls.get(f"mlx:{rk}"),
+            "engines": ["mlx", "mlx-cluster"],
+        })
+        return item
+
+    mlx_by_key = {}
     mlx_insts = store.mlx_installs()
     for mid_key, rec in mlx_insts.items():
         p = rec.get("path") or ""
-        info = hfdl.inspect_mlx_dir(p, repo_id=rec.get("repo_id") or (mid_key if "/" in mid_key else "")) if p else None
+        rk = rec.get("repo_id") or (mid_key if "/" in mid_key else "")
+        info = hfdl.inspect_mlx_dir(p, repo_id=rk) if p else None
         if info:
-            used_by = [d["name"] for d in deps if d["engine"] in ("mlx", "mlx-cluster") and (
-                d["model"] == mid_key or (d.get("settings") or {}).get("mlx_model") in (mid_key, p)
-            )]
             info["key"] = mid_key
-            info["installed"] = True
-            info["used_by"] = used_by
-            info["download"] = dls.get(f"mlx:{mid_key}")
-            info["engines"] = ["mlx", "mlx-cluster"]
-            mlx_models_out.append(info)
-    # Include in-progress or failed generic MLX downloads not yet in mlx_installs (skip cancelled)
-    seen_mlx = {x["key"] for x in mlx_models_out}
+            mlx_by_key[rk or mid_key] = _enrich_mlx_item(info, "models_dir", True)
+
+    # Auto-discover complete MLX models cached in ~/.cache/huggingface/hub
+    for hf_info in hfdl.scan_hf_cache():
+        rk = hf_info.get("repo_id") or hf_info.get("id")
+        if not rk or rk in mlx_by_key:
+            continue
+        hf_info["key"] = rk
+        mlx_by_key[rk] = _enrich_mlx_item(hf_info, "hf_cache", True)
+
+    # Include in-progress or failed generic MLX downloads not yet installed (skip cancelled)
     for jid, dj in dls.items():
         if jid.startswith("mlx:") and dj.get("status") != "cancelled":
             rk = jid[4:]
-            if rk not in seen_mlx:
-                mlx_models_out.append({
+            if rk not in mlx_by_key:
+                cat = mlx_catalog_by_repo.get(rk) or {}
+                mlx_by_key[rk] = _enrich_mlx_item({
                     "id": rk, "key": rk, "repo_id": rk, "name": rk.split("/")[-1],
-                    "path": dj.get("dest_dir") or "", "model_type": "", "bits": None,
-                    "is_vlm": False, "has_tokenizer": False, "shards": 0, "installed": False,
-                    "size_bytes": dj.get("total_bytes") or 0, "size_mb": round((dj.get("total_bytes") or 0) / (1024 * 1024), 1),
-                    "engines": ["mlx", "mlx-cluster"], "used_by": [], "download": dj,
-                })
+                    "path": dj.get("dest_dir") or "", "model_type": "", "bits": cat.get("bits"),
+                    "is_vlm": bool(cat.get("is_vlm")), "has_tokenizer": False, "shards": 0,
+                    "size_bytes": dj.get("total_bytes") or cat.get("size_bytes") or 0,
+                }, "download", False)
+
+    # Append curated Apple Silicon MLX catalog entries not yet installed
+    for cat in catalog.mlx_catalog():
+        rk = cat.get("repo_id")
+        if not rk or rk in mlx_by_key:
+            continue
+        mlx_by_key[rk] = _enrich_mlx_item({
+            "id": rk, "key": rk, "repo_id": rk, "name": rk.split("/")[-1],
+            "path": "", "model_type": "", "bits": cat.get("bits"),
+            "is_vlm": bool(cat.get("is_vlm")), "has_tokenizer": True, "shards": 0,
+            "size_bytes": cat.get("size_bytes") or 0,
+        }, "catalog", False)
+
+    # Order: installed first (non-draft before draft, largest first), then curated available in catalog order
+    cat_order = {e["repo_id"]: idx for idx, e in enumerate(catalog.mlx_catalog())}
+    mlx_models_out = sorted(
+        mlx_by_key.values(),
+        key=lambda x: (
+            0 if x.get("installed") else 1,
+            0 if x.get("role") != "draft" else 1,
+            cat_order.get(x.get("repo_id"), 999),
+            -(x.get("size_bytes") or 0),
+        ),
+    )
+    hf_dir = hfdl.hf_cache_dir()
     return {
         "platform": sys.platform,
         "families": families_out,
@@ -1977,6 +2163,9 @@ def models_library(store, mgr, dl_mgr):
             "ram": ram,
             "models_dir": models_dir,
             "models_dir_free_mb": dir_free_mb(models_dir) if models_dir else None,
+            "hf_cache_dir": hf_dir if os.path.isdir(hf_dir) else "",
+            "hf_cache_free_mb": dir_free_mb(hf_dir) if os.path.isdir(hf_dir) else None,
+            "cluster": cl_ov,
         },
         "engines": engs,
     }
@@ -2759,6 +2948,11 @@ def make_ui_handler(store, mgr, sampler, runner, dl_mgr, ui_port, hosts_fn, coor
                                                   "mg": ["mg", "server"],
                                                   "mlx": ["mlx", "server"],
                                                   "mlx-cluster": ["mlx-cluster", "mlx", "server"],
+                                              },
+                                              "engine_modes": {
+                                                  "qwen4": cfg.DRAFT_MODES,
+                                                  "mlx": cfg.MLX_SPEC_MODES,
+                                                  "mlx-cluster": cfg.CLUSTER_SPEC_MODES,
                                               },
                                               "platform": sys.platform,
                                               "modes": cfg.DRAFT_MODES, "presets": cfg.PRESETS,

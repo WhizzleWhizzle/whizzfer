@@ -24,9 +24,8 @@ const GROUP_DESC: Record<string, string> = {
   drafting: "Speculative decoding with the model's own MTP head. Output text stays identical; only speed changes.",
   m5: "Settings of the Mistral 5 engine.",
   mg: "Settings of the Muse Glimmer 1.5 engine (NVFP4 + DFlash-2).",
-  mlx: "Apple Silicon local MLX engine (mlx-lm / mlx-vlm, prompt caching, speculative draft models).",
-  "mlx-cluster": "Whizzfer Cluster distributed Apple Silicon MLX engine (TB5 RDMA jaccl / Ring TCP, TP & asymmetric PP).",
-  cluster: "Whizzfer Cluster placement, memory mode, and parallelism settings.",
+  mlx: "Apple Silicon local MLX engine (dual-cache draft speculation, 0-RAM n-gram lookup, zero-replay GDN, continuous batching, and vision).",
+  "mlx-cluster": "Whizzfer Cluster distributed Apple Silicon MLX engine (Thunderbolt 5 RDMA jaccl / Ring TCP, TP & asymmetric PP, SSD KV parking).",
   server: "Defaults used when a request does not set them.",
 };
 
@@ -170,17 +169,19 @@ export function SettingRow(props: {
   const dis = () => s().available === false;
 
   const isCtx = () => s().key === "ctx";
+  const isDraftStepper = () =>
+    s().key === "mlx_num_draft_tokens" || s().key === "mlx_ngram_draft_tokens";
   const isSmallInt = () => {
     const d = s();
-    return d.kind === "int" && d.lo != null && d.hi != null && d.hi - d.lo <= 7 && (d.step || 1) === 1;
+    return !isDraftStepper() && d.kind === "int" && d.lo != null && d.hi != null && d.hi - d.lo <= 7 && (d.step || 1) === 1;
   };
   const isCompactChoice = () => {
     const ch = s().choices || [];
     return (
       s().kind === "choice" &&
       ch.length > 0 &&
-      ch.length <= 5 &&
-      ch.reduce((a, c) => a + String(c.label).length, 0) <= 44
+      ch.length <= 6 &&
+      (s().key === "mlx_spec_mode" || ch.reduce((a, c) => a + String(c.label).length, 0) <= 52)
     );
   };
 
@@ -301,7 +302,64 @@ export function SettingRow(props: {
           />
         </If>
 
-        <If when={!isCtx() && !isSmallInt() && (s().kind === "int" || s().kind === "float")}>
+        <If when={isDraftStepper()}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Button
+              disabled={dis() || Number(props.value ?? 0) <= (s().lo ?? 0)}
+              onPress={() => props.onChange(Math.max(s().lo ?? 0, (Number(props.value ?? 0) || 0) - 1))}
+              hoverStyle={{ backgroundColor: P()["surface-2"] }}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: RADIUS.sm,
+                borderWidth: 1,
+                borderColor: P()["line-strong"],
+                backgroundColor: P().surface,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ fontFamily: FONT_MONO, fontSize: 13, color: P().fg }}>−</Text>
+            </Button>
+            <View
+              style={{
+                minWidth: 58,
+                height: 28,
+                paddingHorizontal: 8,
+                borderRadius: RADIUS.sm,
+                borderWidth: 1,
+                borderColor: P().line,
+                backgroundColor: P().input,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: Number(props.value ?? 0) === 0 ? P()["fg-3"] : P().fg, fontVariant: TABULAR }}>
+                {Number(props.value ?? 0) === 0 ? "Off" : String(props.value ?? 0)}
+              </Text>
+            </View>
+            <Button
+              disabled={dis() || Number(props.value ?? 0) >= (s().hi ?? 16)}
+              onPress={() => props.onChange(Math.min(s().hi ?? 16, (Number(props.value ?? 0) || 0) + 1))}
+              hoverStyle={{ backgroundColor: P()["surface-2"] }}
+              style={{
+                width: 28,
+                height: 28,
+                borderRadius: RADIUS.sm,
+                borderWidth: 1,
+                borderColor: P()["line-strong"],
+                backgroundColor: P().surface,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <Text style={{ fontFamily: FONT_MONO, fontSize: 13, color: P().fg }}>+</Text>
+            </Button>
+            <Text style={{ fontFamily: FONT_SANS, fontSize: 11, color: P()["fg-3"] }}>0 = Off</Text>
+          </View>
+        </If>
+
+        <If when={!isCtx() && !isSmallInt() && !isDraftStepper() && (s().kind === "int" || s().kind === "float")}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Input
               value={props.value == null ? "" : String(props.value)}

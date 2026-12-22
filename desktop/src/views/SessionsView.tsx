@@ -92,7 +92,10 @@ export function SessionsView(props: {
     return out;
   });
 
+  const isUnified = computed(() => Boolean(props.ov()?.gpus?.[0]?.unified));
   const onGpuCount = computed(() => allSessions().filter((s) => s.where === "gpu").length);
+  const onSsdCount = computed(() => allSessions().filter((s) => s.where === "ssd").length);
+  const inRamCount = computed(() => Math.max(0, allSessions().length - onGpuCount() - onSsdCount()));
   const promptTok = computed(() => props.ov()?.totals?.prompt_tokens ?? 0);
   const reusedTok = computed(() => props.ov()?.totals?.reused_tokens ?? 0);
   const hitPct = computed(() => (promptTok() > 0 ? Math.round((100 * reusedTok()) / promptTok()) : null));
@@ -103,8 +106,21 @@ export function SessionsView(props: {
 
   function badgeOf(s: SessionInfo) {
     if (s.state === "generating") return { label: "Generating", tone: "accent" as const, dot: "live" as const };
-    if (s.where === "gpu") return { label: "On GPU", tone: "plain" as const, dot: "ok" as const };
-    return { label: "Parked", tone: "plain" as const, dot: undefined };
+    if (s.where === "gpu") return { label: isUnified() ? "Active" : "On GPU", tone: "plain" as const, dot: "ok" as const };
+    if (s.where === "ssd") return { label: "Parked on SSD", tone: "plain" as const, dot: undefined };
+    return { label: "Parked in RAM", tone: "plain" as const, dot: undefined };
+  }
+
+  function whereShort(where?: string) {
+    if (where === "gpu") return isUnified() ? "Unified" : "On GPU";
+    if (where === "ssd") return "On SSD";
+    return "In RAM";
+  }
+
+  function whereLong(where?: string) {
+    if (where === "gpu") return isUnified() ? "Active in unified memory" : "On GPU VRAM";
+    if (where === "ssd") return "Parked on SSD";
+    return "Parked in system RAM";
   }
 
   return (
@@ -138,7 +154,11 @@ export function SessionsView(props: {
           <View style={{ padding: 24, gap: 16, maxWidth: 1220, width: "100%", alignSelf: "center" }}>
             <SectionTitle
               title=""
-              desc="Each conversation keeps its own KV cache so follow-ups reuse the prompt. Deployments keep one session on the GPU and park the rest in memory."
+              desc={
+                isUnified()
+                  ? "Each conversation keeps its own KV cache so follow-ups reuse the prompt. MLX supports continuous batching across active sessions and parks idle sessions in unified RAM or on SSD."
+                  : "Each conversation keeps its own KV cache so follow-ups reuse the prompt. Deployments keep active sessions on the GPU and park idle sessions in memory or on SSD."
+              }
             />
 
             {/* Metrics strip */}
@@ -157,11 +177,18 @@ export function SessionsView(props: {
                   foot={budgetGb() === 0 ? `${allSessions().length} conversation${allSessions().length === 1 ? "" : "s"}` : undefined}
                 />
                 <MetricCell
-                  label="On GPU"
+                  label={isUnified() ? "Active (Unified)" : "On GPU"}
                   value={fmtNum(onGpuCount())}
                   foot={
-                    allSessions().length - onGpuCount() > 0
-                      ? `${fmtNum(allSessions().length - onGpuCount())} parked in RAM`
+                    inRamCount() > 0 || onSsdCount() > 0
+                      ? [
+                          inRamCount() > 0 ? `${fmtNum(inRamCount())} in RAM` : "",
+                          onSsdCount() > 0 ? `${fmtNum(onSsdCount())} on SSD` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")
+                      : isUnified()
+                      ? "Continuous batching ready"
                       : "One per serving deployment"
                   }
                   borderRight={true}
@@ -306,7 +333,7 @@ export function SessionsView(props: {
                               {fmtBytes(s().kv_bytes)}
                             </Text>
                             <Text style={{ fontFamily: FONT_SANS, fontSize: 11, color: P()["fg-3"] }}>
-                              {s().where === "gpu" ? "On GPU" : "In RAM"}
+                              {whereShort(s().where)}
                             </Text>
                           </View>
                           <Text style={{ width: 58, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"], fontVariant: TABULAR }}>
@@ -390,7 +417,7 @@ export function SessionsView(props: {
                 Memory placement
               </Text>
               <MeterBar
-                label={selected()!.where === "gpu" ? "On GPU VRAM" : "Parked in system RAM"}
+                label={whereLong(selected()!.where)}
                 rightText={fmtBytes(selected()!.kv_bytes)}
                 segments={[
                   {

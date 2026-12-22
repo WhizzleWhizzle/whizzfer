@@ -65,7 +65,7 @@ function nodeWiredBudgetGb(n: ClusterNode): number {
 function hasVersionMismatch(node: ClusterNode, ver?: ClusterResp["version"]): boolean {
   if (!ver || typeof ver !== "object") return false;
   const hw = node.hardware || {};
-  const nv = node.version || {};
+  const nv = node.versions || node.version || {};
   const rev = hw.cluster_rev || nv.cluster_rev;
   const mlx = hw.mlx_version || nv.mlx_version;
   const mlxlm = hw.mlx_lm_version || nv.mlx_lm_version;
@@ -851,13 +851,41 @@ export function ClusterView(props: {
                               </Text>
                               <Badge label={isPrimary() ? "Primary" : "Secondary"} tone={isPrimary() ? "accent" : "plain"} />
                               <Badge label={hw().rdma_ready ? "RDMA Ready" : "Ring TCP"} tone={hw().rdma_ready ? "accent" : "plain"} />
+                              <If when={(Boolean(n().tb_ip) && n().host === n().tb_ip) || Boolean(n().host && n().host.startsWith("169.254."))}>
+                                <Badge label="Thunderbolt IP" tone="accent" />
+                              </If>
+                              <If when={Boolean(n().lan_ip) && n().host !== n().tb_ip && !(n().host && n().host.startsWith("169.254."))}>
+                                <Badge label="LAN" tone="plain" />
+                              </If>
+                              <If when={Boolean(n().fallback_host)}>
+                                <Badge label="Fallback configured" tone="plain" />
+                              </If>
+                              <If when={n().latency_ms != null}>
+                                <Badge label={`${fmtNum(n().latency_ms, 1)} ms`} tone="plain" mono={true} />
+                              </If>
                               <If when={Boolean(hw().bridge0_up)}>
                                 <Badge label="bridge0 up" tone="warn" />
                               </If>
                             </View>
                             <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["fg-3"] }}>
-                              {`${n().host || "127.0.0.1"}:${n().port || (isPrimary() ? (data()?.control_port ?? 8093) : 8095)} · fp ${shortFp(n().cert_fp)}`}
+                              {`${n().host || "127.0.0.1"}:${n().port || (isPrimary() ? (data()?.control_port ?? 8094) : 8095)} · fp ${shortFp(n().cert_fp)}`}
                             </Text>
+                            <If when={Boolean(n().tb_ip || n().lan_ip || n().fallback_host)}>
+                              <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: P()["fg-3"] }}>
+                                {[
+                                  n().tb_ip ? `TB IP: ${n().tb_ip}` : "",
+                                  n().lan_ip ? `LAN IP: ${n().lan_ip}` : "",
+                                  n().fallback_host ? `Fallback: ${n().fallback_host}` : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join("  ·  ")}
+                              </Text>
+                            </If>
+                            <If when={Boolean(n().error)}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P().err }}>
+                                {n().error!}
+                              </Text>
+                            </If>
                           </View>
                         </View>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -926,6 +954,17 @@ export function ClusterView(props: {
                             <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Measured Link</Text>
                             <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P().fg }}>
                               {linkText()}
+                            </Text>
+                          </View>
+                          <View style={{ minWidth: 160, gap: 2 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>MLX Runtime</Text>
+                            <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P().fg }}>
+                              {(() => {
+                                const mv = hw().mlx_version || n().versions?.mlx_version || n().version?.mlx_version;
+                                const mlm = hw().mlx_lm_version || n().versions?.mlx_lm_version || n().version?.mlx_lm_version;
+                                if (!mv && !mlm) return "—";
+                                return [mv ? `mlx ${mv}` : "", mlm ? `mlx-lm ${mlm}` : ""].filter(Boolean).join(" · ");
+                              })()}
                             </Text>
                           </View>
                         </View>

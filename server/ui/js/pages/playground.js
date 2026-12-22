@@ -262,6 +262,10 @@ function cardSvg(x) {
     for (let i = 0; i < 41; i++) g += `<rect x="${660 + i * 11.7}" y="418" width="9.7" height="26" rx="1.5" fill="${i === 40 ? "none" : i >= x.split ? C.g1 : C.g0}" ${i === 40 ? `stroke="${C.ink3}" stroke-dasharray="3 2"` : ""}/>`;
     const gs = x.gpus.split(" + ");
     g += `<text x="660" y="466" font-family="${mono}" font-size="13" fill="${C.ink2}"><tspan fill="${C.g0}">■</tspan> ${e(gs[0] || "GPU 0")}  <tspan dx="12" fill="${C.g1}">■</tspan> ${e(gs[1] || "GPU 1")}</text>`;
+  } else if (x.engineMeta) {
+    g += lbl(660, 404, x.engineMeta.title || "engine");
+    g += `<text x="660" y="442" font-family="${sans}" font-size="22" font-weight="600" fill="${C.ink}">${e(x.engineMeta.line1 || "")}</text>`;
+    if (x.engineMeta.line2) g += `<text x="660" y="468" font-family="${mono}" font-size="13" fill="${C.ink2}">${e(x.engineMeta.line2)}</text>`;
   }
   const sp = (x.spans || []).filter((s) => s[1]);
   if (sp.length) {
@@ -321,7 +325,17 @@ export function mount(root, r) {
     const d = curDepObj();
     return !!(d && d.status && d.status.engine_features && d.status.engine_features.vision);
   }
+  function modesMapFor(d) {
+    const st = (d && d.status) || {};
+    if (st.modes && Object.keys(st.modes).length) return st.modes;
+    if (sch && sch.engine_modes && d && d.engine && sch.engine_modes[d.engine]) return sch.engine_modes[d.engine];
+    if (d && d.engine === "mlx") return { auto: "Auto", spec: "Draft", ngram: "N-gram", plain: "Plain" };
+    if (d && d.engine === "mlx-cluster") return { auto: "Auto", draft: "Draft", ngram: "N-gram", dflash2: "DFlash-2", mtp: "MTP", off: "Plain" };
+    return (sch && sch.modes) || {};
+  }
   function modeName(id) {
+    const map = modesMapFor(curDepObj());
+    if (map && map[id]) return typeof map[id] === "string" ? map[id] : (map[id].label || String(id));
     if (sch && sch.modes && sch.modes[id]) return sch.modes[id].label;
     return id ? String(id) : "Custom";
   }
@@ -502,12 +516,18 @@ export function mount(root, r) {
     }
     if (!m.final) return "";
     const t = m.final.timings || {}, u = m.final.usage || {}, d = t.drafting;
-    const kept = d && d.drafts_kept != null ? Math.round(100 * d.drafts_kept) : null;
+    const acc = d ? (d.accept_rate != null ? d.accept_rate : d.drafts_kept) : null;
+    const kept = acc != null ? Math.round(acc <= 1 ? 100 * acc : acc) : null;
     const hasSpans = !!(m.spans && m.spans.length);
+    const modeTag = t.mode === "batch" ? "Batch" : (t.mode && t.mode !== "plain" && t.mode !== "off" ? modeName(t.mode) : "");
     return `${t.predicted_per_second != null ? `<span class="num"><b>${fmt(t.predicted_per_second, 1)}</b> tok/s</span>` : ""}
       ${u.completion_tokens != null ? `<span class="num">${fmt(u.completion_tokens)} tokens</span>` : ""}
       ${m.ttft != null ? `<span class="num">${fmt(m.ttft, 0)} ms to first token</span>` : ""}
-      ${d && d.tokens_per_pass != null ? `<span class="num">${fmt(d.tokens_per_pass, 2)} tokens/pass${kept != null ? ` · ${kept}% kept` : ""}</span>` : ""}
+      ${modeTag ? `<span class="badge plain" style="height:18px;font-size:11px">${esc(modeTag)}</span>` : ""}
+      ${d && d.tokens_per_pass != null ? `<span class="num">${fmt(d.tokens_per_pass, 2)} tok/pass${kept != null ? ` · ${kept}% kept` : ""}</span>` : ""}
+      ${d && d.ngram_accepted ? `<span class="num">n-gram ${fmt(d.ngram_accepted)}</span>` : ""}
+      ${d && d.draft_accepted ? `<span class="num">draft ${fmt(d.draft_accepted)}</span>` : ""}
+      ${d && d.zero_replay_commits ? `<span class="num">0-replay ${fmt(d.zero_replay_commits)}</span>` : ""}
       <span class="sp"></span>
       <span class="acts">
         ${hasSpans ? `<span class="seg" style="margin-right:4px"><button type="button" data-view="text" class="${m.view !== "draft" ? "on" : ""}" style="height:20px;padding:0 7px;font-size:11.5px">Text</button><button type="button" data-view="draft" class="${m.view === "draft" ? "on" : ""}" style="height:20px;padding:0 7px;font-size:11.5px">Tokens</button></span>` : ""}
@@ -683,16 +703,70 @@ export function mount(root, r) {
     for (let k = 1; k <= Math.min(8, maxK); k++) if (h[k] || k <= 4) hKeys.push(k);
     const hMax = Math.max(1, ...Object.values(h));
 
-    const ctxMax = st.ctx || (d && d.resolved && d.resolved.ctx) || 0;
+    const ctxMax = st.ctx || (d && d.resolved && (d.resolved.ctx || d.resolved.mlx_ctx)) || 0;
     const ctxUsed = st.position || (m && m.final && m.final.usage ? (m.final.usage.prompt_tokens || 0) + (m.final.usage.completion_tokens || 0) : 0);
     const ctxPct = ctxMax ? Math.min(100, (100 * ctxUsed) / ctxMax) : 0;
 
-    const canSwitch = !!(st.can_switch && isReady() && sch && sch.modes && !busy);
-    const curMode = st.mode || "confidence";
-    const modeOpts = sch && sch.modes
-      ? Object.entries(sch.modes).map(([id, mo]) => `<option value="${esc(id)}"${id === curMode ? " selected" : ""}>${esc(mo.label)}</option>`).join("")
-      : `<option value="${esc(curMode)}">${esc(modeName(curMode))}</option>`;
+    const modeMap = modesMapFor(d);
+    const hasModes = Object.keys(modeMap).length > 0;
+    const canSwitch = !!(st.can_switch && isReady() && hasModes && !busy);
+    const curMode = st.mode || (d && d.engine === "mlx" ? "auto" : d && d.engine === "mlx-cluster" ? "auto" : "confidence");
+    const modeOpts = Object.entries(modeMap).map(([id, mo]) => {
+      const lbl = typeof mo === "string" ? mo : (mo && mo.label ? mo.label : id);
+      return `<option value="${esc(id)}"${id === curMode ? " selected" : ""}>${esc(lbl)}</option>`;
+    }).join("");
     const hasUser = !!(activeThread && activeThread.msgs.some((x) => x.role === "user"));
+
+    const isMlx = !!(d && (d.engine === "mlx" || d.engine === "mlx-cluster"));
+    const dr = (m && m.final && m.final.timings && m.final.timings.drafting) || st.drafting || {};
+    const batch = st.batching || {};
+    const ef = st.engine_features || {};
+    const accRate = dr.accept_rate != null ? dr.accept_rate : (kept != null ? kept : dr.drafts_kept);
+    const accStr = accRate != null ? `${fmt(accRate <= 1 ? 100 * accRate : accRate, 0)}%` : "–";
+
+    const featBadges = [];
+    if (ef.dual_cache_spec) featBadges.push(`<span class="badge accent">Dual-cache Spec</span>`);
+    if (ef.ngram_lookup) featBadges.push(`<span class="badge plain">0-RAM N-gram</span>`);
+    if (ef.continuous_batching) featBadges.push(`<span class="badge accent">Batching</span>`);
+    if (ef.vision) featBadges.push(`<span class="badge plain">Vision</span>`);
+    if (ef.ssd_kv_park) featBadges.push(`<span class="badge plain">SSD KV</span>`);
+
+    const liveMlx = (depDet && depDet.live) || (d && d.resolved) || {};
+    const numDraftVal = liveMlx.mlx_num_draft_tokens != null ? liveMlx.mlx_num_draft_tokens : 5;
+    const ngramVal = liveMlx.mlx_ngram_draft_tokens != null ? liveMlx.mlx_ngram_draft_tokens : 8;
+    const contBatchOn = liveMlx.mlx_continuous_batching != null ? !!liveMlx.mlx_continuous_batching : !!ef.continuous_batching;
+    const mlxLiveHtml = d && d.engine === "mlx" && isReady()
+      ? `<div class="field" style="padding-top:10px;border-top:1px solid var(--line);gap:10px">
+          <div class="fl"><span>Live MLX controls</span></div>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div class="field" style="gap:4px">
+              <div class="faint" style="font-size:11.5px">Draft tokens</div>
+              <div class="input-group" style="height:28px"><input id="pgMlxDraftN" type="number" min="0" max="16" step="1" class="num" value="${esc(numDraftVal)}"${busy ? " disabled" : ""}></div>
+            </div>
+            <div class="field" style="gap:4px">
+              <div class="faint" style="font-size:11.5px">N-gram tokens</div>
+              <div class="input-group" style="height:28px"><input id="pgMlxNgramN" type="number" min="0" max="16" step="1" class="num" value="${esc(ngramVal)}"${busy ? " disabled" : ""}></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+            <span style="font-size:12px;color:var(--fg-2)">Continuous batching</span>
+            ${switchEl(contBatchOn, `id="pgMlxBatch"`, busy)}
+          </div>
+        </div>`
+      : "";
+
+    const mlxStatsHtml = isMlx
+      ? `<div class="field" style="padding-top:10px;border-top:1px solid var(--line);gap:8px">
+          <div class="fl"><span>MLX telemetry</span><span class="faint mono" style="font-size:11.5px">${esc(dr.mode || st.last_mode || curMode)}</span></div>
+          <div class="stat-grid" style="gap:8px 12px">
+            <div><div class="l">Accept rate</div><div class="v num" style="font-size:13px">${esc(accStr)}</div></div>
+            <div><div class="l">Peak batch</div><div class="v num" style="font-size:13px">${batch.peak_batch_size ? `×${fmt(batch.peak_batch_size)}` : (m && m.final && m.final.timings && m.final.timings.mode === "batch" ? "Batch" : "×1")}</div></div>
+            <div><div class="l">N-gram acc / hits</div><div class="v num" style="font-size:13px">${fmt(dr.ngram_accepted || 0)}<small>/ ${fmt(dr.ngram_hits || 0)}</small></div></div>
+            <div><div class="l">Draft / 0-replay</div><div class="v num" style="font-size:13px">${fmt(dr.draft_accepted || 0)}<small>· ${fmt(dr.zero_replay_commits || 0)}</small></div></div>
+          </div>
+          ${featBadges.length ? `<div class="feat-chips" style="margin-top:2px">${featBadges.join("")}</div>` : ""}
+        </div>`
+      : "";
 
     body.innerHTML = `
       <div class="field">
@@ -702,7 +776,7 @@ export function mount(root, r) {
       <div class="field">
         <div class="fl"><span>Tokens per verify pass</span><span class="num">${tpp != null ? fmt(tpp, 2) : "–"}</span></div>
         <div class="hist">${hKeys.map((k) => `<div class="hr"><span>${k} token${k > 1 ? "s" : ""}</span><div class="hb"><i style="width:${((100 * (h[k] || 0)) / hMax).toFixed(1)}%"></i></div><span class="num">${hTotal ? fmt((100 * (h[k] || 0)) / hTotal, 0) + "%" : "–"}</span></div>`).join("")}</div>
-        ${passes || kept != null ? `<div class="help">${passes ? `${fmt(passes)} passes` : ""}${passes && kept != null ? " · " : ""}${kept != null ? `${fmt(100 * kept, 0)}% drafts kept` : ""}</div>` : ""}
+        ${passes || accRate != null ? `<div class="help">${passes ? `${fmt(passes)} passes` : ""}${passes && accRate != null ? " · " : ""}${accRate != null ? `${accStr} drafts kept` : ""}</div>` : ""}
       </div>
       <div class="field">
         <div class="fl"><span>Context</span><span class="num">${ctxMax ? `${fmt(ctxUsed)} / ${fmt(ctxMax)}` : "–"}</span></div>
@@ -712,11 +786,13 @@ export function mount(root, r) {
         <div><div style="font-weight:500;font-size:12.5px;color:var(--fg-2)">Highlight drafted tokens</div><div class="help">Tokens drafted and kept by the verify pass</div></div>
         ${switchEl(highlightDrafts, `id="pgDview"`)}
       </div>
-      ${sch && sch.modes ? `<div class="field">
+      ${hasModes ? `<div class="field">
         <div class="fl"><span>Drafting mode</span></div>
-        <select class="select" id="pgMode"${canSwitch ? "" : " disabled"}>${modeOpts}${!(curMode in sch.modes) ? `<option value="${esc(curMode)}" selected>Custom</option>` : ""}</select>
+        <select class="select" id="pgMode"${canSwitch ? "" : " disabled"}>${modeOpts}${!(curMode in modeMap) ? `<option value="${esc(curMode)}" selected>${esc(modeName(curMode))}</option>` : ""}</select>
         ${!st.can_switch && depName ? `<div class="help">Live mode switching is not available on this deployment.</div>` : ""}
       </div>` : ""}
+      ${mlxStatsHtml}
+      ${mlxLiveHtml}
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button type="button" class="btn secondary sm" id="pgCompare"${canSwitch && hasUser ? "" : " disabled"}>Compare modes</button>
         <button type="button" class="btn secondary sm" id="pgExportCard"${m && m.final ? "" : " disabled"}>${icon("download", "sm")}Export run card</button>
@@ -835,8 +911,22 @@ export function mount(root, r) {
       else if (m.role === "assistant" && m.content) convo.push({ role: "assistant", content: m.content });
     }
     const maxTokens = Math.min(Number(params.max_tokens) || 512, 512);
-    const st = (curDepObj() && curDepObj().status) || {};
+    const dep = curDepObj() || {};
+    const st = dep.status || {};
     const prev = st.mode ? { mode: st.mode } : (st.spec != null ? { drafts: st.spec, p_draft: st.p_draft, p_verify: st.p_verify } : null);
+    let modesToRun, baseMode;
+    if (dep.engine === "mlx") {
+      const hasDraft = !!(st.mlx_draft_model || (st.engine_features && st.engine_features.draft_model));
+      modesToRun = hasDraft ? ["plain", "ngram", "spec", "auto"] : ["plain", "ngram", "auto"];
+      baseMode = "plain";
+    } else if (dep.engine === "mlx-cluster") {
+      const hasDraft = !!(st.mlx_draft_model || (st.engine_features && st.engine_features.draft_model));
+      modesToRun = hasDraft ? ["off", "ngram", "draft", "auto"] : ["off", "ngram", "auto"];
+      baseMode = "off";
+    } else {
+      modesToRun = ["off", "draft1", "draft2", "confidence"];
+      baseMode = "off";
+    }
     const cmpMsg = { role: "compare", html: `<div class="faint mono">Starting…</div>` };
     const idx = activeThread.msgs.push(cmpMsg) - 1;
     stick = true;
@@ -845,7 +935,7 @@ export function mount(root, r) {
     renderComposerState();
     const rows = [];
     try {
-      for (const mode of ["off", "draft1", "draft2", "confidence"]) {
+      for (const mode of modesToRun) {
         cmpMsg.html = `<div class="faint mono">${esc(modeName(mode))} · warm-up…</div>`;
         updateOneMsg(idx);
         await post(`/api/deployments/${enc(depName)}/live`, { mode });
@@ -856,14 +946,15 @@ export function mount(root, r) {
         rows.push({ m: mode, t: res.timings || {}, u: res.usage || {}, text: res.choices && res.choices[0] && res.choices[0].message ? res.choices[0].message.content : "" });
       }
       const best = Math.max(...rows.map((r) => r.t.predicted_per_second || 0));
-      const base = rows.find((r) => r.m === "off");
+      const base = rows.find((r) => r.m === baseMode);
       const sameText = rows.every((r) => r.text === rows[0].text);
-      cmpMsg.html = `<table class="cmp-tbl"><thead><tr><th>Mode</th><th>tok/s</th><th>vs off</th><th>tok/pass</th><th>Kept</th></tr></thead><tbody>` +
+      cmpMsg.html = `<table class="cmp-tbl"><thead><tr><th>Mode</th><th>tok/s</th><th>vs ${esc(modeName(baseMode).toLowerCase())}</th><th>tok/pass</th><th>Kept</th></tr></thead><tbody>` +
         rows.map((r) => {
           const d = r.t.drafting, tps = r.t.predicted_per_second || 0;
+          const acc = d ? (d.accept_rate != null ? d.accept_rate : d.drafts_kept) : null;
           const diff = base && base.t.predicted_per_second ? `${tps >= base.t.predicted_per_second ? "+" : ""}${fmt(100 * (tps / base.t.predicted_per_second - 1), 0)}%` : "–";
-          return `<tr class="${tps === best ? "best" : ""}"><td>${esc(modeName(r.m))}</td><td class="num">${fmt(tps, 1)}</td><td class="num">${diff}</td><td class="num">${d ? fmt(d.tokens_per_pass, 2) : "1.00"}</td><td class="num">${d && d.drafts_kept != null ? fmt(100 * d.drafts_kept, 0) + "%" : "–"}</td></tr>`;
-        }).join("") + `</tbody></table><div class="faint mono" style="margin-top:10px;font-size:11.5px">${fmt(rows[0].u.completion_tokens || 0)} tok each · ${sameText ? `<span class="okc">Replies identical in all four modes</span>` : `<span class="errc">Replies differ</span>`}</div>`;
+          return `<tr class="${tps === best ? "best" : ""}"><td>${esc(modeName(r.m))}</td><td class="num">${fmt(tps, 1)}</td><td class="num">${diff}</td><td class="num">${d ? fmt(d.tokens_per_pass, 2) : "1.00"}</td><td class="num">${acc != null ? fmt(acc <= 1 ? 100 * acc : acc, 0) + "%" : "–"}</td></tr>`;
+        }).join("") + `</tbody></table><div class="faint mono" style="margin-top:10px;font-size:11.5px">${fmt(rows[0].u.completion_tokens || 0)} tok each · ${sameText ? `<span class="okc">Replies identical across all ${rows.length} modes</span>` : `<span class="errc">Replies differ</span>`}</div>`;
     } catch (e) {
       cmpMsg.html = `<span class="errc">${esc(e.message)}</span>`;
     } finally {
@@ -882,22 +973,34 @@ export function mount(root, r) {
     const d = curDepObj() || {};
     const t = m.final.timings || {}, u = m.final.usage || {}, dr = t.drafting;
     const ev = (depDet && depDet.resolved) || {};
-    const gpus = ((state.overview && state.overview.gpus) || []).map((g) => shortGpu(g.name));
+    const st = d.status || {};
+    const gpusRaw = (state.overview && state.overview.gpus) || [];
+    const gpus = gpusRaw.map((g) => shortGpu(g.name));
+    const cl = st.cluster || {};
+    const hwLabel = d.engine === "mlx-cluster" && cl.world_size
+      ? `${cl.world_size} Macs (${cl.transport || cl.backend || "MLX Cluster"})`
+      : (gpus.join(" + ") || "Apple Silicon");
     const c = originCounts(m.spans), n = c.d + c.m + c.p, ph = passHist(m.spans);
     const repo = (sch && sch.repo) || {};
+    const acc = dr ? (dr.accept_rate != null ? dr.accept_rate : dr.drafts_kept) : null;
+    const engineMeta = d.engine === "mlx"
+      ? { title: "apple silicon · local mlx", line1: hwLabel, line2: [st.mlx_draft_model ? `draft: ${st.mlx_draft_model}` : "0-RAM n-gram", st.engine_features && st.engine_features.continuous_batching ? "continuous batching" : ""].filter(Boolean).join(" · ") }
+      : d.engine === "mlx-cluster"
+        ? { title: "whizzfer cluster · distributed mlx", line1: `${cl.mode || d.parallelism || "auto"} · ${cl.backend || "mlx.distributed"}`, line2: cl.pooled_ram_gb ? `${fmt(cl.pooled_ram_gb, 1)} GB pooled wired RAM` : "" }
+        : null;
     const data = {
       deployment: depName,
       model: d.model_label || d.model || depName,
-      gpus: gpus.join(" + ") || "Local GPU",
+      gpus: hwLabel,
       tps: t.predicted_per_second || 0,
       tokens: u.completion_tokens || 0,
       prompt: u.prompt_tokens || 0,
       ttft: m.ttft,
       tpp: dr ? dr.tokens_per_pass : ph.passes ? (n - c.p) / ph.passes : 1,
-      kept: dr && dr.drafts_kept != null ? 100 * dr.drafts_kept : null,
-      mode: modeName(t.mode || (d.status && d.status.mode)),
-      ctx: ev.ctx || (d.status && d.status.ctx) || 0,
-      kv8: !!ev.kv8,
+      kept: acc != null ? (acc <= 1 ? 100 * acc : acc) : null,
+      mode: modeName(t.mode || st.mode),
+      ctx: ev.ctx || ev.mlx_ctx || st.ctx || 0,
+      kv8: !!ev.kv8 || ev.mlx_kv_bits === "8",
       temperature: Number(params.temperature) || 0,
       drafted: n ? (100 * c.d) / n : 0,
       hist: ph,
@@ -906,6 +1009,7 @@ export function mount(root, r) {
       commit: repo.commit ? repo.commit.slice(0, 7) : null,
       repo: repo.repo_url || null,
       split: d.engine === "qwen4" ? splitFromTail(depDet && depDet.log_tail) : null,
+      engineMeta,
       spans: m.spans || [],
       date: new Date().toLocaleDateString("sv-SE"),
     };
@@ -1133,6 +1237,15 @@ export function mount(root, r) {
       renderThread();
       return;
     }
+    const mb = e.target.closest("#pgMlxBatch");
+    if (mb && !mb.disabled && depName) {
+      const next = !mb.classList.contains("on");
+      setSwitch(mb, next);
+      post(`/api/deployments/${enc(depName)}/live`, { mlx_continuous_batching: next })
+        .then(() => { toast(`Continuous batching: ${next ? "on" : "off"}`); poke(); loadDepDetail(depName); })
+        .catch((err) => { toast("Could not update batching: " + err.message, "err"); renderSide(); });
+      return;
+    }
     if (e.target.closest("#pgCompare")) { runCompare(); return; }
     if (e.target.closest("#pgExportCard")) { openRunCard(lastAssistantMsg()); }
   });
@@ -1141,6 +1254,14 @@ export function mount(root, r) {
       const m = e.target.value;
       try { await post(`/api/deployments/${enc(depName)}/live`, { mode: m }); toast(`Drafting: ${modeName(m)}`); poke(); loadDepDetail(depName); }
       catch (err) { toast("Could not switch mode: " + err.message, "err"); renderSide(); }
+    } else if (e.target.id === "pgMlxDraftN" && depName) {
+      const n = Math.max(0, Math.min(16, parseInt(e.target.value, 10) || 0));
+      try { await post(`/api/deployments/${enc(depName)}/live`, { mlx_num_draft_tokens: n }); toast(`Draft tokens: ${n === 0 ? "Off" : n}`); poke(); loadDepDetail(depName); }
+      catch (err) { toast("Could not update draft tokens: " + err.message, "err"); renderSide(); }
+    } else if (e.target.id === "pgMlxNgramN" && depName) {
+      const n = Math.max(0, Math.min(16, parseInt(e.target.value, 10) || 0));
+      try { await post(`/api/deployments/${enc(depName)}/live`, { mlx_ngram_draft_tokens: n }); toast(`N-gram tokens: ${n === 0 ? "Off" : n}`); poke(); loadDepDetail(depName); }
+      catch (err) { toast("Could not update n-gram tokens: " + err.message, "err"); renderSide(); }
     }
   });
 

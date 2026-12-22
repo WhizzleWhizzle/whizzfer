@@ -1,7 +1,7 @@
 // New deployment: pick installed model variant -> name & engine -> preset -> live /api/fit panel -> create.
 import { get, post, ApiError, enc } from "../api.js";
 import { state, schema as loadSchema, poke, servingNames } from "../store.js";
-import { esc, gb, bytes, icon, depColor, shortGpu, emptyState, errorState, loadingState, confirmDialog, toast, patchHtml, $, $$, debounce } from "../components.js";
+import { esc, gb, bytes, icon, depColor, shortGpu, switchEl, setSwitch, emptyState, errorState, loadingState, confirmDialog, toast, patchHtml, $, $$, debounce } from "../components.js";
 import { depHref, go } from "../router.js";
 import { frame, gpuName, serverDownBanner } from "./shared.js";
 import { presetsFor, presetCard } from "./settings-form.js";
@@ -64,14 +64,17 @@ export function mount(root, r) {
   const fromName = r.q && r.q.get("from");
   const preVariant = r.q && r.q.get("variant");
   const preEngine = r.q && r.q.get("engine");
-  const preModel = r.q && r.q.get("model");
+  const preModel = r.q && (r.q.get("mlx_model") || r.q.get("model"));
+  const preDraft = r.q && r.q.get("mlx_draft");
 
   let models = null, sch = null, loadErr = null, srcDep = null;
   let installed = [], mlxModels = [], clusterData = null;
   let sourceMode = "catalog"; // "catalog" | "mlx" | "mlx-cluster"
   let selKey = null, engine = "", presetId = null, customSettings = null, gpus = "auto", autostart = false;
-  let mlxModelRef = preModel || "", mlxDraftRef = "", mlxCtx = 32768, mlxKvBits = "none";
-  let clusterModelRef = preModel || "", clusterMemMode = "peak_ram", clusterParallelism = "auto", clusterCtx = 32768, clusterKvBits = "none";
+  let mlxModelRef = preModel || "", mlxDraftRef = preDraft || "", mlxCtx = 32768, mlxKvBits = "none";
+  let mlxSpecMode = "auto", mlxNumDraft = 5, mlxNgramDraft = 8, mlxContBatch = true;
+  let clusterModelRef = preModel || "", clusterDraftRef = preDraft || "", clusterSpecMode = "auto";
+  let clusterMemMode = "peak_ram", clusterParallelism = "auto", clusterCtx = 32768, clusterKvBits = "none";
   let clusterNodeIds = new Set();
   let clusterPlan = null, clusterPlanErr = null, clusterPlanLoading = false, clusterPlanSeq = 0;
   let depName = "", nameDirty = false, submitting = false;
@@ -105,11 +108,17 @@ export function mount(root, r) {
         mlx_draft_model: mlxDraftRef.trim(),
         mlx_ctx: Number(mlxCtx) || 32768,
         mlx_kv_bits: mlxKvBits || "none",
+        mlx_spec_mode: mlxSpecMode || "auto",
+        mlx_num_draft_tokens: Number(mlxNumDraft),
+        mlx_ngram_draft_tokens: Number(mlxNgramDraft),
+        mlx_continuous_batching: !!mlxContBatch,
       };
     }
     if (sourceMode === "mlx-cluster") {
       return {
         mlx_model: clusterModelRef.trim(),
+        cluster_draft_model: clusterDraftRef.trim(),
+        cluster_spec_mode: clusterSpecMode || "auto",
         cluster_memory_mode: normalizeMemMode(clusterMemMode),
         cluster_parallelism: clusterParallelism || "auto",
         mlx_ctx: Number(clusterCtx) || 32768,
@@ -234,14 +243,17 @@ export function mount(root, r) {
           }
         }
       }
+      const installedMlxChat = mlxModels.filter((x) => x.installed && x.role !== "draft");
       if (preEngine === "mlx" || preEngine === "mlx-cluster") {
         sourceMode = preEngine;
         engine = preEngine;
         if (preEngine === "mlx") {
-          mlxModelRef = preModel || (mlxModels[0] ? (mlxModels[0].repo_id || mlxModels[0].path) : "");
+          mlxModelRef = preModel || (installedMlxChat[0] ? (installedMlxChat[0].repo_id || installedMlxChat[0].path) : "");
+          if (preDraft != null) mlxDraftRef = preDraft;
           depName = uniqueName(genericSlug(mlxModelRef || "mlx-local"), existingNames());
         } else {
-          clusterModelRef = preModel || (mlxModels[0] ? (mlxModels[0].repo_id || mlxModels[0].path) : "");
+          clusterModelRef = preModel || (installedMlxChat[0] ? (installedMlxChat[0].repo_id || installedMlxChat[0].path) : "");
+          if (preDraft != null) clusterDraftRef = preDraft;
           depName = uniqueName(genericSlug(clusterModelRef || "mlx-cluster"), existingNames());
         }
       } else if (src && (src.engine === "mlx" || src.engine === "mlx-cluster")) {
@@ -254,8 +266,14 @@ export function mount(root, r) {
           mlxDraftRef = sv.mlx_draft_model || "";
           mlxCtx = sv.mlx_ctx || 32768;
           mlxKvBits = sv.mlx_kv_bits || "none";
+          mlxSpecMode = sv.mlx_spec_mode || "auto";
+          mlxNumDraft = sv.mlx_num_draft_tokens != null ? Number(sv.mlx_num_draft_tokens) : 5;
+          mlxNgramDraft = sv.mlx_ngram_draft_tokens != null ? Number(sv.mlx_ngram_draft_tokens) : 8;
+          mlxContBatch = sv.mlx_continuous_batching != null ? !!sv.mlx_continuous_batching : true;
         } else {
           clusterModelRef = sv.mlx_model || src.model || "";
+          clusterDraftRef = sv.cluster_draft_model || "";
+          clusterSpecMode = sv.cluster_spec_mode || "auto";
           clusterMemMode = normalizeMemMode(sv.cluster_memory_mode || src.memory_mode || "peak_ram");
           clusterParallelism = sv.cluster_parallelism || src.parallelism || "auto";
           clusterCtx = sv.mlx_ctx || 32768;
@@ -268,7 +286,7 @@ export function mount(root, r) {
       } else if (!installed.length || (m && m.platform === "darwin" && !preVariant)) {
         sourceMode = "mlx";
         engine = "mlx";
-        if (!mlxModelRef && mlxModels[0]) mlxModelRef = mlxModels[0].repo_id || mlxModels[0].path;
+        if (!mlxModelRef && installedMlxChat[0]) mlxModelRef = installedMlxChat[0].repo_id || installedMlxChat[0].path;
         depName = uniqueName(genericSlug(mlxModelRef || "mlx-local"), existingNames());
       } else {
         sourceMode = "catalog";
@@ -312,17 +330,25 @@ export function mount(root, r) {
     if (!models || !sch) { body.innerHTML = loadingState(); return; }
     const clNodes = (clusterData && clusterData.nodes) || [];
     const clOnline = clNodes.filter((n) => n.status === "online").length;
+    const isDarwin = !!(models && models.platform === "darwin");
+    const cudaLabel = isDarwin ? "CUDA · NVIDIA only" : `CUDA Catalog${installed.length ? ` (${installed.length})` : ""}`;
+    const cudaMuted = isDarwin && !installed.length ? ` style="opacity:0.55"` : "";
     const modeTabs = `<div class="seg" id="ndSourceSeg" style="margin-bottom:16px">
-      <button type="button" data-src="mlx" class="${sourceMode === "mlx" ? "on" : ""}">Local MLX (macOS)</button>
+      <button type="button" data-src="mlx" class="${sourceMode === "mlx" ? "on" : ""}">Local MLX${isDarwin ? "" : " (macOS)"}</button>
       <button type="button" data-src="mlx-cluster" class="${sourceMode === "mlx-cluster" ? "on" : ""}">Whizzfer Cluster${clNodes.length ? ` (${clOnline}/${clNodes.length})` : ""}</button>
-      <button type="button" data-src="catalog" class="${sourceMode === "catalog" ? "on" : ""}">CUDA Catalog${installed.length ? ` (${installed.length})` : ""}</button>
+      <button type="button" data-src="catalog" class="${sourceMode === "catalog" ? "on" : ""}"${cudaMuted}>${esc(cudaLabel)}</button>
     </div>`;
+
+    const installedMlxChat = mlxModels.filter((m) => m.installed && m.role !== "draft");
+    const installedMlxDrafts = mlxModels
+      .filter((m) => m.installed)
+      .sort((a, b) => (b.role === "draft" ? 1 : 0) - (a.role === "draft" ? 1 : 0));
 
     if (sourceMode === "catalog" && !installed.length) {
       body.innerHTML = `${modeTabs}${emptyState({
         icon: "box",
         title: "No CUDA catalog models installed",
-        desc: "Switch to Local MLX or Whizzfer Cluster above for generic macOS MLX models, or browse the model library.",
+        desc: "Switch to Local MLX or Whizzfer Cluster above for Apple Silicon MLX models, or browse the model library.",
         actions: `<a class="btn primary" href="#/models">${icon("box")}Browse models</a><a class="btn secondary" href="#/deployments">Back to deployments</a>`,
       })}`;
       return;
@@ -339,23 +365,69 @@ export function mount(root, r) {
             <div class="panel" style="padding:16px 18px;display:flex;flex-direction:column;gap:14px">
               <div class="field">
                 <div class="fl"><span>Hugging Face repo ID or local MLX folder</span></div>
-                <div class="input-group"><input id="ndMlxModel" class="mono" value="${esc(mlxModelRef)}" placeholder="mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit or ~/Models/..." spellcheck="false"></div>
+                <div class="input-group"><input id="ndMlxModel" class="mono" value="${esc(mlxModelRef)}" placeholder="mlx-community/Qwen3.5-9B-MLX-4bit or ~/Models/..." spellcheck="false"></div>
                 <div class="help">Accepts any local MLX safetensors folder or Hugging Face repo ID directly (auto-detects VLM vs LLM).</div>
               </div>
-              ${mlxModels.length ? `<div><div class="faint" style="font-size:12px;margin-bottom:6px">Installed / scanned MLX folders:</div>
-                <div style="display:flex;flex-wrap:wrap;gap:6px">${mlxModels.map((m) => `<button type="button" class="btn ${mlxModelRef === (m.repo_id || m.path) || mlxModelRef === m.path ? "primary" : "secondary"} sm mono" data-pick-mlx="${esc(m.repo_id || m.path)}">${esc(m.repo_id || m.name)}${m.bits ? ` · ${m.bits}b` : ""}${m.size_bytes ? ` (${bytes(m.size_bytes)})` : ""}</button>`).join("")}</div></div>` : ""}
+              ${installedMlxChat.length ? `<div><div class="faint" style="font-size:12px;margin-bottom:6px">Installed MLX models:</div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px">${installedMlxChat.map((m) => {
+                  const ref = m.repo_id || m.path;
+                  const on = mlxModelRef === ref || mlxModelRef === m.path;
+                  return `<button type="button" class="btn ${on ? "primary" : "secondary"} sm" data-pick-mlx="${esc(ref)}" data-pick-mlx-draft="${esc(m.draft_model || "")}">${esc(m.label || m.repo_id || m.name)}${m.bits ? ` · ${m.bits}b` : ""}${m.size_bytes ? ` (${bytes(m.size_bytes)})` : ""}</button>`;
+                }).join("")}</div></div>` : ""}
               <div class="field">
                 <div class="fl"><span>Speculative draft model <span class="faint" style="font-weight:400">(optional)</span></span></div>
-                <div class="input-group"><input id="ndMlxDraft" class="mono" value="${esc(mlxDraftRef)}" placeholder="Optional smaller MLX draft repo ID or folder" spellcheck="false"></div>
+                <div class="input-group"><input id="ndMlxDraft" class="mono" value="${esc(mlxDraftRef)}" placeholder="mlx-community/Qwen3.5-0.8B-4bit (optional)" spellcheck="false"></div>
+                ${installedMlxDrafts.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:2px">
+                  <button type="button" class="btn ${!mlxDraftRef ? "primary" : "ghost"} sm" data-pick-draft="">None</button>
+                  ${installedMlxDrafts.slice(0, 6).map((m) => {
+                    const ref = m.repo_id || m.path;
+                    const on = mlxDraftRef === ref || mlxDraftRef === m.path;
+                    return `<button type="button" class="btn ${on ? "primary" : "secondary"} sm" data-pick-draft="${esc(ref)}">${esc(m.label || m.repo_id || m.name)}${m.role === "draft" ? " · draft" : ""}</button>`;
+                  }).join("")}
+                </div>` : ""}
               </div>
             </div>
           </div>
+
           <div>
-            <div class="step-h"><span class="n">2</span><h3>Name and options</h3></div>
+            <div class="step-h"><span class="n">2</span><h3>Acceleration &amp; Speculative Decoding</h3></div>
+            <div class="panel" style="padding:16px 18px;display:flex;flex-direction:column;gap:14px">
+              <div class="field">
+                <div class="fl"><span>Speculative mode</span></div>
+                <div class="seg" id="ndMlxSpec">
+                  <button type="button" data-mlx-spec="auto" class="${mlxSpecMode === "auto" ? "on" : ""}">Auto (Hybrid)</button>
+                  <button type="button" data-mlx-spec="spec" class="${mlxSpecMode === "spec" ? "on" : ""}">Draft model</button>
+                  <button type="button" data-mlx-spec="ngram" class="${mlxSpecMode === "ngram" ? "on" : ""}">N-gram (0-RAM)</button>
+                  <button type="button" data-mlx-spec="plain" class="${mlxSpecMode === "plain" ? "on" : ""}">Plain</button>
+                </div>
+                <div class="help">Auto combines 0-RAM n-gram lookup with dual-cache draft speculation when a draft model is set.</div>
+              </div>
+              <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+                <div class="field">
+                  <div class="fl"><span>Draft tokens per pass</span><span class="num">${mlxNumDraft === 0 ? "Off" : mlxNumDraft}</span></div>
+                  <div class="input-group"><input id="ndMlxNumDraft" type="number" class="num" min="0" max="16" step="1" value="${esc(mlxNumDraft)}"><span class="unit">0–16</span></div>
+                </div>
+                <div class="field">
+                  <div class="fl"><span>N-gram draft tokens</span><span class="num">${mlxNgramDraft === 0 ? "Off" : mlxNgramDraft}</span></div>
+                  <div class="input-group"><input id="ndMlxNgram" type="number" class="num" min="0" max="16" step="1" value="${esc(mlxNgramDraft)}"><span class="unit">0–16</span></div>
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:4px;border-top:1px solid var(--line)">
+                <div>
+                  <div style="font-weight:500;font-size:12.5px">Continuous batching</div>
+                  <div class="faint" style="font-size:12px">Serve concurrent requests in batched Metal passes for higher aggregate throughput.</div>
+                </div>
+                ${switchEl(mlxContBatch, `id="ndMlxBatch"`)}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="step-h"><span class="n">3</span><h3>Name and options</h3></div>
             <div class="panel" style="padding:16px 18px;display:grid;grid-template-columns:1fr 1fr;gap:16px">
               <div class="field">
                 <div class="fl"><span>Deployment name</span></div>
-                <div class="input-group${issue ? " bad" : ""}" id="ndNameBox"><input id="ndName" class="mono" style="font-size:12.5px" value="${esc(depName)}" placeholder="muse-glimmer-mlx" spellcheck="false" autocomplete="off"></div>
+                <div class="input-group${issue ? " bad" : ""}" id="ndNameBox"><input id="ndName" class="mono" style="font-size:12.5px" value="${esc(depName)}" placeholder="qwen35-9b-mlx" spellcheck="false" autocomplete="off"></div>
                 <div class="help${issue ? " err" : ""}" id="ndNameHelp">${issue ? esc(issue) : `Clients send this as <span class="mono">model</span>.`}</div>
               </div>
               <div class="field">
@@ -388,12 +460,21 @@ export function mount(root, r) {
             const ramGb = Number(hw.ram_gb || 0);
             const pct = Number(n.ram_pct != null ? n.ram_pct : 75);
             const capGb = ramGb > 0 ? ((ramGb * pct) / 100).toFixed(0) : (hw.wired_limit_gb || "–");
+            const ipBadges = [
+              n.tb_ip ? `<span class="badge ${n.host === n.tb_ip ? "ok" : "plain"} mono" style="height:18px;font-size:10.5px">TB ${esc(n.tb_ip)}</span>` : "",
+              n.lan_ip ? `<span class="badge plain mono" style="height:18px;font-size:10.5px">LAN ${esc(n.lan_ip)}</span>` : "",
+              n.fallback_host && n.fallback_host !== n.lan_ip && n.fallback_host !== n.tb_ip ? `<span class="badge plain mono" style="height:18px;font-size:10.5px">Fallback ${esc(n.fallback_host)}</span>` : "",
+            ].filter(Boolean).join(" ");
             return `<button type="button" class="cl-node-pick${on ? " on" : ""}" data-toggle-cl-node="${esc(nid)}">
               <span class="cbx${on ? " on" : ""}">${icon("check", "sm")}</span>
               <span class="dot ${n.status === "online" ? "ok" : "err"} flat"></span>
               <div style="flex:1;min-width:0">
-                <div style="font-weight:500;font-size:12.5px">${esc(n.name || nid)} <span class="badge plain">${esc(n.role || "secondary")}</span></div>
-                <div class="faint" style="font-size:11.5px">${esc(hw.chip || "Apple Silicon")} · ${esc(capGb)} GB wired cap${hw.rdma_ready ? " · TB5 RDMA" : " · Ring TCP"}</div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:500;font-size:12.5px">
+                  <span>${esc(n.name || nid)}</span>
+                  <span class="badge plain">${esc(n.role || "secondary")}</span>
+                  ${ipBadges}
+                </div>
+                <div class="faint" style="font-size:11.5px;margin-top:2px">${esc(hw.chip || "Apple Silicon")} · ${esc(capGb)} GB wired cap${hw.rdma_ready ? " · TB5 RDMA" : " · Ring TCP"}</div>
               </div>
             </button>`;
           }).join("")
@@ -409,13 +490,29 @@ export function mount(root, r) {
                 <div class="input-group"><input id="ndClModel" class="mono" value="${esc(clusterModelRef)}" placeholder="mlx-community/DeepSeek-V3-4bit or ~/Models/..." spellcheck="false"></div>
                 <div class="help">Distributed across selected Apple Silicon Macs via <span class="mono">mlx.distributed</span> (TB5 RDMA <span class="mono">jaccl</span> or Ring TCP).</div>
               </div>
-              ${mlxModels.length ? `<div><div class="faint" style="font-size:12px;margin-bottom:6px">Installed / scanned MLX folders:</div>
-                <div style="display:flex;flex-wrap:wrap;gap:6px">${mlxModels.map((m) => `<button type="button" class="btn ${clusterModelRef === (m.repo_id || m.path) || clusterModelRef === m.path ? "primary" : "secondary"} sm mono" data-pick-cl-mlx="${esc(m.repo_id || m.path)}">${esc(m.repo_id || m.name)}${m.bits ? ` · ${m.bits}b` : ""}${m.size_bytes ? ` (${bytes(m.size_bytes)})` : ""}</button>`).join("")}</div></div>` : ""}
+              ${installedMlxChat.length ? `<div><div class="faint" style="font-size:12px;margin-bottom:6px">Installed MLX models:</div>
+                <div style="display:flex;flex-wrap:wrap;gap:6px">${installedMlxChat.map((m) => {
+                  const ref = m.repo_id || m.path;
+                  const on = clusterModelRef === ref || clusterModelRef === m.path;
+                  return `<button type="button" class="btn ${on ? "primary" : "secondary"} sm" data-pick-cl-mlx="${esc(ref)}" data-pick-cl-draft="${esc(m.draft_model || "")}">${esc(m.label || m.repo_id || m.name)}${m.bits ? ` · ${m.bits}b` : ""}${m.size_bytes ? ` (${bytes(m.size_bytes)})` : ""}</button>`;
+                }).join("")}</div></div>` : ""}
+              <div class="field">
+                <div class="fl"><span>Speculative draft model <span class="faint" style="font-weight:400">(optional)</span></span></div>
+                <div class="input-group"><input id="ndClDraft" class="mono" value="${esc(clusterDraftRef)}" placeholder="Optional smaller MLX draft repo ID or folder" spellcheck="false"></div>
+                ${installedMlxDrafts.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:2px">
+                  <button type="button" class="btn ${!clusterDraftRef ? "primary" : "ghost"} sm" data-pick-cl-draft-btn="">None</button>
+                  ${installedMlxDrafts.slice(0, 6).map((m) => {
+                    const ref = m.repo_id || m.path;
+                    const on = clusterDraftRef === ref || clusterDraftRef === m.path;
+                    return `<button type="button" class="btn ${on ? "primary" : "secondary"} sm" data-pick-cl-draft-btn="${esc(ref)}">${esc(m.label || m.repo_id || m.name)}${m.role === "draft" ? " · draft" : ""}</button>`;
+                  }).join("")}
+                </div>` : ""}
+              </div>
             </div>
           </div>
 
           <div>
-            <div class="step-h"><span class="n">2</span><h3>Memory Mode &amp; Parallelism</h3></div>
+            <div class="step-h"><span class="n">2</span><h3>Memory Mode, Parallelism &amp; Speculation</h3></div>
             <div class="panel" style="padding:16px 18px;display:flex;flex-direction:column;gap:14px">
               <div class="field">
                 <div class="fl"><span>Memory Mode</span></div>
@@ -434,8 +531,20 @@ export function mount(root, r) {
                   <button type="button" data-cl-par="auto" class="${clusterParallelism === "auto" ? "on" : ""}">Auto</button>
                   <button type="button" data-cl-par="tp" class="${clusterParallelism === "tp" ? "on" : ""}">Tensor Parallel (TP)</button>
                   <button type="button" data-cl-par="pp" class="${clusterParallelism === "pp" ? "on" : ""}">Asymmetric Pipeline (PP)</button>
+                  <button type="button" data-cl-par="solo" class="${clusterParallelism === "solo" ? "on" : ""}">Solo</button>
                 </div>
                 <div class="help">Auto picks Tensor Parallel on homogeneous TB5 RDMA clusters and Asymmetric Pipeline on mixed RAM / Ring TCP Macs.</div>
+              </div>
+              <div class="field">
+                <div class="fl"><span>Speculative Mode</span></div>
+                <div class="seg" id="ndClSpec">
+                  <button type="button" data-cl-spec="auto" class="${clusterSpecMode === "auto" ? "on" : ""}">Auto</button>
+                  <button type="button" data-cl-spec="draft" class="${clusterSpecMode === "draft" ? "on" : ""}">Draft</button>
+                  <button type="button" data-cl-spec="ngram" class="${clusterSpecMode === "ngram" ? "on" : ""}">N-gram</button>
+                  <button type="button" data-cl-spec="dflash2" class="${clusterSpecMode === "dflash2" ? "on" : ""}">DFlash-2</button>
+                  <button type="button" data-cl-spec="mtp" class="${clusterSpecMode === "mtp" ? "on" : ""}">MTP</button>
+                  <button type="button" data-cl-spec="off" class="${clusterSpecMode === "off" ? "on" : ""}">Off</button>
+                </div>
               </div>
               <div class="field">
                 <div class="fl"><span>Participating Nodes</span><span class="faint num">${clusterNodeIds.size} selected</span></div>
@@ -557,6 +666,7 @@ export function mount(root, r) {
     const ovGpuMap = new Map((ov.gpus || []).map((g) => [g.index, g]));
     const usedNames = new Set();
 
+    const isUnified = !!((ov.gpus && ov.gpus[0] && ov.gpus[0].unified) || (fit && fit.unified));
     let barsHtml = "";
     for (const fg of gList) {
       const og = ovGpuMap.get(fg.index) || {};
@@ -574,7 +684,8 @@ export function mount(root, r) {
       const over = needMb > freeMb;
       const pctUsed = (100 * (allocSum + other)) / tot;
       const reqPct = Math.max(0, Math.min(100 - pctUsed, (100 * needMb) / tot));
-      const label = fg.name ? shortGpu(fg.name) : gpuName(fg.index, ov);
+      const baseLabel = fg.name ? shortGpu(fg.name) : gpuName(fg.index, ov);
+      const label = isUnified ? `${baseLabel} · wired budget` : baseLabel;
       const rightTxt = needMb > 0
         ? `<span class="num" style="color:${over ? "var(--err)" : "var(--fg-3)"}">needs ${gb(needMb)} · ${gb(freeMb)} free</span>`
         : `<span class="faint num">${gb(freeMb)} free</span>`;
@@ -585,7 +696,7 @@ export function mount(root, r) {
     }
 
     const ramTotal = (fit && fit.free && fit.free.ram_total_mb) || (ov.ram && ov.ram.total_mb) || 0;
-    if (ramTotal) {
+    if (ramTotal && !isUnified) {
       const ovRam = ov.ram || {};
       const ramAllocs = (ovRam.allocations || []).filter((a) => a.mb > 0);
       let ramAllocSum = 0;
@@ -795,17 +906,54 @@ export function mount(root, r) {
     const pickMlx = e.target.closest("[data-pick-mlx]");
     if (pickMlx) {
       mlxModelRef = pickMlx.dataset.pickMlx;
+      if (pickMlx.dataset.pickMlxDraft && !mlxDraftRef) mlxDraftRef = pickMlx.dataset.pickMlxDraft;
       if (!nameDirty) depName = uniqueName(genericSlug(mlxModelRef), existingNames());
       render();
       runFit();
       return;
     }
+    const pickDraft = e.target.closest("[data-pick-draft]");
+    if (pickDraft) {
+      mlxDraftRef = pickDraft.dataset.pickDraft;
+      render();
+      runFit();
+      return;
+    }
+    const mlxSpecBtn = e.target.closest("[data-mlx-spec]");
+    if (mlxSpecBtn) {
+      mlxSpecMode = mlxSpecBtn.dataset.mlxSpec;
+      render();
+      runFitSoon();
+      return;
+    }
+    const mlxBatchSw = e.target.closest("#ndMlxBatch");
+    if (mlxBatchSw) {
+      mlxContBatch = !mlxContBatch;
+      setSwitch(mlxBatchSw, mlxContBatch);
+      runFitSoon();
+      return;
+    }
     const pickClMlx = e.target.closest("[data-pick-cl-mlx]");
     if (pickClMlx) {
       clusterModelRef = pickClMlx.dataset.pickClMlx;
+      if (pickClMlx.dataset.pickClDraft && !clusterDraftRef) clusterDraftRef = pickClMlx.dataset.pickClDraft;
       if (!nameDirty) depName = uniqueName(genericSlug(clusterModelRef), existingNames());
       render();
       runFit();
+      return;
+    }
+    const pickClDraftBtn = e.target.closest("[data-pick-cl-draft-btn]");
+    if (pickClDraftBtn) {
+      clusterDraftRef = pickClDraftBtn.dataset.pickClDraftBtn;
+      render();
+      runFitSoon();
+      return;
+    }
+    const clSpecBtn = e.target.closest("[data-cl-spec]");
+    if (clSpecBtn) {
+      clusterSpecMode = clSpecBtn.dataset.clSpec;
+      render();
+      runFitSoon();
       return;
     }
     const clMemBtn = e.target.closest("[data-cl-mem]");
@@ -880,6 +1028,14 @@ export function mount(root, r) {
     } else if (e.target.id === "ndMlxDraft") {
       mlxDraftRef = e.target.value;
       runFitSoon();
+    } else if (e.target.id === "ndMlxNumDraft") {
+      const n = parseInt(e.target.value, 10);
+      if (!isNaN(n)) mlxNumDraft = Math.max(0, Math.min(16, n));
+      runFitSoon();
+    } else if (e.target.id === "ndMlxNgram") {
+      const n = parseInt(e.target.value, 10);
+      if (!isNaN(n)) mlxNgramDraft = Math.max(0, Math.min(16, n));
+      runFitSoon();
     } else if (e.target.id === "ndMlxCtx") {
       mlxCtx = Number(e.target.value) || 32768;
       runFitSoon();
@@ -890,6 +1046,9 @@ export function mount(root, r) {
         const ninp = $("#ndName", body); if (ninp) ninp.value = depName;
       }
       renderNameState();
+      runFitSoon();
+    } else if (e.target.id === "ndClDraft") {
+      clusterDraftRef = e.target.value;
       runFitSoon();
     } else if (e.target.id === "ndClCtx") {
       clusterCtx = Number(e.target.value) || 32768;

@@ -94,6 +94,7 @@ export function NewDeploymentView(props: {
   ov: () => OverviewResp | null;
   schema: () => SchemaResp | null;
   preselectVariantKey?: string;
+  initialMlxDraft?: string;
   onCancel: () => void;
   onModels: () => void;
   onCluster?: () => void;
@@ -103,6 +104,7 @@ export function NewDeploymentView(props: {
   const installed = signal<InstalledOption[]>([]);
   const mlxModels = signal<MlxModelInfo[]>([]);
   const clusterNodes = signal<ClusterNode[]>([]);
+  const libPlatform = signal<string>("");
   const sourceMode = signal<"mlx" | "mlx-cluster" | "catalog">("catalog");
   const loading = signal(true);
   const loadErr = signal("");
@@ -115,19 +117,35 @@ export function NewDeploymentView(props: {
   const autostart = signal(false);
 
   const mlxModelRef = signal("");
-  const mlxDraftRef = signal("");
+  const mlxDraftRef = signal(props.initialMlxDraft || "");
+  const mlxSpecMode = signal<"auto" | "spec" | "ngram" | "plain">("auto");
+  const mlxNumDraftTokens = signal("5");
+  const mlxNgramDraftTokens = signal("8");
+  const mlxContinuousBatching = signal(true);
   const mlxCtx = signal("32768");
   const mlxKvBits = signal("none");
 
   const clusterModelRef = signal("");
+  const clusterDraftRef = signal(props.initialMlxDraft || "");
+  const clusterSpecMode = signal<"auto" | "spec" | "ngram" | "dflash" | "mtp" | "plain">("auto");
   const clusterMemMode = signal<ClusterMemoryMode>("peak_ram");
-  const clusterParallelism = signal<"auto" | "tp" | "pp">("auto");
+  const clusterParallelism = signal<"auto" | "tp" | "pp" | "solo">("auto");
   const clusterCtx = signal("32768");
   const clusterKvBits = signal("none");
   const selectedNodeIds = signal<string[]>([]);
   const clusterPlan = signal<ClusterPlanResp | null>(null);
   const clusterPlanLoading = signal(false);
   const clusterPlanErr = signal("");
+
+  const isDarwin = computed(() => libPlatform() === "darwin" || Boolean(props.ov()?.gpus?.[0]?.unified));
+  const installedMlx = computed(() =>
+    mlxModels().filter((m) => m.installed === true || m.source === "models_dir" || m.source === "hf_cache"),
+  );
+  const installedChatMlx = computed(() => {
+    const nonDraft = installedMlx().filter((m) => m.role !== "draft");
+    return nonDraft.length > 0 ? nonDraft : installedMlx();
+  });
+  const installedDraftMlx = computed(() => installedMlx().filter((m) => m.role === "draft"));
 
   const fit = signal<FitResp | null>(null);
   const fitLoading = signal(false);
@@ -212,6 +230,10 @@ export function NewDeploymentView(props: {
         settings: {
           mlx_model: mlxModelRef().trim(),
           mlx_draft_model: mlxDraftRef().trim(),
+          mlx_spec_mode: mlxSpecMode(),
+          mlx_num_draft_tokens: Math.max(0, Math.min(16, parseInt(mlxNumDraftTokens(), 10) || 0)),
+          mlx_ngram_draft_tokens: Math.max(0, Math.min(16, parseInt(mlxNgramDraftTokens(), 10) || 0)),
+          mlx_continuous_batching: mlxContinuousBatching(),
           mlx_ctx: parseInt(mlxCtx(), 10) || 32768,
           mlx_kv_bits: mlxKvBits(),
         },
@@ -229,6 +251,9 @@ export function NewDeploymentView(props: {
         memory_mode: clusterMemMode(),
         settings: {
           mlx_model: clusterModelRef().trim(),
+          mlx_draft_model: clusterDraftRef().trim(),
+          cluster_draft_model: clusterDraftRef().trim(),
+          cluster_spec_mode: clusterSpecMode(),
           cluster_memory_mode: clusterMemMode(),
           cluster_parallelism: clusterParallelism(),
           mlx_ctx: parseInt(clusterCtx(), 10) || 32768,
@@ -281,6 +306,7 @@ export function NewDeploymentView(props: {
         props.api().getModels(),
         props.api().getCluster().catch(() => null),
       ]);
+      libPlatform.set(lib.platform || "");
       mlxModels.set(lib.mlx_models ?? []);
       const clNodes = cl?.nodes ?? [];
       clusterNodes.set(clNodes);
@@ -304,27 +330,34 @@ export function NewDeploymentView(props: {
         }
       }
       installed.set(list);
+      const defaultInstalledMlx =
+        (lib.mlx_models ?? []).find((m) => (m.installed === true || m.source === "models_dir" || m.source === "hf_cache") && m.role !== "draft") ||
+        (lib.mlx_models ?? []).find((m) => m.installed === true || m.source === "models_dir" || m.source === "hf_cache") ||
+        lib.mlx_models?.[0];
+      const defaultRef = defaultInstalledMlx?.repo_id || defaultInstalledMlx?.path || "";
       const pre = props.preselectVariantKey || "";
       if (pre.startsWith("mlx:")) {
         sourceMode.set("mlx");
         engine.set("mlx");
-        const ref = pre.slice(4) || (lib.mlx_models?.[0]?.repo_id || lib.mlx_models?.[0]?.path || "");
+        const ref = pre.slice(4) || defaultRef;
         mlxModelRef.set(ref);
+        if (props.initialMlxDraft) mlxDraftRef.set(props.initialMlxDraft);
         depName.set(uniqueName(genericSlug(ref || "mlx-local"), existingNames()));
         setTimeout(runFit, 0);
       } else if (pre.startsWith("mlx-cluster:")) {
         sourceMode.set("mlx-cluster");
         engine.set("mlx-cluster");
-        const ref = pre.slice("mlx-cluster:".length) || (lib.mlx_models?.[0]?.repo_id || lib.mlx_models?.[0]?.path || "");
+        const ref = pre.slice("mlx-cluster:".length) || defaultRef;
         clusterModelRef.set(ref);
+        if (props.initialMlxDraft) clusterDraftRef.set(props.initialMlxDraft);
         depName.set(uniqueName(genericSlug(ref || "mlx-cluster"), existingNames()));
         setTimeout(runFit, 0);
       } else if (list.length === 0 || (lib.platform === "darwin" && !pre)) {
         sourceMode.set("mlx");
         engine.set("mlx");
-        const ref = lib.mlx_models?.[0]?.repo_id || lib.mlx_models?.[0]?.path || "";
-        mlxModelRef.set(ref);
-        depName.set(uniqueName(genericSlug(ref || "mlx-local"), existingNames()));
+        mlxModelRef.set(defaultRef);
+        if (props.initialMlxDraft) mlxDraftRef.set(props.initialMlxDraft);
+        depName.set(uniqueName(genericSlug(defaultRef || "mlx-local"), existingNames()));
         setTimeout(runFit, 0);
       } else {
         sourceMode.set("catalog");
@@ -355,6 +388,10 @@ export function NewDeploymentView(props: {
           settings: {
             mlx_model: mlxModelRef().trim(),
             mlx_draft_model: mlxDraftRef().trim(),
+            mlx_spec_mode: mlxSpecMode(),
+            mlx_num_draft_tokens: Math.max(0, Math.min(16, parseInt(mlxNumDraftTokens(), 10) || 0)),
+            mlx_ngram_draft_tokens: Math.max(0, Math.min(16, parseInt(mlxNgramDraftTokens(), 10) || 0)),
+            mlx_continuous_batching: mlxContinuousBatching(),
             mlx_ctx: parseInt(mlxCtx(), 10) || 32768,
             mlx_kv_bits: mlxKvBits(),
           },
@@ -375,6 +412,9 @@ export function NewDeploymentView(props: {
           memory_mode: clusterMemMode(),
           settings: {
             mlx_model: clusterModelRef().trim(),
+            mlx_draft_model: clusterDraftRef().trim(),
+            cluster_draft_model: clusterDraftRef().trim(),
+            cluster_spec_mode: clusterSpecMode(),
             cluster_memory_mode: clusterMemMode(),
             cluster_parallelism: clusterParallelism(),
             mlx_ctx: parseInt(clusterCtx(), 10) || 32768,
@@ -474,11 +514,19 @@ export function NewDeploymentView(props: {
               }
               setTimeout(runFit, 0);
             }}
-            options={[
-              { value: "mlx", label: "Local MLX (macOS)" },
-              { value: "mlx-cluster", label: "Whizzfer Cluster", count: clusterNodes().length > 0 ? clusterNodes().filter((n) => n.status === "online").length : undefined },
-              { value: "catalog", label: "CUDA Catalog", count: installed().length },
-            ]}
+            options={
+              isDarwin()
+                ? [
+                    { value: "mlx", label: "Local MLX", count: installedChatMlx().length || undefined },
+                    { value: "mlx-cluster", label: "Whizzfer Cluster", count: clusterNodes().length > 0 ? clusterNodes().filter((n) => n.status === "online").length : undefined },
+                    { value: "catalog", label: "CUDA (NVIDIA)", count: installed().length },
+                  ]
+                : [
+                    { value: "catalog", label: "CUDA (NVIDIA)", count: installed().length },
+                    { value: "mlx", label: "Local MLX (macOS)" },
+                    { value: "mlx-cluster", label: "Whizzfer Cluster", count: clusterNodes().length > 0 ? clusterNodes().filter((n) => n.status === "online").length : undefined },
+                  ]
+            }
           />
 
           <If
@@ -502,7 +550,7 @@ export function NewDeploymentView(props: {
                               if (!nameDirty() && e.value.trim()) depName.set(uniqueName(genericSlug(e.value), existingNames()));
                               setTimeout(runFit, 150);
                             }}
-                            placeholder="mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
+                            placeholder="mlx-community/Qwen3.5-9B-MLX-4bit"
                             style={{
                               height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
                               backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
@@ -510,23 +558,29 @@ export function NewDeploymentView(props: {
                             }}
                           />
                         </View>
-                        <If when={mlxModels().length > 0}>
-                          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                            <Each of={mlxModels()} key={(m) => m.key}>
-                              {(m) => (
-                                <Btn
-                                  label={m().repo_id || m().name}
-                                  variant={mlxModelRef() === (m().repo_id || m().path) ? "primary" : "secondary"}
-                                  compact={true}
-                                  onPress={() => {
-                                    const ref = m().repo_id || m().path;
-                                    mlxModelRef.set(ref);
-                                    if (!nameDirty()) depName.set(uniqueName(genericSlug(ref), existingNames()));
-                                    setTimeout(runFit, 0);
-                                  }}
-                                />
-                              )}
-                            </Each>
+                        <If when={installedChatMlx().length > 0}>
+                          <View style={{ gap: 5 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                              Installed MLX models
+                            </Text>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                              <Each of={installedChatMlx()} key={(m) => m.key || m.repo_id}>
+                                {(m) => (
+                                  <Btn
+                                    label={m().label || m().repo_id || m().name}
+                                    variant={mlxModelRef() === (m().repo_id || m().path) ? "primary" : "secondary"}
+                                    compact={true}
+                                    onPress={() => {
+                                      const ref = m().repo_id || m().path;
+                                      mlxModelRef.set(ref);
+                                      if (m().draft_model && !mlxDraftRef()) mlxDraftRef.set(m().draft_model!);
+                                      if (!nameDirty()) depName.set(uniqueName(genericSlug(ref), existingNames()));
+                                      setTimeout(runFit, 0);
+                                    }}
+                                  />
+                                )}
+                              </Each>
+                            </View>
                           </View>
                         </If>
                         <View style={{ gap: 6 }}>
@@ -535,14 +589,103 @@ export function NewDeploymentView(props: {
                           </Text>
                           <Input
                             value={mlxDraftRef()}
-                            onChange={(e) => mlxDraftRef.set(e.value)}
-                            placeholder="Optional smaller MLX draft model"
+                            onChange={(e) => {
+                              mlxDraftRef.set(e.value);
+                              setTimeout(runFit, 150);
+                            }}
+                            placeholder="Optional smaller MLX draft model (e.g. mlx-community/Qwen3.5-0.8B-4bit)"
                             style={{
                               height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
                               backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
                               color: P().fg, placeholderColor: P()["fg-3"], fontFamily: FONT_MONO, fontSize: 12.5,
                             }}
                           />
+                          <If when={installedDraftMlx().length > 0}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Draft models:</Text>
+                              <Each of={installedDraftMlx()} key={(m) => m.key || m.repo_id}>
+                                {(m) => {
+                                  const ref = () => m().repo_id || m().path;
+                                  const active = () => mlxDraftRef() === ref();
+                                  return (
+                                    <Btn
+                                      label={m().label || m().repo_id || m().name}
+                                      variant={active() ? "primary" : "secondary"}
+                                      compact={true}
+                                      onPress={() => {
+                                        mlxDraftRef.set(active() ? "" : ref());
+                                        setTimeout(runFit, 0);
+                                      }}
+                                    />
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          </If>
+                        </View>
+
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                            Speculative decoding mode
+                          </Text>
+                          <Segmented
+                            value={mlxSpecMode()}
+                            onChange={(v) => {
+                              mlxSpecMode.set(v as "auto" | "spec" | "ngram" | "plain");
+                              setTimeout(runFit, 0);
+                            }}
+                            options={[
+                              { value: "auto", label: "Auto" },
+                              { value: "spec", label: "Draft" },
+                              { value: "ngram", label: "N-gram (0 RAM)" },
+                              { value: "plain", label: "Plain" },
+                            ]}
+                          />
+                        </View>
+
+                        <View style={{ flexDirection: "row", gap: 12 }}>
+                          <View style={{ flex: 1, gap: 6 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                              Draft tokens (0–16)
+                            </Text>
+                            <Input
+                              value={mlxNumDraftTokens()}
+                              onChange={(e) => mlxNumDraftTokens.set(e.value)}
+                              placeholder="5"
+                              style={{
+                                height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
+                                backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
+                                color: P().fg, fontFamily: FONT_MONO, fontSize: 12.5,
+                              }}
+                            />
+                          </View>
+                          <View style={{ flex: 1, gap: 6 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                              N-gram lookup tokens (0–16)
+                            </Text>
+                            <Input
+                              value={mlxNgramDraftTokens()}
+                              onChange={(e) => mlxNgramDraftTokens.set(e.value)}
+                              placeholder="8"
+                              style={{
+                                height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
+                                backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
+                                color: P().fg, fontFamily: FONT_MONO, fontSize: 12.5,
+                              }}
+                            />
+                          </View>
+                        </View>
+
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                          <View style={{ gap: 2 }}>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg }}>
+                              Continuous batching
+                            </Text>
+                            <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                              Batch concurrent decode requests together on Apple Silicon.
+                            </Text>
+                          </View>
+                          <ToggleSwitch checked={mlxContinuousBatching()} onChange={(v) => mlxContinuousBatching.set(v)} />
                         </View>
                         <View style={{ flexDirection: "row", gap: 12 }}>
                           <View style={{ flex: 1, gap: 6 }}>
@@ -611,17 +754,18 @@ export function NewDeploymentView(props: {
                           />
                         </View>
 
-                        <If when={mlxModels().length > 0}>
+                        <If when={installedChatMlx().length > 0}>
                           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-                            <Each of={mlxModels()} key={(m) => m.key}>
+                            <Each of={installedChatMlx()} key={(m) => m.key || m.repo_id}>
                               {(m) => (
                                 <Btn
-                                  label={m().repo_id || m().name}
+                                  label={m().label || m().repo_id || m().name}
                                   variant={clusterModelRef() === (m().repo_id || m().path) ? "primary" : "secondary"}
                                   compact={true}
                                   onPress={() => {
                                     const ref = m().repo_id || m().path;
                                     clusterModelRef.set(ref);
+                                    if (m().draft_model && !clusterDraftRef()) clusterDraftRef.set(m().draft_model!);
                                     if (!nameDirty()) depName.set(uniqueName(genericSlug(ref), existingNames()));
                                     setTimeout(runFit, 0);
                                   }}
@@ -630,6 +774,68 @@ export function NewDeploymentView(props: {
                             </Each>
                           </View>
                         </If>
+
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                            Cluster speculative draft model (optional)
+                          </Text>
+                          <Input
+                            value={clusterDraftRef()}
+                            onChange={(e) => {
+                              clusterDraftRef.set(e.value);
+                              setTimeout(runFit, 180);
+                            }}
+                            placeholder="Optional smaller MLX draft model"
+                            style={{
+                              height: 34, paddingHorizontal: 11, borderRadius: RADIUS.md,
+                              backgroundColor: P().input, borderWidth: 1, borderColor: P()["line-strong"],
+                              color: P().fg, placeholderColor: P()["fg-3"], fontFamily: FONT_MONO, fontSize: 12.5,
+                            }}
+                          />
+                          <If when={installedDraftMlx().length > 0}>
+                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Draft models:</Text>
+                              <Each of={installedDraftMlx()} key={(m) => m.key || m.repo_id}>
+                                {(m) => {
+                                  const ref = () => m().repo_id || m().path;
+                                  const active = () => clusterDraftRef() === ref();
+                                  return (
+                                    <Btn
+                                      label={m().label || m().repo_id || m().name}
+                                      variant={active() ? "primary" : "secondary"}
+                                      compact={true}
+                                      onPress={() => {
+                                        clusterDraftRef.set(active() ? "" : ref());
+                                        setTimeout(runFit, 0);
+                                      }}
+                                    />
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          </If>
+                        </View>
+
+                        <View style={{ gap: 6 }}>
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
+                            Cluster speculative mode
+                          </Text>
+                          <Segmented
+                            value={clusterSpecMode()}
+                            onChange={(v) => {
+                              clusterSpecMode.set(v as "auto" | "spec" | "ngram" | "dflash" | "mtp" | "plain");
+                              setTimeout(runFit, 0);
+                            }}
+                            options={[
+                              { value: "auto", label: "Auto" },
+                              { value: "spec", label: "Draft" },
+                              { value: "ngram", label: "N-gram" },
+                              { value: "dflash", label: "DFlash-2" },
+                              { value: "mtp", label: "MTP" },
+                              { value: "plain", label: "Plain" },
+                            ]}
+                          />
+                        </View>
 
                         <View style={{ gap: 6 }}>
                           <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P()["fg-2"] }}>
@@ -667,13 +873,14 @@ export function NewDeploymentView(props: {
                           <Segmented
                             value={clusterParallelism()}
                             onChange={(v) => {
-                              clusterParallelism.set(v as "auto" | "tp" | "pp");
+                              clusterParallelism.set(v as "auto" | "tp" | "pp" | "solo");
                               setTimeout(runFit, 0);
                             }}
                             options={[
                               { value: "auto", label: "Auto" },
                               { value: "tp", label: "Tensor Parallel (TP)" },
                               { value: "pp", label: "Asymmetric Pipeline (PP)" },
+                              { value: "solo", label: "Solo" },
                             ]}
                           />
                         </View>
@@ -768,6 +975,17 @@ export function NewDeploymentView(props: {
                                           <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
                                             {`${node().hardware?.chip || "Apple Silicon"} · ${capGb()} GB wired cap · ${node().hardware?.rdma_ready ? "TB5 RDMA" : "Ring TCP"}`}
                                           </Text>
+                                          <If when={Boolean(node().tb_ip || node().lan_ip || node().fallback_host)}>
+                                            <Text style={{ fontFamily: FONT_MONO, fontSize: 10.5, color: P()["fg-3"], numberOfLines: 1 }}>
+                                              {[
+                                                node().tb_ip ? `TB ${node().tb_ip}` : "",
+                                                node().lan_ip ? `LAN ${node().lan_ip}` : "",
+                                                node().fallback_host ? `Fallback ${node().fallback_host}` : "",
+                                              ]
+                                                .filter(Boolean)
+                                                .join(" · ")}
+                                            </Text>
+                                          </If>
                                         </View>
                                       </View>
                                       <Badge label={checked() ? "Selected" : "Off"} tone={checked() ? "accent" : "plain"} />
@@ -1110,7 +1328,7 @@ export function NewDeploymentView(props: {
                               );
                             }}
                           </Each>
-                          <If when={fit()!.free.ram_total_mb > 0}>
+                          <If when={!fit()!.unified && fit()!.free.ram_total_mb > 0}>
                             <MeterBar
                               label="System memory"
                               rightText={`+${fmtGbNum(fit()!.need.ram_mb)} GB · ${fmtGbNum(fit()!.free.ram_mb)} free`}
@@ -1132,7 +1350,9 @@ export function NewDeploymentView(props: {
                         </View>
 
                         <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
-                          {`Estimated need: ${fmtGbNum(fit()!.need.vram_mb)} GB VRAM · ${fmtGbNum(fit()!.need.ram_mb)} GB RAM${fit()!.need.ctx ? ` · ${fmtNum(fit()!.need.ctx)} ctx` : ""}`}
+                          {fit()!.unified
+                            ? `Estimated need: ${fmtGbNum(fit()!.need.vram_mb)} GB unified${fit()!.need.kv_mb ? ` (incl. ${fmtGbNum(fit()!.need.kv_mb)} GB KV)` : ""}${fit()!.wired_budget_mb ? ` · ${fmtGbNum(fit()!.wired_budget_mb)} GB wired budget` : ""}${fit()!.need.ctx ? ` · ${fmtNum(fit()!.need.ctx)} ctx` : ""}`
+                            : `Estimated need: ${fmtGbNum(fit()!.need.vram_mb)} GB VRAM · ${fmtGbNum(fit()!.need.ram_mb)} GB RAM${fit()!.need.ctx ? ` · ${fmtNum(fit()!.need.ctx)} ctx` : ""}`}
                         </Text>
                       </If>
 

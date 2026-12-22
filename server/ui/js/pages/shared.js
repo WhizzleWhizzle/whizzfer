@@ -67,15 +67,89 @@ function whyStopped(d) {
 }
 const firstLine = (s) => String(s || "").split(/\r?\n/).filter(Boolean).slice(-1)[0] || "";
 
+function isUnifiedHw(ov) {
+  const gs = (ov || state.overview || {}).gpus || [];
+  return !!(gs[0] && gs[0].unified);
+}
+
+function accelBadgesHtml(d, { compact = false } = {}) {
+  const st = d.status || {};
+  const isMlx = d.engine === "mlx" || d.engine === "mlx-cluster";
+  const badges = [];
+  if (d.engine === "mlx-cluster") {
+    const cl = st.cluster || {};
+    const par = String(cl.mode || d.parallelism || (d.settings && d.settings.cluster_parallelism) || "auto").toUpperCase();
+    const mm = (cl.memory_mode || d.memory_mode || (d.settings && d.settings.cluster_memory_mode) || "peak_ram");
+    const isSpill = mm === "ssd_spill" || mm === "spill";
+    if (cl.world_size && st.state === "ready") {
+      const tr = cl.transport || cl.backend || "";
+      badges.push(`<span class="chip-gpu"><b>${esc(cl.world_size)} Macs</b>${tr ? ` · ${esc(tr)}` : ""}</span>`);
+    }
+    badges.push(`<span class="chip-gpu">${esc(par)}</span>`);
+    if (!compact) badges.push(`<span class="chip-gpu">${isSpill ? "SSD Spill" : "Peak RAM"}</span>`);
+  }
+  if (isMlx && st.state === "ready") {
+    const mode = st.mode || st.last_mode;
+    if (mode && mode !== "plain" && mode !== "off") {
+      const modeLbl = (st.modes && st.modes[mode]) ? (typeof st.modes[mode] === "string" ? st.modes[mode] : st.modes[mode].label || mode) : mode;
+      badges.push(`<span class="badge accent" style="height:20px;font-size:11px">${esc(modeLbl)}</span>`);
+    } else if (mode === "plain" && !compact) {
+      badges.push(`<span class="chip-gpu">Plain</span>`);
+    }
+    const batch = st.batching || {};
+    const ef = st.engine_features || {};
+    if (batch.active > 1) {
+      badges.push(`<span class="badge accent" style="height:20px;font-size:11px">Batch ×${esc(batch.active)}</span>`);
+    } else if (ef.continuous_batching && !compact) {
+      badges.push(`<span class="chip-gpu">Batching</span>`);
+    }
+    const dr = st.drafting || {};
+    if (dr.tokens_per_pass && dr.tokens_per_pass > 1.05 && !compact) {
+      badges.push(`<span class="chip-gpu num"><b>${fmt(dr.tokens_per_pass, 2)}</b> tok/pass</span>`);
+    }
+  }
+  return badges.join("");
+}
+
 function placementChips(d, ov, withRam) {
-  const p = d.status && d.status.placement;
-  if (!p || !p.gpus) return `<div class="faint" style="font-size:12px">${d.status && d.status.state === "starting" ? `Loading · ${duration(d.status.uptime_s || 0)}` : "—"}</div>`;
-  return `<div class="place">${p.gpus.filter((g) => g.mb > 0).map((g) => `<span class="chip-gpu">${esc(gpuShort(g.index, ov))} <b class="num">${gb(g.mb)} GB</b></span>`).join("")}${withRam && p.ram_mb ? `<span class="chip-gpu">RAM <b class="num">${gb(p.ram_mb)} GB</b></span>` : ""}</div>`;
+  const st = d.status || {};
+  const p = st.placement;
+  const unified = isUnifiedHw(ov);
+  const acc = accelBadgesHtml(d, { compact: false });
+  if (!p || !p.gpus) {
+    if (acc) return `<div class="place">${acc}</div>`;
+    return `<div class="faint" style="font-size:12px">${st.state === "starting" ? `Loading · ${duration(st.uptime_s || 0)}` : "—"}</div>`;
+  }
+  const activeMb = st.mlx_active_mb || (p.gpus[0] && p.gpus[0].mb) || 0;
+  let memChips;
+  if (unified) {
+    const g0 = p.gpus[0];
+    memChips = activeMb > 0
+      ? `<span class="chip-gpu">${esc(g0 ? gpuShort(g0.index, ov) : "Unified")} <b class="num">${gb(activeMb)} GB</b></span>`
+      : "";
+  } else {
+    memChips = p.gpus.filter((g) => g.mb > 0).map((g) => `<span class="chip-gpu">${esc(gpuShort(g.index, ov))} <b class="num">${gb(g.mb)} GB</b></span>`).join("")
+      + (withRam && p.ram_mb ? `<span class="chip-gpu">RAM <b class="num">${gb(p.ram_mb)} GB</b></span>` : "");
+  }
+  return `<div class="place">${memChips}${acc}</div>`;
 }
 function placementText(d, ov) {
-  const p = d.status && d.status.placement;
-  if (!p || !p.gpus || !p.gpus.length) return `<div class="faint" style="font-size:12px">${d.status && d.status.state === "starting" ? `Loading · ${duration(d.status.uptime_s || 0)}` : "—"}</div>`;
-  return `<div class="num" style="color:var(--fg-2);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${p.gpus.filter((g) => g.mb > 0).map((g) => `${esc(gpuShort(g.index, ov))} ${gb(g.mb)}`).join(" · ")} GB</div>`;
+  const st = d.status || {};
+  const p = st.placement;
+  const unified = isUnifiedHw(ov);
+  const acc = accelBadgesHtml(d, { compact: true });
+  if (!p || !p.gpus || !p.gpus.length) {
+    if (acc) return `<div class="place">${acc}</div>`;
+    return `<div class="faint" style="font-size:12px">${st.state === "starting" ? `Loading · ${duration(st.uptime_s || 0)}` : "—"}</div>`;
+  }
+  const activeMb = st.mlx_active_mb || (p.gpus[0] && p.gpus[0].mb) || 0;
+  const memText = unified
+    ? (activeMb > 0 ? `${esc(gpuShort(p.gpus[0].index, ov))} ${gb(activeMb)} GB` : "")
+    : `${p.gpus.filter((g) => g.mb > 0).map((g) => `${esc(gpuShort(g.index, ov))} ${gb(g.mb)}`).join(" · ")} GB`;
+  if (acc) {
+    return `<div class="place" style="align-items:center">${memText ? `<span class="num" style="color:var(--fg-2);font-size:12px">${memText}</span>` : ""}${acc}</div>`;
+  }
+  return `<div class="num" style="color:var(--fg-2);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${memText}</div>`;
 }
 function speedCell(d, names) {
   const s = depState(d), st = d.status || {};

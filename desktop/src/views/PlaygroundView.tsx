@@ -3,7 +3,7 @@ import { Button, Input, Popover } from "nsh/base";
 import settingsIcon from "../../assets/icons/settings.svg";
 import { ApiClient, OverviewResp, SessionsResp, SpanToken } from "../api";
 import { showToast, startDeploymentAction } from "../components/Shared";
-import { Banner, Btn, CopyBtn, Dot, PageTop, Segmented, ToggleSwitch } from "../components/Ui";
+import { Badge, Banner, Btn, CopyBtn, Dot, PageTop, Segmented, ToggleSwitch } from "../components/Ui";
 import {
   depStateInfo,
   fmtCtxShort,
@@ -85,6 +85,7 @@ export function PlaygroundView(props: {
   ov: () => OverviewResp | null;
   sessions: () => SessionsResp | null;
   initialDeployment?: string;
+  initialSessionId?: string;
   onRefresh: () => void;
 }) {
   const deployments = computed(() => props.ov()?.deployments ?? []);
@@ -101,8 +102,13 @@ export function PlaygroundView(props: {
   const depSt = computed(() => depStateInfo(activeDep()));
 
   // One conversation per deployment; "New chat" starts over (cached server sessions live on the Sessions page).
-  const chats = signal<Record<string, { sessionId?: string; messages: ChatMsg[] }>>({});
+  const initialChats: Record<string, { sessionId?: string; messages: ChatMsg[] }> =
+    props.initialDeployment && props.initialSessionId
+      ? { [props.initialDeployment]: { sessionId: props.initialSessionId, messages: [] } }
+      : {};
+  const chats = signal<Record<string, { sessionId?: string; messages: ChatMsg[] }>>(initialChats);
   const messages = computed<ChatMsg[]>(() => chats()[activeDepName()]?.messages ?? []);
+  const activeSessionId = computed(() => chats()[activeDepName()]?.sessionId || "");
   const msgSeq = signal(1);
 
   const inputText = signal("");
@@ -110,6 +116,7 @@ export function PlaygroundView(props: {
   const streamErr = signal("");
   const pickerOpen = signal(false);
   const settingsOpen = signal(false);
+  const modeSwitching = signal(false);
 
   // Settings
   const maxTokens = signal(DEFAULTS.maxTokens);
@@ -120,6 +127,24 @@ export function PlaygroundView(props: {
   const openThinkIds = signal<Record<string, boolean>>({});
 
   const isM5 = computed(() => activeDep()?.engine === "m5");
+  const isMlx = computed(() => activeDep()?.engine === "mlx" || activeDep()?.engine === "mlx-cluster");
+  const currentMlxMode = computed(() => activeDep()?.status.mode || "auto");
+  const hasContinuousBatching = computed(() => Boolean(activeDep()?.status.engine_features?.continuous_batching));
+
+  async function switchMlxMode(mode: string) {
+    const depName = activeDepName();
+    if (!depName || modeSwitching() || !depSt().running) return;
+    modeSwitching.set(true);
+    try {
+      await props.api().setDeploymentLive(depName, { mode });
+      showToast(`Mode set to ${mode}`);
+      props.onRefresh();
+    } catch (e: any) {
+      showToast(`Could not switch mode: ${e?.message || e}`, "err");
+    } finally {
+      modeSwitching.set(false);
+    }
+  }
   const settingsSummary = computed(() => {
     const parts = [`${fmtNum(parseInt(maxTokens(), 10) || 0)} tok`, `temp ${parseFloat(temperature()) || 0}`];
     if (isM5()) parts.push(`reasoning ${reasoningEffort()}`);
@@ -224,6 +249,13 @@ export function PlaygroundView(props: {
         },
         abortCtrl.signal,
         chats()[depName]?.sessionId,
+        (sid) => {
+          if (!sid) return;
+          chats.update((m) => ({
+            ...m,
+            [depName]: { ...(m[depName] ?? { messages: [] }), sessionId: sid },
+          }));
+        },
       );
       props.onRefresh();
     } catch (e: any) {
@@ -269,7 +301,37 @@ export function PlaygroundView(props: {
     <View style={{ flex: 1, backgroundColor: "transparent" }}>
       <PageTop
         title="Playground"
-        right={<Btn label="New chat" glyph="+" variant="ghost" compact={true} disabled={messages().length === 0 || generating()} onPress={newChat} />}
+        right={
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <If when={Boolean(activeSessionId())}>
+              <Badge label={`Session ${activeSessionId().slice(0, 8)}`} tone="plain" mono={true} />
+            </If>
+            <If when={isMlx() && depSt().running && hasContinuousBatching()}>
+              <Badge
+                label={
+                  (activeDep()?.status.batching?.active ?? 0) > 1
+                    ? `Batching · ${activeDep()!.status.batching!.active} active`
+                    : "Continuous Batching"
+                }
+                tone={(activeDep()?.status.batching?.active ?? 0) > 1 ? "accent" : "plain"}
+              />
+            </If>
+            <If when={isMlx() && depSt().running}>
+              <Segmented
+                disabled={modeSwitching()}
+                value={currentMlxMode()}
+                onChange={(v) => switchMlxMode(v)}
+                options={[
+                  { value: "auto", label: "Auto" },
+                  { value: "spec", label: "Draft" },
+                  { value: "ngram", label: "N-gram" },
+                  { value: "plain", label: "Plain" },
+                ]}
+              />
+            </If>
+            <Btn label="New chat" glyph="+" variant="ghost" compact={true} disabled={messages().length === 0 || generating()} onPress={newChat} />
+          </View>
+        }
       />
 
       <Scroll style={{ flex: 1 }}>
@@ -325,24 +387,39 @@ export function PlaygroundView(props: {
                 const thinkOpen = () => Boolean(openThinkIds()[m().id]);
                 const hasSpans = () => Boolean(showDraftHighlight() && m().spans && m().spans!.length > 0 && !isUser());
                 const replyTokS = () => m().timings?.predicted_per_second ?? null;
-                const replyTpp = () => m().timings?.tokens_per_pass ?? null;
+                const replyDrafting = () => m().timings?.drafting ?? null;
+                const replyTpp = () => replyDrafting()?.tokens_per_pass ?? m().timings?.tokens_per_pass ?? null;
                 const replyToks = () => m().usage?.completion_tokens ?? m().nTokens ?? 0;
+                const replyAcceptPct = () => {
+                  const r = replyDrafting()?.accept_rate ?? replyDrafting()?.drafts_kept;
+                  if (r == null) return null;
+                  return Math.round(r <= 1 ? r * 100 : r);
+                };
                 const draftedPct = () => {
                   const o = m().origins;
                   const tot = o ? o.m + o.d + o.p : 0;
                   return tot > 0 ? Math.round((100 * o!.d) / tot) : null;
                 };
                 const isStreaming = () => generating() && !isUser() && m().id === messages()[messages().length - 1]?.id;
-                const meta = () =>
-                  [
+                const meta = () => {
+                  const dr = replyDrafting();
+                  const batchMode = m().timings?.mode === "batch";
+                  const batchSz = m().timings?.batch_size;
+                  return [
                     m().ttftMs != null ? `${m().ttftMs! >= 1000 ? `${(m().ttftMs! / 1000).toFixed(2)} s` : `${fmtNum(m().ttftMs!)} ms`} to first token` : "",
                     replyTokS() != null ? `${fmtTokS(replyTokS())} tok/s` : "",
                     replyToks() > 0 ? `${fmtNum(replyToks())} tokens` : "",
+                    batchMode ? `batch${batchSz ? ` ×${batchSz}` : ""}` : "",
+                    dr?.mode ? `mode ${dr.mode}` : "",
                     replyTpp() != null ? `${fmtNum(replyTpp(), 2)} tok/pass` : "",
-                    draftedPct() != null ? `${draftedPct()}% drafted` : "",
+                    replyAcceptPct() != null ? `${replyAcceptPct()}% accept` : draftedPct() != null ? `${draftedPct()}% drafted` : "",
+                    dr?.draft_accepted ? `${fmtNum(dr.draft_accepted)} draft` : "",
+                    dr?.ngram_accepted || dr?.ngram_hits ? `${fmtNum(dr.ngram_accepted ?? 0)}/${fmtNum(dr.ngram_hits ?? 0)} n-gram` : "",
+                    dr?.zero_replay_commits ? `${fmtNum(dr.zero_replay_commits)} zero-replay` : "",
                   ]
                     .filter(Boolean)
                     .join("  ·  ");
+                };
 
                 return (
                   <View style={{ alignSelf: isUser() ? "flex-end" : "stretch", maxWidth: isUser() ? "80%" : "100%", gap: 8 }}>
@@ -621,6 +698,21 @@ export function PlaygroundView(props: {
                       { value: "off", label: "Off" },
                       { value: "low", label: "Low" },
                       { value: "high", label: "High" },
+                    ]}
+                  />
+                </Field>
+              </If>
+              <If when={isMlx() && depSt().running}>
+                <Field label="MLX speed mode" hint="Applies live">
+                  <Segmented
+                    disabled={modeSwitching()}
+                    value={currentMlxMode()}
+                    onChange={(v) => switchMlxMode(v)}
+                    options={[
+                      { value: "auto", label: "Auto" },
+                      { value: "spec", label: "Draft" },
+                      { value: "ngram", label: "N-gram" },
+                      { value: "plain", label: "Plain" },
                     ]}
                   />
                 </Field>

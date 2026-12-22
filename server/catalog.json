@@ -2,22 +2,128 @@
   "_doc": "Models whizzfer can serve (server/catalog.py). Only tested entries. memory: estimates for the fit check (MiB unless noted): weights_mb is split over the GPUs (second_gpu_weights_mb on the second, the rest on the main GPU), main_fixed_mb / second_fixed_mb are buffers, kv_bytes_per_token is on the main GPU, ram_mb is host RAM.",
   "engines": {
     "qwen4": {"label": "Whizzfer Qwen4 MoE", "script": "serve.py", "available": true, "ctx_key": "ctx",
-              "legacy_model_id": "qwen4-35b-a3b"},
+              "legacy_model_id": "qwen4-35b-a3b", "platform": "cuda"},
     "m5": {"label": "Whizzfer Mistral 5", "script": "serve_m5.py", "available": true, "ctx_key": "m5_ctx",
-           "legacy_model_id": "mistral5-nano"},
+           "legacy_model_id": "mistral5-nano", "platform": "cuda"},
     "mg": {"label": "Whizzfer Muse Glimmer 1.5", "script": "serve_mg.py", "available": true, "ctx_key": "mg_ctx",
-           "legacy_model_id": "muse-glimmer-1.5-30b"},
+           "legacy_model_id": "muse-glimmer-1.5-30b", "platform": "cuda"},
     "mlx": {"label": "Whizzfer MLX (Apple Silicon)", "script": "serve_mlx.py", "available": true, "ctx_key": "mlx_ctx",
-            "legacy_model_id": "mlx-custom", "python_native": true, "generic": true},
+            "legacy_model_id": "mlx-custom", "python_native": true, "generic": true, "platform": "apple_silicon"},
     "mlx-cluster": {"label": "Whizzfer Cluster (Distributed MLX)", "script": "serve_mlx_cluster.py", "available": true,
                     "ctx_key": "mlx_ctx", "legacy_model_id": "mlx-cluster", "python_native": true,
-                    "generic": true, "cluster": true},
+                    "generic": true, "cluster": true, "platform": "apple_silicon"},
     "llamacpp": {"label": "llama.cpp", "script": null, "available": false, "ctx_key": "ctx",
-                 "reason": "Not built yet: reserved for generic GGUF models."}
+                 "platform": "cuda", "reason": "Not built yet: reserved for generic GGUF models."}
   },
+  "mlx_catalog": [
+    {
+      "repo_id": "mlx-community/Qwen3.5-9B-MLX-4bit",
+      "label": "Qwen3.5 9B (4-bit MLX)",
+      "family": "Qwen3.5",
+      "publisher": "Qwen · mlx-community",
+      "license": "Apache-2.0",
+      "params": "9B Dense (GatedDeltaNet)",
+      "modalities": ["text", "vision"],
+      "context_max": 262144,
+      "bits": 4,
+      "is_vlm": true,
+      "size_bytes": 5950000000,
+      "role": "chat",
+      "recommended_engine": "mlx",
+      "draft_model": "mlx-community/Qwen3.5-0.8B-4bit",
+      "description": "Fast single-Mac Apple Silicon flagship. Supports dual-cache speculative decoding (with Qwen3.5-0.8B), zero-RAM prompt-lookup n-gram, zero-replay GatedDeltaNet, continuous batching, and vision."
+    },
+    {
+      "repo_id": "mlx-community/Qwen3.5-0.8B-4bit",
+      "label": "Qwen3.5 0.8B (4-bit MLX · Draft)",
+      "family": "Qwen3.5",
+      "publisher": "Qwen · mlx-community",
+      "license": "Apache-2.0",
+      "params": "0.8B Dense (Draft / Fast)",
+      "modalities": ["text"],
+      "context_max": 262144,
+      "bits": 4,
+      "is_vlm": false,
+      "size_bytes": 630000000,
+      "role": "draft",
+      "recommended_engine": "mlx",
+      "draft_for": [
+        "mlx-community/Qwen3.5-9B-MLX-4bit",
+        "mlx-community/Qwen3.5-35B-A3B-OptiQ-4bit-REAP-19B",
+        "mlx-community/Qwen3.5-35B-A3B-4bit"
+      ],
+      "description": "Tiny 0.6 GB companion draft model for Qwen3.5 9B and 35B-A3B dual-cache speculative decoding on Apple Silicon (also runs standalone for ultra-fast tasks)."
+    },
+    {
+      "repo_id": "mlx-community/Qwen3.5-35B-A3B-OptiQ-4bit-REAP-19B",
+      "label": "Qwen3.5 35B-A3B REAP-19B (OptiQ 4-bit)",
+      "family": "Qwen3.5",
+      "publisher": "Qwen · mlx-community",
+      "license": "Apache-2.0",
+      "params": "19B Pruned MoE (3B active)",
+      "modalities": ["text", "vision"],
+      "context_max": 262144,
+      "bits": 4,
+      "is_vlm": true,
+      "size_bytes": 12360000000,
+      "role": "chat",
+      "recommended_engine": "mlx-cluster",
+      "draft_model": "mlx-community/Qwen3.5-0.8B-4bit",
+      "description": "Pruned Qwen3.5 35B-A3B MoE (~12.4 GB). Best on a 2-Mac Whizzfer Thunderbolt Cluster (24 GB + 16 GB Macs) or a 32 GB+ Mac; pairs with Qwen3.5-0.8B for speculative decoding."
+    },
+    {
+      "repo_id": "mlx-community/Qwen3.5-35B-A3B-4bit",
+      "label": "Qwen3.5 35B-A3B (4-bit MLX)",
+      "family": "Qwen3.5",
+      "publisher": "Qwen · mlx-community",
+      "license": "Apache-2.0",
+      "params": "35B MoE (3B active)",
+      "modalities": ["text", "vision"],
+      "context_max": 262144,
+      "bits": 4,
+      "is_vlm": true,
+      "size_bytes": 20100000000,
+      "role": "chat",
+      "recommended_engine": "mlx-cluster",
+      "draft_model": "mlx-community/Qwen3.5-0.8B-4bit",
+      "description": "Full Qwen3.5 35B-A3B MoE in 4-bit MLX (~20 GB). Ideal for a 2-Mac Whizzfer Cluster or 36 GB+ Apple Silicon Mac."
+    },
+    {
+      "repo_id": "mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit",
+      "label": "Muse Glimmer 1.5 30B (4-bit MLX)",
+      "family": "Muse Glimmer",
+      "publisher": "Meta · mlx-community",
+      "license": "Apache-2.0",
+      "params": "30B Dense",
+      "modalities": ["text"],
+      "context_max": 262144,
+      "bits": 4,
+      "is_vlm": false,
+      "size_bytes": 17500000000,
+      "role": "chat",
+      "recommended_engine": "mlx-cluster",
+      "description": "30B dense agentic/coding model quantized for Apple Silicon MLX (~17.5 GB). Recommended on a 2-Mac Whizzfer Cluster or 32 GB+ Mac."
+    },
+    {
+      "repo_id": "mlx-community/Qwen3-4B-4bit",
+      "label": "Qwen3 4B (4-bit MLX)",
+      "family": "Qwen3",
+      "publisher": "Qwen · mlx-community",
+      "license": "Apache-2.0",
+      "params": "4B Dense",
+      "modalities": ["text"],
+      "context_max": 40960,
+      "bits": 4,
+      "is_vlm": false,
+      "size_bytes": 2500000000,
+      "role": "chat",
+      "recommended_engine": "mlx",
+      "description": "Compact 4B coding & chat model (~2.5 GB) that leaves ample unified memory on any 16 GB+ Apple Silicon Mac."
+    }
+  ],
   "families": [
     {
-      "id": "qwen4", "label": "Qwen4", "publisher": "Qwen",
+      "id": "qwen4", "label": "Qwen4", "publisher": "Qwen", "platform": "cuda",
       "models": [
         {
           "id": "qwen4-35b-a3b", "label": "Qwen4-35B-A3B", "publisher": "Qwen", "license": "Apache-2.0",
@@ -56,7 +162,7 @@
       ]
     },
     {
-      "id": "mistral5", "label": "Mistral 5", "publisher": "Mistral AI",
+      "id": "mistral5", "label": "Mistral 5", "publisher": "Mistral AI", "platform": "cuda",
       "models": [
         {
           "id": "mistral5-nano", "label": "Mistral 5 Nano (95B-A7B)", "publisher": "Mistral AI", "license": "See the model card",
@@ -82,7 +188,7 @@
       ]
     },
     {
-      "id": "muse-glimmer", "label": "Muse Glimmer", "publisher": "Meta",
+      "id": "muse-glimmer", "label": "Muse Glimmer", "publisher": "Meta", "platform": "cuda",
       "models": [
         {
           "id": "muse-glimmer-1.5-30b", "label": "Muse Glimmer 1.5 (30B)", "publisher": "Meta", "license": "Apache-2.0",

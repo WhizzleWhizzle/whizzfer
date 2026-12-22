@@ -61,7 +61,8 @@ function fabricSummary(data) {
 function hasVersionMismatch(node, clusterVer) {
   if (!clusterVer || typeof clusterVer !== "object" || !node) return false;
   const hw = node.hardware || {};
-  const nv = node.version && typeof node.version === "object" ? node.version : {};
+  const nv = (node.versions && typeof node.versions === "object" ? node.versions : null)
+    || (node.version && typeof node.version === "object" ? node.version : {});
   const rev = hw.cluster_rev || nv.cluster_rev;
   const mlx = hw.mlx_version || nv.mlx_version;
   const mlxlm = hw.mlx_lm_version || nv.mlx_lm_version;
@@ -130,7 +131,7 @@ export function mount(root) {
       <div>
         <div class="l">Nodes online</div>
         <div class="v num">${online.length} <span class="faint" style="font-size:14px;font-weight:400">/ ${nodes.length}</span></div>
-        <div class="sub">Control port <span class="mono">:${esc(data.control_port || 8093)}</span></div>
+        <div class="sub">Control port <span class="mono">:${esc(data.control_port || 8094)}</span></div>
       </div>
       <div>
         <div class="l">Active fabric</div>
@@ -252,7 +253,32 @@ export function mount(root) {
       const linkTxt = link
         ? `${esc(link.backend || "link")} · ${linkLat} · ${linkBw != null ? `${fmt(linkBw, 1)} Gbps` : "–"}`
         : "Not measured";
-      const nodePort = n.port || (isPrimary ? (data.control_port || 8093) : 8095);
+      const nodePort = n.port || (isPrimary ? (data.control_port || 8094) : 8095);
+      const tbIp = n.tb_ip || "";
+      const lanIp = n.lan_ip || "";
+      const fallbackHost = n.fallback_host || "";
+      const activeHost = n.host || "127.0.0.1";
+      const tbActive = !!(tbIp && activeHost === tbIp);
+      const lanActive = !tbActive && !!(lanIp && activeHost === lanIp);
+      let transportBadge = "";
+      if (tbActive) {
+        transportBadge = `<span class="badge ok" title="Direct Thunderbolt IP link active">Thunderbolt IP active</span>`;
+      } else if (lanActive) {
+        transportBadge = `<span class="badge plain" title="Connected over LAN">LAN active</span>`;
+      } else if (tbIp && !isPrimary) {
+        transportBadge = `<span class="badge warn" title="Thunderbolt IP configured (${esc(tbIp)}), currently using ${esc(activeHost)}">LAN fallback</span>`;
+      }
+      const routeParts = [];
+      if (tbIp) routeParts.push(`TB: ${tbIp}`);
+      if (lanIp) routeParts.push(`LAN: ${lanIp}`);
+      if (fallbackHost && fallbackHost !== lanIp && fallbackHost !== tbIp) routeParts.push(`Fallback: ${fallbackHost}`);
+      const latencyBadge = n.latency_ms != null
+        ? `<span class="badge plain num">${fmt(n.latency_ms, n.latency_ms < 10 ? 1 : 0)} ms</span>`
+        : "";
+      const nv = (n.versions && typeof n.versions === "object" ? n.versions : null)
+        || (n.version && typeof n.version === "object" ? n.version : {});
+      const mlxVer = hw.mlx_version || nv.mlx_version || "–";
+      const clRev = hw.cluster_rev || nv.cluster_rev || "–";
 
       return `<div class="panel cl-node" data-node="${esc(nid)}">
         <div class="cl-node-head">
@@ -261,9 +287,10 @@ export function mount(root) {
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <span style="font-weight:600;font-size:13.5px">${esc(n.name || nid)}</span>
               <span class="badge ${isPrimary ? "accent" : "plain"}">${isPrimary ? "Primary" : "Secondary"}</span>
-              ${rdmaBadge}${bridgeWarn}
+              ${rdmaBadge}${transportBadge}${latencyBadge}${bridgeWarn}
             </div>
-            <div class="faint mono" style="font-size:11.5px;margin-top:2px">${esc(n.host || "127.0.0.1")}:${esc(nodePort)} · fp ${esc(shortFp(n.cert_fp))}</div>
+            <div class="faint mono" style="font-size:11.5px;margin-top:2px">${esc(activeHost)}:${esc(nodePort)}${routeParts.length ? ` · ${esc(routeParts.join(" · "))}` : ""} · fp ${esc(shortFp(n.cert_fp))}</div>
+            ${n.error ? `<div class="errc" style="font-size:11.5px;margin-top:4px">${esc(n.error)}</div>` : ""}
           </div>
           <button type="button" class="btn ghost sm" data-toggle-role="${esc(nid)}" data-next-role="${isPrimary ? "secondary" : "primary"}" title="Toggle Primary / Secondary role">Set ${isPrimary ? "Secondary" : "Primary"}</button>
         </div>
@@ -275,7 +302,7 @@ export function mount(root) {
             <div><span class="k">Unified RAM:</span> <span class="v num">${ramGb ? `${fmt(wiredUsedGb, 1)} / ${fmt(wiredCapGb, 1)} GB (${fmt(ramGb, 0)} GB)` : "–"}</span></div>
             <div><span class="k">Thunderbolt:</span> <span class="v">${esc(tbStr)}</span></div>
             <div><span class="k">Measured Link:</span> <span class="v num">${linkTxt}</span></div>
-            <div><span class="k">MLX / Rev:</span> <span class="v mono">${esc(hw.mlx_version || "–")} / ${esc(hw.cluster_rev || "–")}</span></div>
+            <div><span class="k">MLX / Rev:</span> <span class="v mono">${esc(mlxVer)} / ${esc(clRev)}</span></div>
           </div>
 
           <div style="height:1px;background:var(--line)"></div>

@@ -25,6 +25,7 @@ import {
 import {
   depColor,
   fmtAgo,
+  fmtGbNum,
   fmtNum,
   fmtTimeShort,
   FONT_MONO,
@@ -115,6 +116,45 @@ export function SystemView(props: {
     const cutoff = Date.now() / 1000 - (parseInt(rangeS(), 10) || 900);
     const filtered = all.filter((s) => !s.t || s.t >= cutoff);
     return filtered.length > 0 ? filtered.slice(-120) : all.slice(-120);
+  });
+
+  const isUnified = computed(() => Boolean(props.ov()?.gpus?.[0]?.unified));
+
+  const unifiedMemTotalGb = computed(() => {
+    const g = props.ov()?.gpus?.[0];
+    const totMb = g?.mem_total_mb || props.ov()?.ram?.total_mb || 16384;
+    return Math.max(1, Math.ceil(totMb / 1024));
+  });
+
+  const unifiedMemData = computed(() => {
+    const list = samples();
+    if (list.length === 0) {
+      const g0 = props.ov()?.gpus?.[0];
+      const usedGb = (g0?.mem_used_mb ?? 0) / 1024;
+      return [
+        { i: 0, gb: usedGb },
+        { i: 1, gb: usedGb },
+      ];
+    }
+    const pts = list.map((s, i) => ({
+      i,
+      gb: (s.gpus?.[0]?.mem_mb ?? s.engine_ram_mb ?? 0) / 1024,
+    }));
+    return pts.length === 1 ? [pts[0], { ...pts[0], i: 1 }] : pts;
+  });
+
+  const mlxPackages = computed(() => {
+    const pkgs = setup()?.packages ?? {};
+    return (["mlx", "mlx-lm", "mlx-vlm"] as const)
+      .filter((k) => k in pkgs || isUnified())
+      .map((k) => ({ name: k, version: pkgs[k] ?? null }));
+  });
+
+  const engineTelemetry = computed(() => {
+    const eng = stats()?.engine;
+    if (!eng) return null;
+    if (!eng.drafting && !eng.batching && !eng.engine_features && !eng.mode) return null;
+    return eng;
   });
 
   const gpuLoadData = computed(() => {
@@ -236,14 +276,15 @@ export function SystemView(props: {
             <View style={{ flex: 1, minWidth: 0 }}>
               <Panel>
                 <PanelHead
-                  title="GPU load"
+                  title={isUnified() ? "Unified memory" : "GPU load"}
+                  sub={isUnified() ? "Wired / active GB over time" : undefined}
                   right={
                     <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
                       <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                         <View style={{ width: 8, height: 2, backgroundColor: P().accent }} />
                         <Text style={{ fontFamily: FONT_SANS, fontSize: 11, color: P()["fg-3"] }}>{gpu0Name()}</Text>
                       </View>
-                      <If when={(props.ov()?.gpus?.length ?? 0) > 1}>
+                      <If when={!isUnified() && (props.ov()?.gpus?.length ?? 0) > 1}>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                           <View style={{ width: 8, height: 2, backgroundColor: P()["chart-2"] }} />
                           <Text style={{ fontFamily: FONT_SANS, fontSize: 11, color: P()["fg-3"] }}>{gpu1Name()}</Text>
@@ -253,20 +294,38 @@ export function SystemView(props: {
                   }
                 />
                 <View style={{ padding: 14, paddingLeft: 32, height: 200 }}>
-                  <Plot
-                    data={gpuLoadData()}
-                    x="i"
-                    xScale={{ type: "linear", domain: [0, Math.max(1, gpuLoadData().length - 1)] }}
-                    yScale={{ type: "linear", domain: [0, 100] }}
-                    style={{ flex: 1, width: "100%", height: 172 }}
+                  <If
+                    when={isUnified()}
+                    else={
+                      <Plot
+                        data={gpuLoadData()}
+                        x="i"
+                        xScale={{ type: "linear", domain: [0, Math.max(1, gpuLoadData().length - 1)] }}
+                        yScale={{ type: "linear", domain: [0, 100] }}
+                        style={{ flex: 1, width: "100%", height: 172 }}
+                      >
+                        <Grid style={{ stroke: P().line, strokeWidth: 1 }} ticks={4} />
+                        <PlotAxis placement="left" ticks={4} labelStyle={{ color: P()["fg-3"], fontSize: 10 }} />
+                        <Line y="u0" style={{ stroke: P().accent, strokeWidth: 1.8 }} curve="natural" />
+                        <If when={(props.ov()?.gpus?.length ?? 0) > 1}>
+                          <Line y="u1" style={{ stroke: P()["chart-2"], strokeWidth: 1.8 }} curve="natural" />
+                        </If>
+                      </Plot>
+                    }
                   >
-                    <Grid style={{ stroke: P().line, strokeWidth: 1 }} ticks={4} />
-                    <PlotAxis placement="left" ticks={4} labelStyle={{ color: P()["fg-3"], fontSize: 10 }} />
-                    <Line y="u0" style={{ stroke: P().accent, strokeWidth: 1.8 }} curve="natural" />
-                    <If when={(props.ov()?.gpus?.length ?? 0) > 1}>
-                      <Line y="u1" style={{ stroke: P()["chart-2"], strokeWidth: 1.8 }} curve="natural" />
-                    </If>
-                  </Plot>
+                    <Plot
+                      data={unifiedMemData()}
+                      x="i"
+                      y="gb"
+                      xScale={{ type: "linear", domain: [0, Math.max(1, unifiedMemData().length - 1)] }}
+                      yScale={{ type: "linear", domain: [0, unifiedMemTotalGb()] }}
+                      style={{ flex: 1, width: "100%", height: 172 }}
+                    >
+                      <Grid style={{ stroke: P().line, strokeWidth: 1 }} ticks={4} />
+                      <PlotAxis placement="left" ticks={4} labelStyle={{ color: P()["fg-3"], fontSize: 10 }} />
+                      <Line style={{ stroke: P().accent, strokeWidth: 1.8 }} curve="natural" />
+                    </Plot>
+                  </If>
                 </View>
               </Panel>
             </View>
@@ -297,6 +356,55 @@ export function SystemView(props: {
               </Panel>
             </View>
           </View>
+
+          {/* Active MLX Engine Acceleration Summary */}
+          <If when={engineTelemetry() != null}>
+            <Panel>
+              <PanelHead
+                title="Active Engine Telemetry"
+                sub={engineTelemetry()!.model || "Current serving engine"}
+                right={
+                  <If when={Boolean(engineTelemetry()!.mode)}>
+                    <Badge label={`Mode: ${engineTelemetry()!.mode}`} tone="accent" />
+                  </If>
+                }
+              />
+              <View style={{ paddingHorizontal: 16, paddingVertical: 12, flexDirection: "row", flexWrap: "wrap", gap: 18 }}>
+                <If when={engineTelemetry()!.mlx_active_mb != null}>
+                  <View style={{ gap: 2 }}>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>MLX Active Memory</Text>
+                    <Text style={{ fontFamily: FONT_MONO, fontSize: 13.5, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                      {`${fmtGbNum(engineTelemetry()!.mlx_active_mb!)} GB`}
+                    </Text>
+                  </View>
+                </If>
+                <View style={{ gap: 2 }}>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Tokens / pass</Text>
+                  <Text style={{ fontFamily: FONT_MONO, fontSize: 13.5, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                    {engineTelemetry()!.drafting?.tokens_per_pass != null
+                      ? fmtNum(engineTelemetry()!.drafting!.tokens_per_pass, 2)
+                      : "—"}
+                  </Text>
+                </View>
+                <View style={{ gap: 2 }}>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Zero-replay commits</Text>
+                  <Text style={{ fontFamily: FONT_MONO, fontSize: 13.5, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                    {engineTelemetry()!.drafting?.zero_replay_commits != null
+                      ? fmtNum(engineTelemetry()!.drafting!.zero_replay_commits)
+                      : "—"}
+                  </Text>
+                </View>
+                <View style={{ gap: 2 }}>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Continuous batching</Text>
+                  <Text style={{ fontFamily: FONT_MONO, fontSize: 13.5, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                    {engineTelemetry()!.batching
+                      ? `Active ${fmtNum(engineTelemetry()!.batching!.active ?? 0)} · Peak ${fmtNum(engineTelemetry()!.batching!.peak_batch_size ?? 0)} · ${fmtNum(engineTelemetry()!.batching!.batches ?? 0)} batches`
+                      : "—"}
+                  </Text>
+                </View>
+              </View>
+            </Panel>
+          </If>
 
           {/* Logs & Correctness */}
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 16 }}>
@@ -444,7 +552,7 @@ export function SystemView(props: {
                 }}
               >
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 9, flex: 1 }}>
-                  <Dot kind={(props.ov()?.cluster?.online_count ?? 0) > 0 ? "ok" : "warn"} size={6} />
+                  <Dot kind={(props.ov()?.cluster?.online_count ?? props.ov()?.cluster?.online_nodes ?? 0) > 0 ? "ok" : "warn"} size={6} />
                   <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 500, color: P().fg }}>
                     Whizzfer Cluster
                   </Text>
@@ -454,8 +562,40 @@ export function SystemView(props: {
                   />
                 </View>
                 <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR }}>
-                  {`${props.ov()!.cluster!.online_count}/${props.ov()!.cluster!.node_count} online · ${fmtNum(props.ov()!.cluster!.pooled_wired_gb, 1)} GB pooled wired`}
+                  {`${props.ov()!.cluster!.online_count ?? props.ov()!.cluster!.online_nodes ?? 0}/${props.ov()!.cluster!.node_count} online · ${fmtNum(props.ov()!.cluster!.pooled_wired_gb, 1)} GB pooled wired`}
                 </Text>
+              </View>
+            </If>
+            <If when={mlxPackages().length > 0}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  paddingHorizontal: 16,
+                  paddingVertical: 11,
+                  borderBottomWidth: 1,
+                  borderColor: P().line,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 9 }}>
+                  <Dot kind={mlxPackages().some((p) => p.version) ? "ok" : "warn"} size={6} />
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 500, color: P().fg }}>
+                    MLX Packages
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+                  <Each of={mlxPackages()} key={(p) => p.name}>
+                    {(pkg) => (
+                      <Badge
+                        label={pkg().version ? `${pkg().name} ${pkg().version}` : `${pkg().name}: missing`}
+                        tone={pkg().version ? "plain" : "warn"}
+                        mono={true}
+                      />
+                    )}
+                  </Each>
+                </View>
               </View>
             </If>
             <If

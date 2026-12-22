@@ -180,8 +180,19 @@ def resolve_generic_mlx_manifest(repo_id, token=None):
     return out
 
 
+def hf_cache_dir():
+    """Return the Hugging Face Hub cache directory (~/.cache/huggingface/hub or HF_HUB_CACHE / HF_HOME/hub)."""
+    hub = (os.environ.get("HF_HUB_CACHE") or "").strip()
+    if hub:
+        return os.path.abspath(os.path.expanduser(hub))
+    hf_home = (os.environ.get("HF_HOME") or "").strip()
+    if hf_home:
+        return os.path.abspath(os.path.join(os.path.expanduser(hf_home), "hub"))
+    return os.path.abspath(os.path.expanduser("~/.cache/huggingface/hub"))
+
+
 def inspect_mlx_dir(path, repo_id=None):
-    """Inspect a local directory to extract MLX model metadata, or None if not a safetensors model dir."""
+    """Inspect a local directory to extract MLX model metadata, or None if not a complete safetensors model dir."""
     d = os.path.abspath(os.path.expanduser(str(path or "")))
     if not os.path.isdir(d):
         return None
@@ -193,8 +204,21 @@ def inspect_mlx_dir(path, repo_id=None):
     if "config.json" not in fs:
         return None
     shards = [f for f in files if f.endswith(".safetensors")]
-    if not shards and "model.safetensors.index.json" not in fs:
+    if not shards:
         return None
+    # If an index file exists, verify all referenced weight shards are present (including nested relative paths)
+    extra_shards = []
+    if "model.safetensors.index.json" in fs:
+        try:
+            with open(os.path.join(d, "model.safetensors.index.json"), "r", encoding="utf-8") as idxf:
+                wm = (json.load(idxf) or {}).get("weight_map") or {}
+            needed = {str(v) for v in wm.values() if isinstance(v, str) and v.endswith(".safetensors")}
+            if needed:
+                if not all(os.path.isfile(os.path.join(d, rel)) for rel in needed):
+                    return None
+                extra_shards = [rel for rel in needed if rel not in fs]
+        except Exception:
+            pass
     cobj = {}
     try:
         with open(os.path.join(d, "config.json"), "r", encoding="utf-8") as cf:
@@ -212,13 +236,16 @@ def inspect_mlx_dir(path, repo_id=None):
         or "video_preprocessor_config.json" in fs
     )
     has_tok = any(f in fs for f in ("tokenizer.json", "tokenizer.model", "tokenizer_config.json", "tekken.json"))
+    all_shards = list(shards) + extra_shards
     total_bytes = 0
-    for f in shards:
+    for f in all_shards:
         try:
             total_bytes += os.path.getsize(os.path.join(d, f))
         except OSError:
             pass
-    name = os.path.basename(d.rstrip("\\/"))
+    if total_bytes <= 0:
+        return None
+    name = (repo_id.split("/")[-1] if repo_id and "/" in repo_id else os.path.basename(d.rstrip("\\/")))
     return {
         "id": repo_id or name,
         "repo_id": repo_id or "",
@@ -228,11 +255,81 @@ def inspect_mlx_dir(path, repo_id=None):
         "bits": bits,
         "is_vlm": is_vlm,
         "has_tokenizer": has_tok,
-        "shards": len(shards),
+        "shards": len(all_shards),
         "size_bytes": total_bytes,
         "size_mb": round(total_bytes / (1024 * 1024), 1),
         "engines": ["mlx", "mlx-cluster"],
     }
+
+
+def resolve_hf_cache_path(repo_id):
+    """Return the local HF hub snapshot directory for repo_id if completely cached with weights, else None."""
+    r = str(repo_id or "").strip().strip("/")
+    if "/" not in r or r.startswith("/"):
+        return None
+    hub = hf_cache_dir()
+    repo_dir = os.path.join(hub, "models--" + r.replace("/", "--"))
+    snaps_dir = os.path.join(repo_dir, "snapshots")
+    if not os.path.isdir(snaps_dir):
+        return None
+    cands = []
+    ref_main = os.path.join(repo_dir, "refs", "main")
+    if os.path.isfile(ref_main):
+        try:
+            rev = open(ref_main, "r", encoding="utf-8").read().strip()
+            if rev:
+                cands.append(os.path.join(snaps_dir, rev))
+        except OSError:
+            pass
+    try:
+        entries = [os.path.join(snaps_dir, fn) for fn in os.listdir(snaps_dir)]
+        entries = [p for p in entries if os.path.isdir(p)]
+        entries.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+        for p in entries:
+            if p not in cands:
+                cands.append(p)
+    except OSError:
+        pass
+    for snap in cands:
+        if inspect_mlx_dir(snap, repo_id=r) is not None:
+            return snap
+    return None
+
+
+def scan_hf_cache():
+    """Auto-discover complete MLX models cached in ~/.cache/huggingface/hub."""
+    hub = hf_cache_dir()
+    if not os.path.isdir(hub):
+        return []
+    out = []
+    try:
+        names = sorted(os.listdir(hub))
+    except OSError:
+        return []
+    for entry in names:
+        if not entry.startswith("models--"):
+            continue
+        parts = entry[len("models--"):].split("--", 1)
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            continue
+        repo_id = f"{parts[0]}/{parts[1]}"
+        snap = resolve_hf_cache_path(repo_id)
+        if not snap:
+            continue
+        info = inspect_mlx_dir(snap, repo_id=repo_id)
+        if not info:
+            continue
+        # Skip non-MLX CUDA-only repos (e.g. Mistral consolidated safetensors with no MLX quant)
+        try:
+            fs = set(os.listdir(snap))
+        except OSError:
+            fs = set()
+        if "consolidated.safetensors.index.json" in fs and info.get("bits") is None and "mlx" not in repo_id.lower():
+            continue
+        info["source"] = "hf_cache"
+        info["hf_cache_dir"] = hub
+        out.append(info)
+    return out
 
 
 def _probe_size(repo, rel_path, token=None, fallback=0):

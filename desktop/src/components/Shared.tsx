@@ -17,7 +17,7 @@ import {
   RADIUS,
   TABULAR,
 } from "../theme";
-import { Btn, Dot, IconBtn } from "./Ui";
+import { Badge, Btn, Dot, IconBtn } from "./Ui";
 
 export interface ToastMsg {
   text: string;
@@ -302,16 +302,42 @@ export function DeploymentRow(props: {
     if (props.dep.blocked?.reason) return props.dep.blocked!.reason;
     return "Stopped";
   };
+  const isMlx = () => props.dep.engine === "mlx" || props.dep.engine === "mlx-cluster";
+  const isCluster = () => props.dep.engine === "mlx-cluster";
   const placementText = () => {
+    if (isCluster() && st().cluster) {
+      const cl = st().cluster!;
+      const parts = [
+        cl.world_size ? `${cl.world_size} Macs` : "",
+        cl.mode || props.dep.parallelism || "",
+        cl.pooled_ram_gb ? `${fmtNum(cl.pooled_ram_gb, 1)} GB pooled` : "",
+      ].filter(Boolean);
+      if (parts.length > 0) return parts.join(" · ");
+    }
     const pl = st().placement;
-    if (!pl || !pl.gpus || pl.gpus.length === 0) {
+    const activeGpus = (pl?.gpus ?? []).filter((g) => g.mb > 0);
+    if (activeGpus.length === 0) {
+      if (st().mlx_active_mb && st().mlx_active_mb! > 0) {
+        return `${fmtGbNum(st().mlx_active_mb!)} GB unified`;
+      }
       return st().state === "starting" ? `Loading · ${fmtDuration(st().uptime_s ?? 0)}` : "—";
     }
-    return pl.gpus
-      .filter((g) => g.mb > 0)
-      .map((g) => `${gpuLabel(g.index)} ${fmtGbNum(g.mb)}`)
-      .join(" · ") + " GB";
+    return (
+      activeGpus
+        .map((g) => {
+          const gpu = props.ov?.gpus?.find((x) => x.index === g.index);
+          return `${gpuLabel(g.index)} ${fmtGbNum(g.mb)} GB${gpu?.unified ? " wired" : ""}`;
+        })
+        .join(" · ")
+    );
   };
+  const modeBadgeLabel = () => {
+    const m = st().mode;
+    if (!m || !isMlx()) return "";
+    return m === "spec" ? "Draft" : m === "ngram" ? "N-gram" : m === "auto" ? "Auto" : m === "plain" ? "Plain" : m;
+  };
+  const tppVal = () => st().drafting?.tokens_per_pass ?? null;
+  const batchActive = () => st().batching?.active ?? 0;
 
   return (
     <View
@@ -334,7 +360,7 @@ export function DeploymentRow(props: {
         onPress={() => props.onOpen(props.dep.name)}
         style={{ flex: props.compact ? 1.25 : 1.5, minWidth: 150, gap: 2, alignItems: "flex-start" }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, width: "100%" }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, width: "100%", flexWrap: "wrap" }}>
           <Dot kind={s().dot} size={6} />
           <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, letterSpacing: -0.1, color: P().fg, numberOfLines: 1 }}>
             {props.dep.name}
@@ -343,6 +369,27 @@ export function DeploymentRow(props: {
             <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"], fontVariant: TABULAR }}>
               {`Up ${fmtDuration(st().uptime_s)}`}
             </Text>
+          </If>
+          <If when={s().running && Boolean(modeBadgeLabel())}>
+            <Badge label={modeBadgeLabel()} tone={st().mode === "plain" ? "plain" : "accent"} />
+          </If>
+          <If when={s().running && isMlx() && (batchActive() > 1 || Boolean(st().engine_features?.continuous_batching))}>
+            <Badge
+              label={batchActive() > 1 ? `Batch ${batchActive()}` : "Batching"}
+              tone={batchActive() > 1 ? "accent" : "plain"}
+            />
+          </If>
+          <If when={s().running && isMlx() && tppVal() != null && tppVal()! > 1.05}>
+            <Badge label={`${fmtNum(tppVal(), 2)} tok/pass`} tone="plain" mono={true} />
+          </If>
+          <If when={isCluster() && Boolean(props.dep.parallelism || st().cluster?.mode)}>
+            <Badge label={(st().cluster?.mode || props.dep.parallelism || "PP").toUpperCase()} tone="plain" />
+          </If>
+          <If when={isCluster() && Boolean(st().cluster?.world_size)}>
+            <Badge label={`${st().cluster!.world_size} Macs`} tone="plain" />
+          </If>
+          <If when={isCluster() && (props.dep.memory_mode === "ssd_spill" || st().cluster?.memory_mode === "ssd_spill")}>
+            <Badge label="SSD Spill" tone="warn" />
           </If>
         </View>
         <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], numberOfLines: 1 }}>
@@ -373,25 +420,7 @@ export function DeploymentRow(props: {
             when={props.compact}
             else={
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
-                <Each of={(st().placement?.gpus ?? []).filter((g) => g.mb > 0)} key={(g) => String(g.index)}>
-                  {(g) => (
-                    <View
-                      style={{
-                        paddingHorizontal: 7,
-                        paddingVertical: 2,
-                        borderRadius: RADIUS.sm,
-                        backgroundColor: P()["surface-2"],
-                        borderWidth: 1,
-                        borderColor: P().line,
-                      }}
-                    >
-                      <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
-                        {`${gpuLabel(g().index)} ${fmtGbNum(g().mb)} GB`}
-                      </Text>
-                    </View>
-                  )}
-                </Each>
-                <If when={Boolean(st().placement?.ram_mb)}>
+                <If when={isCluster() && Boolean(st().cluster)}>
                   <View
                     style={{
                       paddingHorizontal: 7,
@@ -403,9 +432,64 @@ export function DeploymentRow(props: {
                     }}
                   >
                     <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
-                      {`RAM ${fmtGbNum(st().placement?.ram_mb ?? 0)} GB`}
+                      {placementText()}
                     </Text>
                   </View>
+                </If>
+                <If when={!isCluster() || !st().cluster}>
+                  <Each of={(st().placement?.gpus ?? []).filter((g) => g.mb > 0)} key={(g) => String(g.index)}>
+                    {(g) => {
+                      const gpu = () => props.ov?.gpus?.find((x) => x.index === g().index);
+                      return (
+                        <View
+                          style={{
+                            paddingHorizontal: 7,
+                            paddingVertical: 2,
+                            borderRadius: RADIUS.sm,
+                            backgroundColor: P()["surface-2"],
+                            borderWidth: 1,
+                            borderColor: P().line,
+                          }}
+                        >
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                            {`${gpuLabel(g().index)} ${fmtGbNum(g().mb)} GB${gpu()?.unified ? " wired" : ""}`}
+                          </Text>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                  <If when={(st().placement?.gpus ?? []).filter((g) => g.mb > 0).length === 0 && Boolean(st().mlx_active_mb)}>
+                    <View
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: RADIUS.sm,
+                        backgroundColor: P()["surface-2"],
+                        borderWidth: 1,
+                        borderColor: P().line,
+                      }}
+                    >
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                        {`${fmtGbNum(st().mlx_active_mb!)} GB unified`}
+                      </Text>
+                    </View>
+                  </If>
+                  <If when={Boolean(st().placement?.ram_mb)}>
+                    <View
+                      style={{
+                        paddingHorizontal: 7,
+                        paddingVertical: 2,
+                        borderRadius: RADIUS.sm,
+                        backgroundColor: P()["surface-2"],
+                        borderWidth: 1,
+                        borderColor: P().line,
+                      }}
+                    >
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                        {`RAM ${fmtGbNum(st().placement?.ram_mb ?? 0)} GB`}
+                      </Text>
+                    </View>
+                  </If>
                 </If>
               </View>
             }

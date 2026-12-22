@@ -70,6 +70,7 @@ LIVE_KEYS = [
 CLUSTER_MODES = {
     "auto": {"label": "Auto (best speculative)"},
     "draft": {"label": "Draft model (TP)"},
+    "ngram": {"label": "Prompt lookup (n-gram)"},
     "dflash2": {"label": "DFlash-2"},
     "mtp": {"label": "MTP head"},
     "off": {"label": "Plain decoding"},
@@ -1219,19 +1220,42 @@ class ClusterMLXEngine:
 
     def stats_dict(self):
         with self.state_lock:
+            has_draft = self.draft_model is not None or self.dflash_runner is not None or self.mtp_runner is not None
             return {
                 "model": MODEL_ID,
                 "backend": "mlx-cluster",
+                "mode": self.mode,
+                "modes": {k: m["label"] for k, m in CLUSTER_MODES.items()},
+                "can_switch": True,
+                "mlx_model": self.model_ref,
+                "mlx_draft_model": self.draft_ref,
+                "mlx_active_mb": round(_mx_active_bytes() / (1024 * 1024), 1),
                 "requests": list(self.history),
+                "last": dict(self.history[-1]) if self.history else None,
                 "totals": dict(self.totals),
                 "active": dict(self.active) if self.active else None,
                 "ctx": self.ctx,
                 "uptime_s": round(time.time() - self.started, 1),
                 "loaded_s": round(self.loaded_s, 2),
+                "engine_features": {
+                    "mlx": True,
+                    "distributed": self.world_size > 1,
+                    "cluster": True,
+                    "vision": self.is_vlm,
+                    "draft_model": has_draft,
+                    "ngram_lookup": True,
+                    "responses_api": True,
+                    "kv_cache": True,
+                    "ssd_kv_park": self.kv_park_ssd,
+                    "multi_session": True,
+                },
                 "cluster": {
                     "mode": self.cluster_mode,
                     "backend": self.dist_backend,
+                    "transport": self.plan.get("transport") or ("local" if self.world_size == 1 else self.dist_backend),
                     "world_size": self.world_size,
+                    "split": self.plan.get("split"),
+                    "memory_mode": self.memory_mode,
                     "degraded": self.degraded,
                     "kv_park": self.kv_parker.stats(),
                 },

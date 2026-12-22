@@ -6,10 +6,29 @@ import { depHref, href } from "../router.js";
 import { frame, serverDownBanner } from "./shared.js";
 import { sessionRows } from "./deployment.js";
 
+function isUnifiedHw() {
+  const gs = (state.overview && state.overview.gpus) || [];
+  return !!(gs[0] && gs[0].unified);
+}
+
+function whereLabel(where, unified) {
+  if (where === "ssd") return "Parked on SSD";
+  if (where === "gpu") return unified ? "Active in memory" : "On GPU";
+  return "Parked in RAM";
+}
+
+function whereShort(where, unified) {
+  if (where === "ssd") return "on SSD";
+  if (where === "gpu") return unified ? "active" : "on GPU";
+  return "in RAM";
+}
+
 function sessionBadge(s) {
+  const unified = isUnifiedHw();
   if (s.state === "generating") return `<span class="badge accent"><span class="dot live"></span>Generating</span>`;
-  if (s.where === "gpu") return `<span class="badge plain"><span class="dot ok"></span>On GPU</span>`;
-  return `<span class="badge plain">Parked</span>`;
+  if (s.where === "gpu") return `<span class="badge plain"><span class="dot ok"></span>${unified ? "Active" : "On GPU"}</span>`;
+  if (s.where === "ssd") return `<span class="badge warn">Parked on SSD</span>`;
+  return `<span class="badge plain">Parked in RAM</span>`;
 }
 
 export function mount(root, r) {
@@ -24,7 +43,7 @@ export function mount(root, r) {
       <div class="input-group" style="width:220px;height:30px">${icon("search", "sm faint")}<input id="sQ" placeholder="Filter conversations" aria-label="Filter conversations"></div>
       <button class="btn secondary" id="sEvict" title="Evict all parked sessions from host RAM">Evict idle</button>`,
     body: `<div class="page-head"><div>
-        <p>Every conversation keeps its own KV cache, so coming back to one doesn't re-read the prompt. Each deployment runs one session on the GPU at a time. The others wait in memory and swap in within milliseconds.</p>
+        <p id="sDesc">Every conversation keeps its own KV cache, so coming back to one doesn't re-read the prompt. Active sessions run in memory (including concurrent continuous-batching slots on MLX), while idle ones stay parked in RAM or on NVMe SSD.</p>
       </div></div>
       <div id="sBanner"></div>
       <div class="panel metrics" id="sMetrics"></div>
@@ -116,12 +135,18 @@ export function mount(root, r) {
     const barSegs = budgetBytes > 0
       ? Object.entries(byDep).map(([dep, b]) => `<i style="width:${Math.min(100, (100 * b) / budgetBytes).toFixed(2)}%;background:${depColor(dep, names)}" title="${esc(dep)} · ${bytes(b)}"></i>`).join("")
       : "";
+    const unified = isUnifiedHw();
     const onGpu = list.filter((s) => s.where === "gpu").length;
+    const onSsd = list.filter((s) => s.where === "ssd").length;
+    const inRam = Math.max(0, list.length - onGpu - onSsd);
     const totals = (state.overview && state.overview.totals) || {};
     const pTok = totals.prompt_tokens || 0, reused = totals.reused_tokens || 0;
     const hitPct = pTok > 0 ? Math.round((100 * reused) / pTok) : null;
     const totalReq = list.reduce((a, s) => a + (s.requests || 0), 0) || totals.requests || 0;
     const totalTokens = list.reduce((a, s) => a + (s.n_tokens || 0), 0);
+    const parkedParts = [];
+    if (inRam > 0) parkedParts.push(`${fmt(inRam)} in RAM`);
+    if (onSsd > 0) parkedParts.push(`${fmt(onSsd)} on SSD`);
 
     patchHtml(el, `
       <div class="metric">
@@ -130,9 +155,9 @@ export function mount(root, r) {
         ${budgetBytes > 0 ? `<div class="bar" style="margin-top:8px">${barSegs}</div>` : `<div class="foot">${list.length} conversation${list.length === 1 ? "" : "s"}</div>`}
       </div>
       <div class="metric">
-        <div class="lbl">On GPU</div>
+        <div class="lbl">${unified ? "Active in memory" : "On GPU"}</div>
         <div class="val num">${fmt(onGpu)}</div>
-        <div class="foot">${list.length - onGpu > 0 ? `${fmt(list.length - onGpu)} parked in RAM` : "One per serving deployment"}</div>
+        <div class="foot">${parkedParts.length ? `Parked: ${parkedParts.join(" · ")}` : (unified ? "Resident in unified memory" : "One per serving deployment")}</div>
       </div>
       <div class="metric">
         <div class="lbl">Prompt cache hits</div>
@@ -196,9 +221,11 @@ export function mount(root, r) {
       return;
     }
     drawer.classList.add("on");
+    const unified = isUnifiedHw();
     const totalUsed = Math.max(1, (data && data.budget_gb ? data.budget_gb * 1024 ** 3 : data && data.used_bytes ? data.used_bytes : s.kv_bytes || 1));
     const sharePct = Math.min(100, (100 * (s.kv_bytes || 0)) / totalUsed);
-    const barCls = s.where === "gpu" ? "a" : "b";
+    const barCls = s.where === "gpu" ? "a" : s.where === "ssd" ? "o" : "b";
+    const barColor = s.where === "gpu" ? "var(--accent)" : s.where === "ssd" ? "var(--warn)" : "var(--chart-2)";
     const html = `
       <div class="dh">
         <span class="mono" style="font-size:12.5px;color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.id)}</span>
@@ -214,7 +241,7 @@ export function mount(root, r) {
       <div class="sec">
         <div class="stat-grid">
           <div><div class="l">Context</div><div class="v num">${fmt(s.n_tokens || 0)}${s.ctx ? `<small>/ ${fmt(s.ctx)}</small>` : ""}</div></div>
-          <div><div class="l">KV cache</div><div class="v num">${bytes(s.kv_bytes)}<small>${s.where === "gpu" ? "on GPU" : "in RAM"}</small></div></div>
+          <div><div class="l">KV cache</div><div class="v num">${bytes(s.kv_bytes)}<small>${esc(whereShort(s.where, unified))}</small></div></div>
           <div><div class="l">Decode</div><div class="v num">${s.decode_tps ? `${fmt(s.decode_tps, 1)}<small>tok/s</small>` : "–"}</div></div>
           <div><div class="l">Prefill</div><div class="v num">${s.prefill_tps ? `${fmt(s.prefill_tps, 0)}<small>tok/s</small>` : "–"}</div></div>
           <div><div class="l">Requests</div><div class="v num">${fmt(s.requests || 0)}</div></div>
@@ -223,8 +250,8 @@ export function mount(root, r) {
       </div>
       <div class="sec">
         <h4>Memory</h4>
-        <div class="bar" style="height:6px;border-radius:3px;gap:2px;margin:0"><i class="${barCls}" style="width:${Math.max(sharePct, s.kv_bytes ? 2 : 0).toFixed(2)}%;border-radius:2px"></i></div>
-        <div class="legend"><span><i style="background:${s.where === "gpu" ? "var(--accent)" : "var(--chart-2)"}"></i>${s.where === "gpu" ? "Resident on GPU" : "Parked in RAM"} · ${bytes(s.kv_bytes)}</span>${data && data.budget_gb ? `<span>${fmt(sharePct, sharePct < 1 ? 1 : 0)}% of ${fmt(data.budget_gb, data.budget_gb % 1 ? 1 : 0)} GB budget</span>` : ""}</div>
+        <div class="bar" style="height:6px;border-radius:3px;gap:2px;margin:0"><i class="${barCls}" style="width:${Math.max(sharePct, s.kv_bytes ? 2 : 0).toFixed(2)}%;border-radius:2px${s.where === "ssd" ? ";background:var(--warn)" : ""}"></i></div>
+        <div class="legend"><span><i style="background:${barColor}"></i>${esc(whereLabel(s.where, unified))} · ${bytes(s.kv_bytes)}</span>${data && data.budget_gb ? `<span>${fmt(sharePct, sharePct < 1 ? 1 : 0)}% of ${fmt(data.budget_gb, data.budget_gb % 1 ? 1 : 0)} GB budget</span>` : ""}</div>
       </div>
       <div class="sec" style="display:flex;gap:8px">
         <a class="btn primary" href="${href("playground", s.deployment)}">${icon("chat")}Open in playground</a>

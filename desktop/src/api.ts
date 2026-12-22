@@ -24,6 +24,7 @@ export interface GpuInfo {
   temp_c?: number | null;
   unified?: boolean;
   system_ram_mb?: number;
+  wired_limit_mb?: number;
   others?: string[];
   allocations?: GpuAllocation[];
 }
@@ -44,6 +45,57 @@ export interface DeploymentPlacement {
   ram_mb?: number;
 }
 
+export interface EngineFeatures {
+  mlx?: boolean;
+  vision?: boolean;
+  draft_model?: boolean;
+  ngram_lookup?: boolean;
+  dual_cache_spec?: boolean;
+  continuous_batching?: boolean;
+  distributed?: boolean;
+  cluster?: boolean;
+  ssd_kv_park?: boolean;
+  multi_session?: boolean;
+}
+
+export interface BatchingStats {
+  active?: number;
+  batches?: number;
+  peak_batch_size?: number;
+  last_batch_size?: number;
+}
+
+export interface DraftingStats {
+  mode?: string;
+  proposed?: number;
+  accepted?: number;
+  passes?: number;
+  accept_rate?: number | null;
+  drafts_kept?: number | null;
+  tokens_per_pass?: number | null;
+  ngram_hits?: number;
+  ngram_accepted?: number;
+  draft_accepted?: number;
+  rollbacks?: number;
+  replays?: number;
+  zero_replay_commits?: number;
+}
+
+export interface DeploymentClusterStatus {
+  mode?: string;
+  backend?: string;
+  transport?: string;
+  world_size?: number;
+  split?: string;
+  memory_mode?: ClusterMemoryMode | string;
+  fast_synch?: boolean;
+  degraded?: boolean;
+  pooled_ram_gb?: number;
+  pooled_ssd_gb?: number;
+  ranks?: ClusterShardNode[];
+  kv_park?: Record<string, any> | null;
+}
+
 export interface DeploymentStatus {
   state: "stopped" | "starting" | "ready" | "stopping" | "error";
   activity: "idle" | "generating" | "prefill" | null;
@@ -62,6 +114,20 @@ export interface DeploymentStatus {
   error: string | null;
   port: number | null;
   placement: DeploymentPlacement | null;
+  mode?: string | null;
+  modes?: Record<string, string>;
+  can_switch?: boolean;
+  spec?: boolean;
+  drafts?: number | null;
+  mtp?: boolean;
+  mlx_active_mb?: number | null;
+  mlx_draft_model?: string | null;
+  engine_features?: EngineFeatures | null;
+  batching?: BatchingStats | null;
+  drafting?: DraftingStats | null;
+  last_mode?: string | null;
+  last_batch_size?: number | null;
+  cluster?: DeploymentClusterStatus | null;
 }
 
 export interface BlockedInfo {
@@ -81,6 +147,9 @@ export interface DeploymentSummary {
   preset: string | null;
   settings: Record<string, any>;
   gpus: string | number[];
+  cluster_nodes?: string[] | "auto";
+  parallelism?: string;
+  memory_mode?: ClusterMemoryMode | string;
   autostart: boolean;
   created?: number | string | null;
   installed: boolean;
@@ -89,11 +158,16 @@ export interface DeploymentSummary {
 }
 
 export interface OverviewClusterSummary {
+  enabled?: boolean;
+  running?: boolean;
+  control_port?: number;
   node_count: number;
   online_count: number;
-  total_ram_gb: number;
+  online_nodes?: number;
+  total_ram_gb?: number;
   pooled_wired_gb: number;
   rdma_ready: boolean;
+  warning_count?: number;
 }
 
 export interface ClusterHardware {
@@ -132,13 +206,24 @@ export interface ClusterNode {
   role: "primary" | "secondary" | string;
   host: string;
   port: number;
+  tb_ip?: string | null;
+  lan_ip?: string | null;
+  fallback_host?: string | null;
+  online?: boolean;
   cert_fp?: string;
   status: "online" | "offline" | "pairing" | string;
+  latency_ms?: number | null;
+  error?: string | null;
   ram_pct?: number;
   ssd_pct?: number;
   cpu_threads?: number;
   hardware?: ClusterHardware;
   version?: {
+    cluster_rev?: string;
+    mlx_version?: string;
+    mlx_lm_version?: string;
+  };
+  versions?: {
     cluster_rev?: string;
     mlx_version?: string;
     mlx_lm_version?: string;
@@ -453,6 +538,7 @@ export interface LibraryVariant {
     fits: boolean;
     level: "ok" | "tight" | "bad";
     reason: string;
+    platform_incompatible?: boolean;
     need: FitResp["need"];
   };
   download: DownloadJob | null;
@@ -487,14 +573,30 @@ export interface LibraryFamily {
   id: string;
   label: string;
   publisher: string;
+  platform?: string;
   models: LibraryModel[];
+}
+
+export interface MlxModelFit {
+  fits: boolean;
+  level: "ok" | "tight" | "bad";
+  est_gb?: number;
+  reason: string;
 }
 
 export interface MlxModelInfo {
   id: string;
   key: string;
   repo_id: string;
+  label?: string;
   name: string;
+  family?: string;
+  publisher?: string;
+  license?: string;
+  params?: string;
+  modalities?: string[];
+  context_max?: number | null;
+  description?: string;
   path: string;
   model_type?: string;
   bits?: number | null;
@@ -504,6 +606,14 @@ export interface MlxModelInfo {
   shards?: number;
   size_bytes: number;
   size_mb?: number;
+  role?: "chat" | "draft" | string;
+  draft_model?: string | null;
+  draft_for?: string[] | string | null;
+  recommended_engine?: "mlx" | "mlx-cluster" | string;
+  curated?: boolean;
+  source?: "models_dir" | "hf_cache" | "download" | "catalog" | string;
+  fit?: MlxModelFit | null;
+  fit_cluster?: MlxModelFit | null;
   engines: string[];
   used_by?: string[];
   download?: DownloadJob | null;
@@ -518,6 +628,9 @@ export interface ModelsLibraryResp {
     ram: RamInfo | null;
     models_dir: string;
     models_dir_free_mb: number | null;
+    hf_cache_dir?: string | null;
+    hf_cache_free_mb?: number | null;
+    cluster?: OverviewClusterSummary | null;
   };
   engines: Record<string, EngineMeta>;
 }
@@ -527,7 +640,7 @@ export interface SessionInfo {
   deployment: string;
   preview?: string;
   state?: "generating" | "idle" | string;
-  where?: "gpu" | "ram" | string;
+  where?: "gpu" | "ram" | "ssd" | string;
   n_tokens?: number;
   ctx?: number;
   kv_bytes?: number;
@@ -592,9 +705,11 @@ export interface SettingDef {
 }
 
 export interface SchemaResp {
+  platform?: string;
   groups: [string, string][];
   settings: SettingDef[];
   modes: Record<string, { drafts: number; p_draft: number; p_verify: number; label: string; help: string }>;
+  engine_modes?: Record<string, Record<string, { label: string; help?: string }>>;
   presets: Record<string, { label: string; desc: string; values: Record<string, any>; engines?: string[] }>;
   config_path: string;
   engine_groups?: Record<string, string[]>;
@@ -612,6 +727,11 @@ export interface StatsSample {
 export interface StatsResp {
   engine: {
     model?: string;
+    mode?: string;
+    mlx_active_mb?: number | null;
+    engine_features?: EngineFeatures | null;
+    batching?: BatchingStats | null;
+    cluster?: DeploymentClusterStatus | null;
     requests?: any[];
     totals?: {
       requests: number;
@@ -627,20 +747,9 @@ export interface StatsResp {
       tok_s?: number | null;
       rates?: number[];
       pass_hist?: Record<string, number>;
-      drafting?: {
-        proposed?: number;
-        accepted?: number;
-        passes?: number;
-        accept_rate?: number | null;
-        drafts_kept?: number | null;
-        tokens_per_pass?: number | null;
-      } | null;
+      drafting?: DraftingStats | null;
     } | null;
-    drafting?: {
-      drafts_kept?: number | null;
-      tokens_per_pass?: number | null;
-      passes?: number;
-    } | null;
+    drafting?: DraftingStats | null;
   } | null;
   samples: StatsSample[];
   gpu_names?: string[];
@@ -701,6 +810,7 @@ export interface ChatChunkMeta {
   spans: SpanToken[];
   nTokens?: number;
   model?: string;
+  sessionId?: string;
   timings?: Record<string, any>;
   usage?: Record<string, any>;
   origins?: { m: number; d: number; p: number };
@@ -1016,6 +1126,7 @@ export class ApiClient {
     onChunk: (c: ChatChunkMeta) => void,
     signal?: AbortSignal,
     sessionId?: string,
+    onSessionId?: (id: string) => void,
   ): Promise<void> {
     const extra: Record<string, string> = {};
     if (sessionId) extra["X-Session-Id"] = sessionId;
@@ -1034,6 +1145,10 @@ export class ApiClient {
         // non-JSON
       }
       throw new ApiError(errMsg(parsed, resp.status, errTxt), resp.status, parsed ?? {});
+    }
+    const respSessionId = resp.headers?.get?.("X-Session-Id") || resp.headers?.get?.("x-session-id") || "";
+    if (respSessionId && onSessionId) {
+      onSessionId(respSessionId);
     }
     const reader = resp.body?.getReader();
     if (!reader) {

@@ -796,12 +796,31 @@ class MLXEngine:
             return {
                 "model": MODEL_ID,
                 "backend": "mlx",
+                "mode": self.mode,
+                "modes": {k: m["label"] for k, m in MLX_MODES.items() if k != "off"},
+                "can_switch": self.text_model is not None,
+                "mlx_model": self.model_ref,
+                "mlx_draft_model": self.draft_ref,
+                "mlx_active_mb": round(_mx_active_bytes() / (1024 * 1024), 1),
                 "requests": list(self.history),
+                "last": dict(self.history[-1]) if self.history else None,
                 "totals": dict(self.totals),
                 "active": dict(self.active) if self.active else None,
                 "ctx": self.ctx,
                 "uptime_s": round(time.time() - self.started, 1),
                 "loaded_s": round(self.loaded_s, 2),
+                "engine_features": {
+                    "mlx": True,
+                    "vision": self.is_vlm,
+                    "draft_model": self.draft_model is not None,
+                    "ngram_lookup": self.text_model is not None,
+                    "dual_cache_spec": self.text_model is not None,
+                    "continuous_batching": self.batch_runner is not None and self.continuous_batching,
+                    "responses_api": True,
+                    "kv_cache": True,
+                    "multi_session": True,
+                },
+                "batching": self.batch_runner.stats_dict() if self.batch_runner is not None else None,
             }
 
     def generate_stream(self, msgs, prompt_str, tail_ids, images, sess, max_tokens, temp, top_p, top_k, min_p, repeat_penalty):

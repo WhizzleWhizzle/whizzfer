@@ -75,6 +75,7 @@ export function mount(root) {
     topCls: "with-sub",
     top: `<div class="top-title"><h1>Overview</h1><div class="top-sub num" id="ovSub">Connecting to the Whizzfer server…</div></div>`,
     body: `<div id="ovBanner"></div>
+      <div id="ovCluster"></div>
       <div class="panel" id="ovLive"></div>
       <div class="ov-grid">
         <div class="panel">
@@ -136,15 +137,46 @@ export function mount(root) {
     const scopeDeps = scope ? deps.filter((d) => d.name === scope) : deps;
 
     // 1-line status subtitle under Overview title
-    const gpuFreeMb = (ov.gpus || []).reduce((a, g) => a + Math.max(0, (g.mem_total_mb || 0) - (g.mem_used_mb || 0)), 0);
+    const gpus = ov.gpus || [];
+    const isUnified = !!(gpus[0] && gpus[0].unified);
+    const gpuFreeMb = gpus.reduce((a, g) => a + Math.max(0, (g.mem_total_mb || 0) - (g.mem_used_mb || 0)), 0);
     const subParts = [
       `${deps.length} deployment${deps.length === 1 ? "" : "s"}`,
       names.length > 0 ? `${names.length} serving` : "None running",
     ];
-    if ((ov.gpus || []).length > 0) subParts.push(`${gb(gpuFreeMb)} GB GPU memory free`);
+    if (gpus.length > 0) subParts.push(`${gb(gpuFreeMb)} GB ${isUnified ? "wired budget" : "GPU memory"} free`);
     const totalReqs = (ov.totals && ov.totals.requests) || 0;
     if (totalReqs > 0) subParts.push(`${fmt(totalReqs)} request${totalReqs === 1 ? "" : "s"} since start`);
     $("#ovSub", root).textContent = subParts.join("  ·  ");
+
+    // Compact Whizzfer Cluster summary strip when cluster has >= 1 node
+    const cl = ov.cluster;
+    const clEl = $("#ovCluster", root);
+    if (cl && cl.node_count >= 1) {
+      const onlineCount = cl.online_count != null ? cl.online_count : (cl.online_nodes != null ? cl.online_nodes : 0);
+      const pooledGb = Number(cl.pooled_wired_gb || 0);
+      const fabricBadge = cl.rdma_ready
+        ? `<span class="badge accent">TB5 RDMA</span>`
+        : `<span class="badge plain">Thunderbolt IP / TCP</span>`;
+      const warnBadge = cl.warning_count > 0
+        ? `<span class="badge warn">${fmt(cl.warning_count)} warning${cl.warning_count === 1 ? "" : "s"}</span>`
+        : "";
+      patchHtml(clEl, `<div class="panel ov-cluster">
+        <div class="oc-main">
+          <span class="dot ${onlineCount > 0 ? "ok" : "warn"} flat"></span>
+          <span style="font-weight:600;font-size:13px">Whizzfer Cluster</span>
+          ${fabricBadge}${warnBadge}
+        </div>
+        <div class="oc-meta num">
+          <span><b style="color:var(--fg)">${fmt(onlineCount)} / ${fmt(cl.node_count)}</b> Macs online</span>
+          ${pooledGb > 0 ? `<span class="faint">·</span><span><b style="color:var(--fg)">${fmt(pooledGb, 1)} GB</b> pooled wired RAM</span>` : ""}
+        </div>
+        <span style="flex:1"></span>
+        <a class="btn secondary sm" href="#/cluster">Manage Cluster ›</a>
+      </div>`);
+    } else {
+      patchHtml(clEl, "");
+    }
 
     // Live hero panel
     const scopeStates = scopeDeps.map((d) => depState(d));
@@ -184,10 +216,17 @@ export function mount(root) {
     const ss = sess && sess.sessions ? sess.sessions : null;
     const kvBytes = ss ? ss.reduce((a, s) => a + (s.kv_bytes || 0), 0) : null;
     const onGpu = ss ? ss.filter((s) => s.where === "gpu").length : 0;
+    const onSsd = ss ? ss.filter((s) => s.where === "ssd").length : 0;
+    const inRam = ss ? Math.max(0, ss.length - onGpu - onSsd) : 0;
     const totalSess = (ov.totals && ov.totals.sessions != null) ? ov.totals.sessions : (ss ? ss.length : 0);
     const scopeSess = scope ? ((scopeDeps[0] && scopeDeps[0].status && scopeDeps[0].status.sessions) || 0) : totalSess;
     const scopeReqs = scope ? ((scopeDeps[0] && scopeDeps[0].status && scopeDeps[0].status.requests) || 0) : totalReqs;
     const scopeTokOut = scope ? ((scopeDeps[0] && scopeDeps[0].status && scopeDeps[0].status.completion_tokens) || 0) : ((ov.totals && ov.totals.completion_tokens) || 0);
+    const sessFoot = scope
+      ? "Cached conversations"
+      : (ss
+        ? `${onGpu} ${isUnified ? "active" : "on GPU"} · ${inRam} in RAM${onSsd ? ` · ${onSsd} on SSD` : ""}`
+        : "Cached conversations");
 
     const scopeSeg = deps.length > 1
       ? seg([{ value: "__all", label: "All" }, ...deps.map((d) => ({ value: d.name, label: d.name }))], scope || "__all", { attr: "data-scope" })
@@ -244,7 +283,7 @@ export function mount(root) {
         <div class="live-cell">
           <div class="lbl">Sessions</div>
           <div class="big"><span class="n num${scopeSess === 0 ? " nil" : ""}">${fmt(scopeSess)}</span>${!scope && kvBytes ? `<span class="u num">${bytes(kvBytes)} cached</span>` : ""}</div>
-          <div class="foot">${scope ? "Cached conversations" : (ss ? `${onGpu} on GPU · ${Math.max(0, ss.length - onGpu)} in RAM` : "Cached conversations")}</div>
+          <div class="foot">${esc(sessFoot)}</div>
         </div>
         <div class="live-cell">
           <div class="lbl">Requests</div>

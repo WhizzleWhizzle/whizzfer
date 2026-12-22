@@ -1,16 +1,18 @@
-// Models library: catalog grouped by family -> model -> variants + add-ons, fit checks, downloads, add from folder.
+// Models library: Apple Silicon MLX catalog & local repos + CUDA catalog grouped by family -> model -> variants,
+// fit checks (local & cluster), downloads, and add from folder.
 import { get, post, del, enc } from "../api.js";
 import { state } from "../store.js";
-import { esc, gb, bytes, duration, icon, seg, switchEl, setSwitch, modal, patchHtml, emptyState, errorState, loadingState, toast, $ } from "../components.js";
+import { esc, fmt, gb, bytes, duration, icon, seg, switchEl, setSwitch, modal, patchHtml, emptyState, errorState, loadingState, toast, $ } from "../components.js";
 import { depHref, href } from "../router.js";
 import { frame, serverDownBanner } from "./shared.js";
 
-function fitHtml(fit) {
+function fitHtml(fit, prefix = "") {
   if (!fit) return `<span class="faint">–</span>`;
   const lvl = fit.level || (fit.fits ? "ok" : "bad");
   const cls = lvl === "ok" ? "" : lvl;
   const dot = lvl === "ok" ? "ok" : lvl === "tight" ? "warn" : "err";
-  return `<span class="fit ${cls}"><span class="dot ${dot} flat"></span>${esc(fit.reason || (lvl === "ok" ? "Fits" : lvl === "tight" ? "Tight fit" : "Too large"))}</span>`;
+  const txt = fit.reason || (lvl === "ok" ? "Fits" : lvl === "tight" ? "Tight fit" : "Too large");
+  return `<span class="fit ${cls}"><span class="dot ${dot} flat"></span>${prefix ? `<span class="faint">${esc(prefix)}</span> ` : ""}${esc(txt)}</span>`;
 }
 
 function dlProgressHtml(dl) {
@@ -34,11 +36,11 @@ function isDownloading(dl) {
   return !!(st && !["done", "complete", "completed", "error", "failed", "cancelled"].includes(st));
 }
 
-function fmtAddonMem(mem) {
+function fmtAddonMem(mem, isUnified) {
   if (!mem) return "Optional";
   if (typeof mem === "string") return mem;
   const mb = (mem.main_fixed_mb || 0) + (mem.second_fixed_mb || 0);
-  if (mb > 0) return `Optional · ~${gb(mb)} GB VRAM`;
+  if (mb > 0) return `Optional · ~${gb(mb)} GB ${isUnified ? "unified" : "VRAM"}`;
   if (mem.ram_mb) return `Optional · ~${gb(mem.ram_mb)} GB RAM`;
   return "Optional";
 }
@@ -51,96 +53,111 @@ function modelSubtitle(m, fam) {
   return parts.join(" · ");
 }
 
+function deployHref(engine, modelRef, draftRef) {
+  const qs = new URLSearchParams();
+  qs.set("engine", engine);
+  if (modelRef) qs.set("mlx_model", modelRef);
+  if (draftRef) qs.set("mlx_draft", draftRef);
+  return `${href("new")}?${qs.toString()}`;
+}
+
 export function mount(root) {
   let data = null, loadErr = null, ws = null;
+  let platformView = null; // null -> auto ("mlx" on darwin, "all" elsewhere)
   let filter = "all", query = "";
   let timer = null, alive = true;
 
   root.innerHTML = frame({
     top: `<h1>Models</h1><span class="sp"></span><button type="button" class="btn secondary" id="libAddBtn">${icon("folder")}Add from folder</button>`,
     body: `<div class="page-head"><div>
-        <p>Supported models and their variants. Each one is checked against this machine before you download it. Installed models can be deployed as many times as you like, with different settings.</p>
+        <p>Curated Apple Silicon MLX models, local Hugging Face caches, and catalog weights. Each model is checked against this machine (and your cluster, when connected) before you download it.</p>
       </div></div>
       <div id="libBanner"></div>
       <div class="panel lib-sum" id="libSum"></div>
-      <div class="panel" id="libMlxPanel" style="margin-bottom:16px"></div>
       <div class="toolbar">
-        <div id="libSeg"></div><span class="sp"></span>
+        <div id="libPlatformSeg"></div>
+        <div id="libSeg"></div>
+        <span class="sp"></span>
         <div class="input-group" style="width:240px;height:30px">${icon("search", "sm faint")}<input id="libQ" placeholder="Search models" aria-label="Search models"></div>
       </div>
+      <div class="panel" id="libMlxPanel"></div>
       <div class="panel" id="libPanel">${loadingState()}</div>`,
   });
+
+  function isUnified() {
+    const hw = (data && data.hardware) || {};
+    const ov = state.overview || {};
+    const gpus = hw.gpus || ov.gpus || [];
+    return !!(gpus[0] && gpus[0].unified) || (data && data.platform === "darwin");
+  }
+
+  function clusterOnlineCount() {
+    const hw = (data && data.hardware) || {};
+    const ov = state.overview || {};
+    const cl = hw.cluster || ov.cluster;
+    if (!cl) return 0;
+    return Number(cl.online_count != null ? cl.online_count : (cl.online_nodes || 0));
+  }
 
   function renderSummary() {
     const hw = (data && data.hardware) || {};
     const ov = state.overview || {};
     const gpus = hw.gpus || ov.gpus || [];
+    const g0 = gpus[0] || {};
     const gpuTotMb = gpus.reduce((a, g) => a + (g.mem_total_mb || 0), 0);
     const gpuNames = gpus.map((g) => String(g.name || "GPU").replace(/^(NVIDIA )?(GeForce )?/i, "")).join(" + ");
     const ram = hw.ram || ov.ram || {};
     const modelsDir = hw.models_dir || (ws && ws.models_dir) || "Not set";
     const freeMb = hw.models_dir_free_mb != null ? hw.models_dir_free_mb : (ws ? ws.models_dir_free_mb : null);
-    const isUnified = !!(gpus[0] && gpus[0].unified);
-    patchHtml($("#libSum", root), `
-      <div><div class="l">${isUnified ? "Unified GPU budget" : "GPU memory"}</div><div class="v num">${gpuTotMb ? `${gb(gpuTotMb)} GB` : "–"}${gpuNames ? ` <span class="faint" style="font-weight:400">· ${esc(gpuNames)}</span>` : ""}</div></div>
-      <div><div class="l">System memory</div><div class="v num">${ram.total_mb ? `${gb(ram.total_mb)} GB` : "–"}</div></div>
-      <div><div class="l">Models folder</div><div class="v"><span class="mono" style="font-size:12.5px" title="${esc(modelsDir)}">${esc(modelsDir)}</span>${freeMb != null ? ` <span class="faint num" style="font-weight:400">· ${gb(freeMb, freeMb >= 102400 ? 0 : 1)} GB free</span>` : ""}</div></div>
-      <div style="padding:0 14px"><a class="btn ghost sm" href="#/settings/storage">Change</a></div>`);
+    const hfCacheDir = hw.hf_cache_dir || "~/.cache/huggingface/hub";
+    const hfFreeMb = hw.hf_cache_free_mb;
+    const unified = isUnified();
+    const cl = hw.cluster || ov.cluster;
+    const clOnline = clusterOnlineCount();
+    const sumEl = $("#libSum", root);
+
+    if (unified) {
+      const wiredMb = g0.wired_limit_mb || g0.mem_total_mb || gpuTotMb;
+      const sysRamMb = g0.system_ram_mb || ram.total_mb;
+      const cells = [];
+      cells.push(`<div>
+        <div class="l">Apple Silicon</div>
+        <div class="v num" title="${esc(gpuNames || "Apple Silicon")}">${esc(gpuNames || "Apple Silicon")}${wiredMb ? ` <span class="faint" style="font-weight:400">· ${gb(wiredMb)} GB wired${sysRamMb ? ` / ${gb(sysRamMb, 0)} GB unified` : ""}</span>` : ""}</div>
+      </div>`);
+      if (cl && clOnline >= 2) {
+        cells.push(`<div>
+          <div class="l">Whizzfer Cluster</div>
+          <div class="v num">${fmt(cl.pooled_wired_gb || 0, 1)} GB pooled <span class="faint" style="font-weight:400">(${clOnline} Macs${cl.rdma_ready ? " · RDMA" : ""})</span></div>
+        </div>`);
+      }
+      cells.push(`<div>
+        <div class="l">HF MLX cache</div>
+        <div class="v"><span class="mono" style="font-size:12px" title="${esc(hfCacheDir)}">${esc(hfCacheDir)}</span>${hfFreeMb != null ? ` <span class="faint num" style="font-weight:400">· ${gb(hfFreeMb, hfFreeMb >= 102400 ? 0 : 1)} GB free</span>` : ""}</div>
+      </div>`);
+      cells.push(`<div>
+        <div class="l">Models folder</div>
+        <div class="v"><span class="mono" style="font-size:12px" title="${esc(modelsDir)}">${esc(modelsDir)}</span>${freeMb != null ? ` <span class="faint num" style="font-weight:400">· ${gb(freeMb, freeMb >= 102400 ? 0 : 1)} GB free</span>` : ""}</div>
+      </div>`);
+      sumEl.classList.toggle("cols-4", cells.length >= 4);
+      patchHtml(sumEl, `${cells.join("")}<div style="padding:0 14px"><a class="btn ghost sm" href="#/settings/storage">Change</a></div>`);
+    } else {
+      sumEl.classList.remove("cols-4");
+      patchHtml(sumEl, `
+        <div><div class="l">GPU memory</div><div class="v num">${gpuTotMb ? `${gb(gpuTotMb)} GB` : "–"}${gpuNames ? ` <span class="faint" style="font-weight:400">· ${esc(gpuNames)}</span>` : ""}</div></div>
+        <div><div class="l">System memory</div><div class="v num">${ram.total_mb ? `${gb(ram.total_mb)} GB` : "–"}</div></div>
+        <div><div class="l">Models folder</div><div class="v"><span class="mono" style="font-size:12.5px" title="${esc(modelsDir)}">${esc(modelsDir)}</span>${freeMb != null ? ` <span class="faint num" style="font-weight:400">· ${gb(freeMb, freeMb >= 102400 ? 0 : 1)} GB free</span>` : ""}</div></div>
+        <div style="padding:0 14px"><a class="btn ghost sm" href="#/settings/storage">Change</a></div>`);
+    }
   }
 
-  function renderMlxPanel() {
-    const el = $("#libMlxPanel", root);
-    if (!el || !data) return;
-    const mlxList = data.mlx_models || [];
-    const rows = mlxList.map((m) => {
-      const downloading = isDownloading(m.download);
-      const badges = [
-        m.bits ? `<span class="badge plain">${esc(m.bits)}-bit</span>` : "",
-        m.is_vlm ? `<span class="badge plain">Vision</span>` : "",
-      ].filter(Boolean).join(" ");
-      const used = m.used_by || [];
-      const statusHtml = downloading
-        ? dlProgressHtml(m.download)
-        : (m.download && (m.download.status === "error" || m.download.state === "error")
-          ? `<span class="errc" title="${esc(m.download.error || "")}">Download failed</span>`
-          : (used.length
-            ? `<div class="used">${used.map((u) => `<a href="${depHref(u)}">${esc(u)}</a>`).join("")}</div>`
-            : `<span class="faint">Ready locally</span>`));
-      const targetRef = m.repo_id || m.path || m.key;
-      const acts = downloading
-        ? `<button type="button" class="btn ghost sm" data-cancel-mlx="${esc(m.repo_id || m.key)}">${icon("x", "sm")}Cancel</button>`
-        : (m.installed === false
-          ? `<button type="button" class="btn secondary sm" data-retry-mlx="${esc(m.repo_id || m.key)}">${icon("download", "sm")}Retry</button>`
-          : `<a class="btn primary sm" href="${href("new")}?engine=mlx&model=${encodeURIComponent(targetRef)}">Deploy MLX</a>
-             <a class="btn secondary sm" href="${href("new")}?engine=mlx-cluster&model=${encodeURIComponent(targetRef)}">Cluster</a>
-             <button type="button" class="ibtn sm" data-rm-mlx="${esc(m.key)}" title="Remove from list (keeps files on disk)">${icon("x", "sm")}</button>`);
-      return `<tr>
-        <td><div class="title-cell"><span class="tt">${esc(m.repo_id || m.name)} ${badges}</span><span class="id mono" style="max-width:340px;overflow:hidden;text-overflow:ellipsis" title="${esc(m.path || "")}">${esc(m.path || "")}</span></div></td>
-        <td class="r num">${m.size_bytes ? bytes(m.size_bytes) : "–"}</td>
-        <td>${statusHtml}</td>
-        <td class="r"><div style="display:flex;justify-content:flex-end;gap:4px">${acts}</div></td>
-      </tr>`;
-    }).join("");
-    patchHtml(el, `
-      <div class="panel-head">
-        <h3>MLX &amp; Hugging Face Models</h3>
-        <span class="sub">Generic Apple Silicon MLX &amp; Whizzfer Cluster repos (no fixed catalog)</span>
-        <span class="sp"></span>
-        <a class="btn ghost sm" href="${href("new")}?engine=mlx">New MLX</a>
-        <a class="btn ghost sm" href="${href("new")}?engine=mlx-cluster">New Cluster</a>
-      </div>
-      <div style="padding:12px 18px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-        <div class="input-group" style="flex:1;min-width:260px">
-          <input id="mlxRepoIn" class="mono" placeholder="mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit" spellcheck="false" aria-label="Hugging Face MLX repo ID">
-        </div>
-        <button type="button" class="btn primary sm" id="mlxDlBtn">${icon("download", "sm")}Download HF repo</button>
-      </div>
-      ${mlxList.length
-        ? `<div style="overflow-x:auto"><table class="t compact"><thead><tr><th>Model</th><th class="r">Size</th><th>Status</th><th class="r"></th></tr></thead><tbody>${rows}</tbody></table></div>`
-        : `<div style="padding:14px 18px;font-size:12.5px;color:var(--fg-3)">Enter any Hugging Face MLX repo ID above for a resumable download, scan a local folder with <b>Add from folder</b>, or pass a repo ID directly when creating a deployment.</div>`}`);
+  function countMlx() {
+    const list = (data && data.mlx_models) || [];
+    let total = list.length, inst = 0;
+    for (const m of list) if (m.installed) inst++;
+    return { total, inst, avail: Math.max(0, total - inst) };
   }
 
-  function countVariants() {
+  function countCuda() {
     let total = 0, inst = 0;
     for (const f of (data && data.families) || []) {
       for (const m of f.models || []) {
@@ -148,6 +165,141 @@ export function mount(root) {
       }
     }
     return { total, inst, avail: Math.max(0, total - inst) };
+  }
+
+  function renderToolbars() {
+    if (!data) return;
+    const mlxC = countMlx();
+    const cudaC = countCuda();
+    const isDarwin = data.platform === "darwin";
+    const pv = platformView || (isDarwin ? "mlx" : "all");
+    patchHtml($("#libPlatformSeg", root), seg([
+      { value: "mlx", label: "Apple Silicon MLX", count: mlxC.total },
+      { value: "cuda", label: isDarwin ? "CUDA / NVIDIA" : "CUDA", count: cudaC.total },
+      { value: "all", label: "All" },
+    ], pv, { attr: "data-pv" }));
+
+    const counts = pv === "mlx"
+      ? mlxC
+      : pv === "cuda"
+        ? cudaC
+        : { total: mlxC.total + cudaC.total, inst: mlxC.inst + cudaC.inst, avail: mlxC.avail + cudaC.avail };
+
+    patchHtml($("#libSeg", root), seg([
+      { value: "all", label: "All", count: counts.total },
+      { value: "installed", label: "Installed", count: counts.inst },
+      { value: "available", label: "Available", count: counts.avail },
+    ], filter));
+  }
+
+  function renderMlxPanel() {
+    const el = $("#libMlxPanel", root);
+    if (!el || !data) return;
+    const pv = platformView || (data.platform === "darwin" ? "mlx" : "all");
+    const show = pv === "mlx" || pv === "all";
+    el.classList.toggle("hidden", !show);
+    if (!show) return;
+
+    const clOnline = clusterOnlineCount();
+    const q = query;
+    const allMlx = data.mlx_models || [];
+    const list = allMlx.filter((m) => {
+      const downloading = isDownloading(m.download);
+      if (filter === "installed" && !m.installed && !downloading) return false;
+      if (filter === "available" && m.installed) return false;
+      if (!q) return true;
+      return [m.label, m.name, m.repo_id, m.family, m.publisher, m.params, m.description, m.role, m.draft_model]
+        .filter(Boolean).join(" ").toLowerCase().includes(q);
+    });
+
+    const rows = list.map((m) => {
+      const downloading = isDownloading(m.download);
+      const isDraft = m.role === "draft";
+      const badges = [
+        m.params ? `<span class="badge plain">${esc(m.params)}</span>` : "",
+        m.bits ? `<span class="badge plain">${esc(m.bits)}-bit</span>` : "",
+        m.is_vlm ? `<span class="badge accent">Vision</span>` : "",
+        isDraft ? `<span class="badge plain">Draft model</span>` : "",
+        m.installed && m.source === "hf_cache" ? `<span class="badge plain">HF cache</span>` : "",
+        m.installed && m.source === "models_dir" ? `<span class="badge plain">Models folder</span>` : "",
+      ].filter(Boolean).join(" ");
+      const used = m.used_by || [];
+      const sizeStr = m.size_bytes
+        ? bytes(m.size_bytes)
+        : (m.size_mb ? `${gb(m.size_mb)} GB` : "–");
+      const fitCell = `${fitHtml(m.fit)}${clOnline >= 2 && m.fit_cluster ? `<div style="margin-top:3px">${fitHtml(m.fit_cluster, "Cluster:")}</div>` : ""}`;
+      const dlErr = m.download && (m.download.status === "error" || m.download.state === "error" || m.download.state === "failed");
+      const statusHtml = downloading
+        ? dlProgressHtml(m.download)
+        : dlErr
+          ? `<span class="errc" title="${esc(m.download.error || "")}">Download failed</span>`
+          : m.installed
+            ? (used.length
+              ? `<div class="used">${used.map((u) => `<a href="${depHref(u)}">${esc(u)}</a>`).join("")}</div>`
+              : `<span class="faint">Installed</span>`)
+            : `<span class="faint">Not installed</span>`;
+
+      const targetRef = m.repo_id || m.path || m.key;
+      let acts = "";
+      if (downloading) {
+        acts = `<button type="button" class="btn ghost sm" data-cancel-mlx="${esc(m.repo_id || m.key)}">${icon("x", "sm")}Cancel</button>`;
+      } else if (m.installed) {
+        const recCluster = m.recommended_engine === "mlx-cluster";
+        const mlxCls = isDraft ? "secondary" : (recCluster ? "secondary" : "primary");
+        const clCls = isDraft ? "secondary" : (recCluster ? "primary" : "secondary");
+        acts = `<a class="btn ${mlxCls} sm" href="${deployHref("mlx", targetRef, m.draft_model)}">Deploy MLX</a>
+          <a class="btn ${clCls} sm" href="${deployHref("mlx-cluster", targetRef, m.draft_model)}">Deploy Cluster</a>
+          ${m.source === "models_dir" ? `<button type="button" class="ibtn sm" data-rm-mlx="${esc(m.key)}" title="Remove from list (keeps files on disk)">${icon("x", "sm")}</button>` : ""}`;
+      } else {
+        acts = `<button type="button" class="btn secondary sm" data-dl-mlx="${esc(m.repo_id || m.key)}">${icon("download", "sm")}${dlErr ? "Retry" : "Download"}</button>`;
+      }
+
+      const displayTitle = m.label || m.name || m.repo_id || m.key;
+      const subBits = [];
+      if (m.repo_id && m.repo_id !== displayTitle) subBits.push(`<span class="mono">${esc(m.repo_id)}</span>`);
+      else if (m.path && !m.repo_id) subBits.push(`<span class="mono">${esc(m.path)}</span>`);
+      if (m.draft_model) subBits.push(`Draft: <span class="mono">${esc(m.draft_model)}</span>`);
+      else if (m.draft_for) subBits.push(`Draft for ${esc(Array.isArray(m.draft_for) ? m.draft_for.join(", ") : m.draft_for)}`);
+
+      return `<tr>
+        <td class="wrap" style="max-width:380px">
+          <div style="display:flex;align-items:flex-start;gap:12px;min-width:0">
+            <div class="mono-mark">${esc(String(displayTitle).slice(0, 1).toUpperCase())}</div>
+            <div class="title-cell" style="gap:3px">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="tt" style="max-width:none">${esc(displayTitle)}</span>${badges}</div>
+              ${subBits.length ? `<span class="id" style="white-space:normal;overflow-wrap:anywhere">${subBits.join(" · ")}</span>` : ""}
+            </div>
+          </div>
+        </td>
+        <td class="r num">${esc(sizeStr)}</td>
+        <td class="wrap" style="max-width:220px">${fitCell}</td>
+        <td>${statusHtml}</td>
+        <td class="r"><div style="display:flex;justify-content:flex-end;gap:4px">${acts}</div></td>
+      </tr>`;
+    }).join("");
+
+    patchHtml(el, `
+      <div class="panel-head">
+        <h3>Apple Silicon MLX Models</h3>
+        <span class="sub">Curated catalog, HF cache &amp; local folders</span>
+        <span class="sp"></span>
+        <a class="btn ghost sm" href="${href("new")}?engine=mlx">New MLX</a>
+        <a class="btn ghost sm" href="${href("new")}?engine=mlx-cluster">New Cluster</a>
+      </div>
+      <div style="padding:12px 18px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <div class="input-group" style="flex:1;min-width:260px">
+          <input id="mlxRepoIn" class="mono" placeholder="mlx-community/Qwen3.5-9B-MLX-4bit" spellcheck="false" aria-label="Hugging Face MLX repo ID">
+        </div>
+        <button type="button" class="btn primary sm" id="mlxDlBtn">${icon("download", "sm")}Download HF repo</button>
+      </div>
+      ${rows
+        ? `<div style="overflow-x:auto"><table class="t"><thead><tr><th>Model</th><th class="r">Size</th><th>On this machine</th><th>Status</th><th class="r"></th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : emptyState({
+            icon: q ? "search" : "box",
+            title: q ? "No MLX models match" : filter === "installed" ? "No MLX models installed yet" : "No MLX models available",
+            desc: q ? "Try another name or clear your search." : "Download a curated model above, enter any Hugging Face MLX repo ID, or scan a local folder.",
+            sm: true,
+          })}`);
   }
 
   function hasActiveDownloads() {
@@ -176,18 +328,23 @@ export function mount(root) {
   function renderTable() {
     const panel = $("#libPanel", root);
     if (loadErr && !data) {
+      panel.classList.remove("hidden");
       patchHtml(panel, errorState(loadErr, { title: "Could not load model library" }));
       const rb = $("[data-retry]", panel); if (rb) rb.onclick = load;
       return;
     }
-    if (!data) { patchHtml(panel, loadingState()); return; }
-    const { total, inst, avail } = countVariants();
-    patchHtml($("#libSeg", root), seg([
-      { value: "all", label: "All", count: total },
-      { value: "installed", label: "Installed", count: inst },
-      { value: "available", label: "Available", count: avail },
-    ], filter));
+    if (!data) {
+      panel.classList.remove("hidden");
+      patchHtml(panel, loadingState());
+      return;
+    }
 
+    const pv = platformView || (data.platform === "darwin" ? "mlx" : "all");
+    const showCuda = pv === "cuda" || pv === "all";
+    panel.classList.toggle("hidden", !showCuda);
+    if (!showCuda) return;
+
+    const unified = isUnified();
     let rows = "";
     const q = query;
     for (const f of data.families || []) {
@@ -226,8 +383,9 @@ export function mount(root) {
               : `<span class="faint">Installed · not deployed</span>`) + warn;
             actHtml = `<a class="btn ${used.length ? "ghost" : "primary"} sm" href="${href("new")}?variant=${encodeURIComponent(v.key)}">Deploy</a>`;
           } else {
-            const bad = v.fit && v.fit.level === "bad";
-            statusHtml = `<span class="faint">${v.download && (v.download.state === "error" || v.download.state === "failed") ? `<span class="errc" title="${esc(v.download.error || "")}">Download failed</span>` : "Not installed"}</span>`;
+            const incompat = !!(v.fit && v.fit.platform_incompatible);
+            const bad = incompat || (v.fit && v.fit.level === "bad");
+            statusHtml = `<span class="faint">${incompat ? "NVIDIA CUDA only" : (v.download && (v.download.state === "error" || v.download.state === "failed") ? `<span class="errc" title="${esc(v.download.error || "")}">Download failed</span>` : "Not installed")}</span>`;
             actHtml = `<button type="button" class="btn secondary sm" data-dl-var="${esc(v.key)}"${bad ? ` disabled title="${esc((v.fit && v.fit.reason) || "Does not fit on this machine")}"` : ""}>${icon("download", "sm")}Download</button>`;
           }
           famRows += `<tr class="${isFirst ? (hasMore ? "has-variants" : "") : "variant"}">
@@ -266,26 +424,34 @@ export function mount(root) {
             <td class="muted" style="white-space:normal;max-width:160px">${esc(a.label || a.id)}</td>
             <td class="r num">${bytes(a.size_bytes)}</td>
             <td class="muted">–</td>
-            <td class="wrap"><span class="fit"><span class="dot ok flat"></span>${esc(fmtAddonMem(a.memory))}</span></td>
+            <td class="wrap"><span class="fit"><span class="dot ok flat"></span>${esc(fmtAddonMem(a.memory, unified))}</span></td>
             <td>${statusHtml}</td>
             <td class="r"><div style="display:flex;justify-content:flex-end;gap:4px">${actHtml}</div></td>
           </tr>`;
           idx++;
         }
       }
-      if (famRows) rows += `<tr class="group"><td colspan="7">${esc(f.label || f.id)}</td></tr>` + famRows;
+      if (famRows) rows += `<tr class="group"><td colspan="7">${esc(f.label || f.id)} ${f.platform === "cuda" ? `<span class="badge plain" style="margin-left:6px">NVIDIA CUDA</span>` : ""}</td></tr>` + famRows;
     }
 
     if (!rows) {
       patchHtml(panel, emptyState({
         icon: "search",
-        title: q ? "No models match" : filter === "installed" ? "No models installed yet" : "Nothing available",
-        desc: q ? "Try another name or clear your search." : filter === "installed" ? "Download a model from the catalog or add one from a local folder." : "Every supported model is already installed.",
+        title: q ? "No CUDA models match" : filter === "installed" ? "No CUDA models installed" : "Nothing available",
+        desc: q ? "Try another name or clear your search." : filter === "installed" ? "Download a model from the catalog or add one from a local folder." : "Every supported CUDA model is already installed.",
         sm: true,
       }));
       return;
     }
-    patchHtml(panel, `<div style="overflow-x:auto"><table class="t"><thead><tr><th>Model</th><th>Variant</th><th class="r">Size</th><th>Engine</th><th>On this machine</th><th>Status</th><th class="r"></th></tr></thead><tbody>${rows}</tbody></table></div>`);
+    patchHtml(panel, `<div class="panel-head"><h3>CUDA / NVIDIA Catalog</h3><span class="sub">Requires an NVIDIA GPU</span></div>
+      <div style="overflow-x:auto"><table class="t"><thead><tr><th>Model</th><th>Variant</th><th class="r">Size</th><th>Engine</th><th>On this machine</th><th>Status</th><th class="r"></th></tr></thead><tbody>${rows}</tbody></table></div>`);
+  }
+
+  function renderAll() {
+    renderSummary();
+    renderToolbars();
+    renderMlxPanel();
+    renderTable();
   }
 
   // ---------------------------------------------------------------- download dialog
@@ -400,11 +566,15 @@ export function mount(root) {
 
   // ---------------------------------------------------------------- events
   $("#libAddBtn", root).addEventListener("click", openAddFolder);
+  $("#libPlatformSeg", root).addEventListener("click", (e) => {
+    const b = e.target.closest("[data-pv]");
+    if (b) { platformView = b.dataset.pv; renderAll(); }
+  });
   $("#libSeg", root).addEventListener("click", (e) => {
     const b = e.target.closest("[data-v]");
-    if (b) { filter = b.dataset.v; renderTable(); }
+    if (b) { filter = b.dataset.v; renderAll(); }
   });
-  $("#libQ", root).addEventListener("input", (e) => { query = e.target.value.trim().toLowerCase(); renderTable(); });
+  $("#libQ", root).addEventListener("input", (e) => { query = e.target.value.trim().toLowerCase(); renderMlxPanel(); renderTable(); });
   $("#libMlxPanel", root).addEventListener("click", async (e) => {
     const dlBtn = e.target.closest("#mlxDlBtn");
     if (dlBtn) {
@@ -424,16 +594,23 @@ export function mount(root) {
       }
       return;
     }
+    const dlRow = e.target.closest("[data-dl-mlx]");
+    if (dlRow) {
+      const repo_id = dlRow.dataset.dlMlx;
+      dlRow.classList.add("busy"); dlRow.disabled = true;
+      try {
+        await post("/api/models/download", { repo_id });
+        toast(`Started downloading ${repo_id}`);
+        await load();
+      } catch (err) {
+        toast("Download failed: " + err.message, "err");
+        dlRow.classList.remove("busy"); dlRow.disabled = false;
+      }
+      return;
+    }
     const canMlx = e.target.closest("[data-cancel-mlx]");
     if (canMlx) {
       try { await post("/api/models/download/cancel", { repo_id: canMlx.dataset.cancelMlx }); toast("Download cancelled"); load(); }
-      catch (err) { toast(err.message, "err"); }
-      return;
-    }
-    const retryMlx = e.target.closest("[data-retry-mlx]");
-    if (retryMlx) {
-      const repo_id = retryMlx.dataset.retryMlx;
-      try { await post("/api/models/download", { repo_id }); toast(`Retrying ${repo_id}`); load(); }
       catch (err) { toast(err.message, "err"); }
       return;
     }
@@ -441,6 +618,13 @@ export function mount(root) {
     if (rmMlx) {
       try { await del(`/api/models/mlx/${enc(rmMlx.dataset.rmMlx)}`); toast("Removed from list"); load(); }
       catch (err) { toast(err.message, "err"); }
+    }
+  });
+  $("#libMlxPanel", root).addEventListener("keydown", (e) => {
+    if (e.target.id === "mlxRepoIn" && e.key === "Enter") {
+      e.preventDefault();
+      const b = $("#mlxDlBtn", root);
+      if (b) b.click();
     }
   });
   $("#libPanel", root).addEventListener("click", async (e) => {
@@ -468,13 +652,12 @@ export function mount(root) {
       const m = await get("/api/models");
       if (!alive) return;
       data = m; loadErr = null;
+      if (platformView === null) platformView = m.platform === "darwin" ? "mlx" : "all";
     } catch (e) {
       if (!alive) return;
       loadErr = e;
     }
-    renderSummary();
-    renderMlxPanel();
-    renderTable();
+    renderAll();
     if (alive && hasActiveDownloads()) timer = setTimeout(() => { if (!document.hidden) load(); }, 1500);
   }
 

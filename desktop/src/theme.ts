@@ -42,9 +42,9 @@ export const P = (): Palette => palette();
 export const RADIUS = TOKENS.radius;
 export const MOTION = TOKENS.motion;
 
-// Bundled fonts registered by nsh before first frame, with clean Windows fallbacks.
-export const FONT_SANS = `${InterFont}, 'Segoe UI Variable Text', 'Segoe UI', sans-serif`;
-export const FONT_MONO = `${JetBrainsMonoFont}, ${JetBrainsMonoMediumFont}, 'Cascadia Mono', 'Cascadia Code', monospace`;
+// Bundled fonts registered by nsh before first frame, with clean macOS and Windows fallbacks.
+export const FONT_SANS = `${InterFont}, -apple-system, 'SF Pro Text', 'Segoe UI Variable Text', 'Segoe UI', sans-serif`;
+export const FONT_MONO = `${JetBrainsMonoFont}, ${JetBrainsMonoMediumFont}, 'SF Mono', 'Menlo', 'Cascadia Mono', 'Cascadia Code', monospace`;
 
 export const TABULAR: ("tabular-nums")[] = ["tabular-nums"];
 

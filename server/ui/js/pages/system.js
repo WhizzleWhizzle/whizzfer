@@ -296,21 +296,25 @@ export function mount(root) {
     const cl = state.overview && state.overview.cluster;
     const clRow = cl && cl.node_count > 0
       ? `<div class="ri" style="padding:10px 18px">
-          <span class="check ${cl.online_count > 0 ? "" : "bad"}">${icon(cl.online_count > 0 ? "check" : "alert", "sm")}</span>
+          <span class="check ${(cl.online_count ?? cl.online_nodes ?? 0) > 0 ? "" : "bad"}">${icon((cl.online_count ?? cl.online_nodes ?? 0) > 0 ? "check" : "alert", "sm")}</span>
           <div class="grow">
             <div class="main-t">Whizzfer Cluster <span class="badge ${cl.rdma_ready ? "accent" : "plain"}" style="margin-left:6px">${cl.rdma_ready ? "TB5 RDMA · jaccl" : "Ring TCP"}</span></div>
-            <div class="sub-t num">${esc(`${cl.online_count ?? 0}/${cl.node_count ?? 0} nodes online · ${fmt(cl.pooled_wired_gb || 0, 1)} GB pooled wired RAM`)}</div>
+            <div class="sub-t num">${esc(`${cl.online_count ?? cl.online_nodes ?? 0}/${cl.node_count ?? 0} nodes online · ${fmt(cl.pooled_wired_gb || 0, 1)} GB pooled wired RAM`)}</div>
           </div>
           <a class="btn ghost sm" href="#/cluster">Manage</a>
         </div>`
       : "";
     const gpus = setup.gpus || [];
+    const isMac = setup.sys_platform === "darwin" || /darwin|macos/i.test(setup.platform || "") || !!(gpus[0] && gpus[0].unified);
+    const packages = setup.packages && typeof setup.packages === "object" ? setup.packages : null;
+    const pkgEntries = packages ? Object.entries(packages) : [];
     const files = setup.files || {};
-    const dll = files.engine_dll;
+    const dll = !isMac ? files.engine_dll : null;
     const feat = dll && dll.features;
     const featText = feat
       ? Object.entries(feat).map(([k, v]) => `${k.replace(/_/g, " ")}: ${v ? "yes" : "no"}`).join(" · ")
       : "";
+    const otherFiles = Object.entries(files).filter(([k]) => k !== "engine_dll" || !isMac);
     patchHtml(el, `
       <div class="panel-head">
         <h3>Machine checks</h3>
@@ -327,20 +331,33 @@ export function mount(root) {
           </div>`).join("") || `<div class="ri faint">No checks returned.</div>`}
         </div>
         <div style="display:flex;flex-direction:column">
-          ${setup.sys_platform === "darwin" || (gpus[0] && gpus[0].unified)
+          ${isMac
             ? `<table class="t compact">
-                <thead><tr><th>#</th><th>Apple Silicon</th><th class="r">GPU Budget</th><th class="r">Unified RAM</th></tr></thead>
-                <tbody>${gpus.length ? gpus.map((g) => `<tr><td class="num">${g.index}</td><td style="font-weight:500">${esc(shortGpu(g.name))} <span class="badge plain">Unified</span></td><td class="r num">${gb(g.mem_total_mb)} GB</td><td class="r num">${g.system_ram_mb ? gb(g.system_ram_mb) + " GB" : "–"}</td></tr>`).join("") : `<tr><td colspan="4" class="faint">No unified GPU information available</td></tr>`}</tbody>
+                <thead><tr><th>#</th><th>Apple Silicon</th><th class="r">Wired Budget</th><th class="r">Unified RAM</th></tr></thead>
+                <tbody>${gpus.length ? gpus.map((g) => `<tr><td class="num">${g.index}</td><td style="font-weight:500">${esc(shortGpu(g.name))} <span class="badge plain">Unified</span></td><td class="r num">${gb(g.wired_limit_mb || g.mem_total_mb)} GB</td><td class="r num">${g.system_ram_mb ? gb(g.system_ram_mb) + " GB" : "–"}</td></tr>`).join("") : `<tr><td colspan="4" class="faint">No unified GPU information available</td></tr>`}</tbody>
               </table>`
             : `<table class="t compact">
                 <thead><tr><th>#</th><th>GPU</th><th class="r">Memory</th><th>Compute</th><th>Driver</th></tr></thead>
                 <tbody>${gpus.length ? gpus.map((g) => `<tr><td class="num">${g.index}</td><td style="font-weight:500">${esc(shortGpu(g.name))}</td><td class="r num">${gb(g.mem_total_mb)} GB</td><td class="num">${esc(g.compute_cap || "–")}</td><td class="mono muted">${esc(g.driver || "–")}</td></tr>`).join("") : `<tr><td colspan="5" class="faint">nvidia-smi did not answer</td></tr>`}</tbody>
               </table>`}
+          ${pkgEntries.length ? `<div class="rowlist" style="border-top:1px solid var(--line)">
+            <div class="ri" style="padding:8px 18px;background:color-mix(in srgb, var(--surface-2) 45%, transparent);font-size:12px;color:var(--fg-3);font-weight:500">MLX Runtime Packages</div>
+            ${pkgEntries.map(([name, info]) => {
+              const ok = typeof info === "object" ? (info.installed !== false && info.ok !== false && !!info.version) : !!info;
+              const ver = typeof info === "object" ? (info.version || (ok ? "installed" : "not installed")) : (typeof info === "string" ? info : ok ? "installed" : "not installed");
+              return `<div class="ri" style="padding:8px 18px">
+                <span class="dot ${ok ? "ok flat" : "warn"}"></span>
+                <span class="mono" style="font-size:12px">${esc(name)}</span>
+                <span class="sp" style="flex:1"></span>
+                <span class="faint mono" style="font-size:12px">${esc(ver)}</span>
+              </div>`;
+            }).join("")}
+          </div>` : ""}
           ${dll ? `<div style="padding:12px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--fg-3)">
             <b style="color:var(--fg-2);font-weight:500">Engine build:</b> ${dll.ok ? `Present${dll.modified ? ` (${esc(dateShort(dll.modified))})` : ""}${featText ? ` · ${esc(featText)}` : ""}` : `Missing${dll.problem ? ` (${esc(dll.problem)})` : ""}`}
           </div>` : ""}
-          ${Object.entries(files).filter(([k]) => k !== "engine_dll").length ? `<div class="rowlist" style="border-top:1px solid var(--line)">
-            ${Object.entries(files).filter(([k]) => k !== "engine_dll").map(([k, f]) => `<div class="ri" style="padding:8px 18px">
+          ${otherFiles.length ? `<div class="rowlist" style="border-top:1px solid var(--line)">
+            ${otherFiles.map(([k, f]) => `<div class="ri" style="padding:8px 18px">
               <span class="dot ${f && f.ok ? "ok flat" : "warn"}"></span>
               <span class="mono" style="font-size:12px">${esc(k)}</span>
               <span class="sp" style="flex:1"></span>

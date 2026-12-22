@@ -27,6 +27,7 @@ import {
   fmtBytes,
   fmtDuration,
   fmtGbNum,
+  fmtNum,
   fmtSpeed,
   FONT_MONO,
   FONT_SANS,
@@ -37,6 +38,7 @@ import {
 } from "../theme";
 
 type LibFilter = "all" | "installed" | "available";
+type PlatformTab = "mlx" | "cuda";
 
 function isActiveDownload(dl: DownloadJob | null | undefined): boolean {
   if (!dl) return false;
@@ -45,7 +47,9 @@ function isActiveDownload(dl: DownloadJob | null | undefined): boolean {
 }
 
 function dlPct(dl: DownloadJob): number {
-  if (dl.progress != null) return Math.max(0, Math.min(100, Math.round(dl.progress <= 1 && !dl.percent ? dl.progress * 100 : dl.progress)));
+  if (dl.progress != null) {
+    return Math.max(0, Math.min(100, Math.round(dl.progress <= 1 && !dl.percent ? dl.progress * 100 : dl.progress)));
+  }
   if (dl.percent != null) return Math.max(0, Math.min(100, Math.round(dl.percent)));
   const done = dl.downloaded_bytes ?? dl.bytes ?? 0;
   const tot = dl.total_bytes ?? 0;
@@ -53,10 +57,22 @@ function dlPct(dl: DownloadJob): number {
   return 0;
 }
 
+function isMlxInstalled(m: MlxModelInfo): boolean {
+  if (m.installed === true) return true;
+  if (m.installed === false) return false;
+  return m.source === "models_dir" || m.source === "hf_cache";
+}
+
+function formatDraftFor(v: string[] | string | null | undefined): string {
+  if (!v) return "";
+  if (Array.isArray(v)) return v.join(", ");
+  return String(v);
+}
+
 export function ModelsView(props: {
   api: () => ApiClient;
   ov: () => OverviewResp | null;
-  onDeployVariant: (variantKey: string) => void;
+  onDeployVariant: (variantKey: string, draftModel?: string) => void;
   onChangeStorage: () => void;
   onRefreshOverview: () => void;
 }) {
@@ -66,6 +82,7 @@ export function ModelsView(props: {
   const actionErr = signal("");
   const filter = signal<LibFilter>("all");
   const query = signal("");
+  const platformTab = signal<PlatformTab | null>(null);
   const mlxRepoInput = signal("");
   const mlxDownloading = signal(false);
 
@@ -80,6 +97,19 @@ export function ModelsView(props: {
   }
 
   setTimeout(load, 0);
+
+  const isDarwin = computed(() => {
+    const plat = library()?.platform;
+    if (plat === "darwin") return true;
+    const g0 = (library()?.hardware.gpus ?? props.ov()?.gpus ?? [])[0];
+    return Boolean(g0?.unified);
+  });
+
+  const activePlatform = computed<PlatformTab>(() => {
+    const explicit = platformTab();
+    if (explicit) return explicit;
+    return isDarwin() ? "mlx" : "cuda";
+  });
 
   const hasDl = computed(() => {
     if ((library()?.mlx_models ?? []).some((m) => isActiveDownload(m.download))) return true;
@@ -97,7 +127,19 @@ export function ModelsView(props: {
   }, 1500);
   cleanup(() => clearInterval(poll));
 
-  const counts = computed(() => {
+  const mlxAll = computed(() => library()?.mlx_models ?? []);
+
+  const mlxCounts = computed(() => {
+    let total = 0;
+    let inst = 0;
+    for (const m of mlxAll()) {
+      total++;
+      if (isMlxInstalled(m)) inst++;
+    }
+    return { total, inst, avail: Math.max(0, total - inst) };
+  });
+
+  const cudaCounts = computed(() => {
     let total = 0;
     let inst = 0;
     for (const f of library()?.families ?? []) {
@@ -109,6 +151,35 @@ export function ModelsView(props: {
       }
     }
     return { total, inst, avail: Math.max(0, total - inst) };
+  });
+
+  const activeCounts = computed(() => (activePlatform() === "mlx" ? mlxCounts() : cudaCounts()));
+
+  const filteredMlx = computed(() => {
+    const f = filter();
+    const q = query().trim().toLowerCase();
+    return mlxAll().filter((m) => {
+      const inst = isMlxInstalled(m);
+      if (f === "installed" && !inst) return false;
+      if (f === "available" && inst) return false;
+      if (!q) return true;
+      return [
+        m.label,
+        m.name,
+        m.repo_id,
+        m.family,
+        m.publisher,
+        m.params,
+        m.description,
+        m.model_type,
+        m.role,
+        ...(m.modalities || []),
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .includes(q);
+    });
   });
 
   const filteredFamilies = computed(() => {
@@ -139,7 +210,12 @@ export function ModelsView(props: {
             .toLowerCase()
             .includes(q);
         });
-        const addons = f === "available" ? m.addons.filter((a) => !a.installed) : f === "installed" ? m.addons.filter((a) => a.installed) : m.addons;
+        const addons =
+          f === "available"
+            ? m.addons.filter((a) => !a.installed)
+            : f === "installed"
+            ? m.addons.filter((a) => a.installed)
+            : m.addons;
         if (variants.length === 0) continue;
         const meta = [m.publisher || fam.publisher, m.license, m.params, (m.modalities || []).join(" + ")]
           .filter(Boolean)
@@ -191,10 +267,10 @@ export function ModelsView(props: {
     }
   }
 
-  async function startMlxDownload() {
-    const repo = mlxRepoInput().trim();
+  async function startMlxRepoDownload(repoOverride?: string) {
+    const repo = (repoOverride ?? mlxRepoInput()).trim();
     if (!repo) {
-      actionErr.set("Enter a Hugging Face repo ID (e.g. mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit).");
+      actionErr.set("Enter a Hugging Face repo ID (e.g. mlx-community/Qwen3.5-9B-MLX-4bit).");
       return;
     }
     actionMsg.set("");
@@ -203,7 +279,7 @@ export function ModelsView(props: {
     try {
       await props.api().startDownload({ repo_id: repo, dest_dir: library()?.hardware.models_dir || undefined });
       showToast(`Downloading ${repo}`);
-      mlxRepoInput.set("");
+      if (!repoOverride) mlxRepoInput.set("");
       await load();
     } catch (e: any) {
       actionErr.set(String(e?.message || e));
@@ -245,26 +321,32 @@ export function ModelsView(props: {
   }
 
   const gpus = computed(() => library()?.hardware.gpus ?? props.ov()?.gpus ?? []);
+  const gpu0 = computed(() => gpus()[0] ?? null);
   const gpuTotMb = computed(() => gpus().reduce((a, g) => a + (g.mem_total_mb || 0), 0));
   const gpuNames = computed(() => gpus().map((g) => shortGpu(g.name)).join(" + "));
   const ram = computed(() => library()?.hardware.ram ?? props.ov()?.ram ?? null);
-  const modelsDir = computed(() => library()?.hardware.models_dir || "Not set");
+  const clusterHw = computed(() => library()?.hardware.cluster ?? props.ov()?.cluster ?? null);
+  const modelsDir = computed(() => library()?.hardware.models_dir || "");
   const freeMb = computed(() => library()?.hardware.models_dir_free_mb ?? null);
+  const hfCacheDir = computed(() => library()?.hardware.hf_cache_dir || "");
+  const hfFreeMb = computed(() => library()?.hardware.hf_cache_free_mb ?? null);
 
   return (
     <View style={{ flex: 1, backgroundColor: "transparent" }}>
       <PageTop
         title="Models"
-        right={
-          <Btn label="Add from folder" variant="secondary" onPress={addFromFolder} />
-        }
+        right={<Btn label="Add from folder" variant="secondary" onPress={addFromFolder} />}
       />
 
       <Scroll style={{ flex: 1 }}>
         <View style={{ padding: 24, gap: 16, maxWidth: 1220, width: "100%", alignSelf: "center" }}>
           <SectionTitle
             title=""
-            desc="Supported models and their variants, checked against this machine. Installed variants can be deployed as many times as you need."
+            desc={
+              isDarwin()
+                ? "Curated Apple Silicon MLX models, Hugging Face cache, and local folders, checked against your wired memory budget and cluster."
+                : "Supported models and their variants, checked against this machine. Installed variants can be deployed as many times as you need."
+            }
           />
 
           <If when={Boolean(loadErr())}>
@@ -279,175 +361,125 @@ export function ModelsView(props: {
 
           {/* Machine summary bar */}
           <Panel>
-            <View style={{ flexDirection: "row", alignItems: "center" }}>
-              <View style={{ flex: 1.1, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
-                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>GPU memory</Text>
-                <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR, numberOfLines: 1 }}>
-                  {gpuTotMb() > 0 ? `${fmtGbNum(gpuTotMb())} GB${gpuNames() ? ` · ${gpuNames()}` : ""}` : "—"}
-                </Text>
-              </View>
-              <View style={{ flex: 0.65, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
-                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>System memory</Text>
-                <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
-                  {ram()?.total_mb ? `${fmtGbNum(ram()!.total_mb)} GB` : "—"}
-                </Text>
-              </View>
-              <View style={{ flex: 1.6, paddingHorizontal: 16, paddingVertical: 12, gap: 2, minWidth: 0 }}>
-                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Models folder</Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P().fg, numberOfLines: 1, flexShrink: 1 }}>
-                    {modelsDir()}
-                  </Text>
-                  <If when={freeMb() != null}>
-                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR, flexShrink: 0 }}>
-                      {`· ${fmtGbNum(freeMb()!, freeMb()! >= 102400 ? 0 : 1)} GB free`}
+            <If
+              when={isDarwin()}
+              else={
+                <View style={{ flexDirection: "row", alignItems: "center" }}>
+                  <View style={{ flex: 1.1, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>GPU memory</Text>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR, numberOfLines: 1 }}>
+                      {gpuTotMb() > 0 ? `${fmtGbNum(gpuTotMb())} GB${gpuNames() ? ` · ${gpuNames()}` : ""}` : "—"}
                     </Text>
-                  </If>
+                  </View>
+                  <View style={{ flex: 0.65, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>System memory</Text>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR }}>
+                      {ram()?.total_mb ? `${fmtGbNum(ram()!.total_mb)} GB` : "—"}
+                    </Text>
+                  </View>
+                  <View style={{ flex: 1.6, paddingHorizontal: 16, paddingVertical: 12, gap: 2, minWidth: 0 }}>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Models folder</Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                      <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P().fg, numberOfLines: 1, flexShrink: 1 }}>
+                        {modelsDir() || "Not set"}
+                      </Text>
+                      <If when={freeMb() != null}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR, flexShrink: 0 }}>
+                          {`· ${fmtGbNum(freeMb()!, freeMb()! >= 102400 ? 0 : 1)} GB free`}
+                        </Text>
+                      </If>
+                    </View>
+                  </View>
+                  <View style={{ paddingHorizontal: 14 }}>
+                    <Btn label="Change" variant="ghost" compact={true} onPress={changeModelsFolder} />
+                  </View>
                 </View>
-              </View>
-              <View style={{ paddingHorizontal: 14 }}>
-                <Btn label="Change" variant="ghost" compact={true} onPress={changeModelsFolder} />
-              </View>
-            </View>
-          </Panel>
-
-          {/* Generic MLX & Hugging Face Models */}
-          <Panel>
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                paddingHorizontal: 16,
-                paddingVertical: 10,
-                borderBottomWidth: 1,
-                borderColor: P().line,
-              }}
+              }
             >
-              <View style={{ gap: 2 }}>
-                <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg }}>
-                  MLX &amp; Hugging Face Models
-                </Text>
-                <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
-                  Download any Hugging Face MLX repo, scan a folder, or deploy directly with Local MLX or Whizzfer Cluster.
-                </Text>
-              </View>
-              <View style={{ flexDirection: "row", gap: 6 }}>
-                <Btn label="New MLX" variant="ghost" compact={true} onPress={() => props.onDeployVariant("mlx:")} />
-                <Btn label="New Cluster" variant="ghost" compact={true} onPress={() => props.onDeployVariant("mlx-cluster:")} />
-              </View>
-            </View>
-            <View style={{ padding: 12, gap: 10 }}>
-              <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
-                <Input
-                  value={mlxRepoInput()}
-                  onChange={(e) => mlxRepoInput.set(e.value)}
-                  placeholder="mlx-community/Muse-Glimmer-1.5-30B-MLX-4bit"
-                  style={{
-                    flex: 1,
-                    height: 32,
-                    paddingHorizontal: 10,
-                    borderRadius: RADIUS.md,
-                    backgroundColor: P().input,
-                    borderWidth: 1,
-                    borderColor: P()["line-strong"],
-                    color: P().fg,
-                    placeholderColor: P()["fg-3"],
-                    fontFamily: FONT_MONO,
-                    fontSize: 12,
-                  }}
-                />
-                <Btn
-                  label={mlxDownloading() ? "Starting…" : "Download HF repo"}
-                  variant="primary"
-                  compact={true}
-                  disabled={mlxDownloading()}
-                  onPress={startMlxDownload}
-                />
-              </View>
-              <If when={(library()?.mlx_models ?? []).length > 0}>
-                <View style={{ gap: 6 }}>
-                  <Each of={library()?.mlx_models ?? []} key={(m) => m.key}>
-                    {(m: () => MlxModelInfo) => {
-                      const active = () => isActiveDownload(m().download);
-                      const refStr = () => m().repo_id || m().path || m().key;
-                      return (
-                        <View
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 10,
-                            paddingHorizontal: 12,
-                            paddingVertical: 8,
-                            borderRadius: RADIUS.md,
-                            borderWidth: 1,
-                            borderColor: P().line,
-                            backgroundColor: P()["surface-2"],
-                          }}
-                        >
-                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                              <Text style={{ fontFamily: FONT_MONO, fontSize: 12.5, fontWeight: 600, color: P().fg, numberOfLines: 1 }}>
-                                {m().repo_id || m().name}
-                              </Text>
-                              <If when={m().bits != null}>
-                                <Badge label={`${m().bits}-bit`} tone="plain" />
-                              </If>
-                              <If when={Boolean(m().is_vlm)}>
-                                <Badge label="Vision" tone="accent" />
-                              </If>
-                            </View>
-                            <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: P()["fg-3"], numberOfLines: 1 }}>
-                              {m().path || ""}
-                            </Text>
-                          </View>
-                          <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P()["fg-2"], fontVariant: TABULAR }}>
-                            {m().size_bytes ? fmtBytes(m().size_bytes) : "—"}
-                          </Text>
-                          <If
-                            when={active()}
-                            else={
-                              <If
-                                when={(m() as any).installed !== false}
-                                else={
-                                  <Badge label="Download failed" tone="err" />
-                                }
-                              >
-                                <View style={{ flexDirection: "row", gap: 6 }}>
-                                  <Btn label="Deploy MLX" variant="primary" compact={true} onPress={() => props.onDeployVariant(`mlx:${refStr()}`)} />
-                                  <Btn label="Cluster" variant="secondary" compact={true} onPress={() => props.onDeployVariant(`mlx-cluster:${refStr()}`)} />
-                                  <Btn label="×" variant="ghost" compact={true} onPress={() => removeMlxModel(m().key)} />
-                                </View>
-                              </If>
-                            }
-                          >
-                            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                              <Text style={{ fontFamily: FONT_MONO, fontSize: 11.5, color: P()["fg-2"], fontVariant: TABULAR }}>
-                                {`${dlPct(m().download!)}%`}
-                              </Text>
-                              <Btn label="Cancel" variant="ghost" compact={true} onPress={() => cancelDownload(m().key, undefined, m().repo_id || m().key)} />
-                            </View>
-                          </If>
-                        </View>
-                      );
-                    }}
-                  </Each>
+              <View style={{ flexDirection: "row", alignItems: "center" }}>
+                <View style={{ flex: 1.25, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Apple Silicon unified memory</Text>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR, numberOfLines: 1 }}>
+                    {gpu0()
+                      ? `${shortGpu(gpu0()!.name)} · ${fmtGbNum(gpu0()!.wired_limit_mb && gpu0()!.wired_limit_mb! > 0 ? gpu0()!.wired_limit_mb! : gpu0()!.mem_total_mb)} GB wired / ${fmtGbNum(gpu0()!.system_ram_mb ?? ram()?.total_mb ?? gpu0()!.mem_total_mb)} GB unified`
+                      : ram()?.total_mb
+                      ? `${fmtGbNum(ram()!.total_mb)} GB unified`
+                      : "Apple Silicon"}
+                  </Text>
                 </View>
-              </If>
-            </View>
+
+                <If when={(clusterHw()?.online_count ?? clusterHw()?.online_nodes ?? 0) >= 2}>
+                  <View style={{ flex: 0.9, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line }}>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Whizzfer Cluster</Text>
+                    <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, fontVariant: TABULAR, numberOfLines: 1 }}>
+                      {`${fmtNum(clusterHw()!.pooled_wired_gb, 1)} GB pooled (${clusterHw()!.online_count ?? clusterHw()!.online_nodes ?? 0} Macs)`}
+                    </Text>
+                  </View>
+                </If>
+
+                <View style={{ flex: 1.15, paddingHorizontal: 16, paddingVertical: 12, gap: 2, borderRightWidth: 1, borderColor: P().line, minWidth: 0 }}>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>HF MLX cache</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: P().fg, numberOfLines: 1, flexShrink: 1 }}>
+                      {hfCacheDir() || "~/.cache/huggingface/hub"}
+                    </Text>
+                    <If when={hfFreeMb() != null}>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR, flexShrink: 0 }}>
+                        {`· ${fmtGbNum(hfFreeMb()!, hfFreeMb()! >= 102400 ? 0 : 1)} GB free`}
+                      </Text>
+                    </If>
+                  </View>
+                </View>
+
+                <View style={{ flex: 1.0, paddingHorizontal: 16, paddingVertical: 12, gap: 2, minWidth: 0 }}>
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>Models folder</Text>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <Text style={{ fontFamily: FONT_MONO, fontSize: 12, color: modelsDir() ? P().fg : P()["fg-3"], numberOfLines: 1, flexShrink: 1 }}>
+                      {modelsDir() || "Optional"}
+                    </Text>
+                    <If when={Boolean(modelsDir()) && freeMb() != null}>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR, flexShrink: 0 }}>
+                        {`· ${fmtGbNum(freeMb()!, freeMb()! >= 102400 ? 0 : 1)} GB free`}
+                      </Text>
+                    </If>
+                  </View>
+                </View>
+
+                <View style={{ paddingHorizontal: 12 }}>
+                  <Btn label="Change" variant="ghost" compact={true} onPress={changeModelsFolder} />
+                </View>
+              </View>
+            </If>
           </Panel>
 
-          {/* Filter + search */}
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-            <Segmented
-              value={filter()}
-              onChange={(v) => filter.set(v as LibFilter)}
-              options={[
-                { value: "all", label: "All", count: counts().total },
-                { value: "installed", label: "Installed", count: counts().inst },
-                { value: "available", label: "Available", count: counts().avail },
-              ]}
-            />
+          {/* Platform switcher + filter + search */}
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+              <Segmented
+                value={activePlatform()}
+                onChange={(v) => platformTab.set(v as PlatformTab)}
+                options={
+                  isDarwin()
+                    ? [
+                        { value: "mlx", label: "Apple Silicon MLX", count: mlxCounts().total },
+                        { value: "cuda", label: "CUDA (NVIDIA)", count: cudaCounts().total },
+                      ]
+                    : [
+                        { value: "cuda", label: "CUDA (NVIDIA)", count: cudaCounts().total },
+                        { value: "mlx", label: "Apple Silicon MLX", count: mlxCounts().total },
+                      ]
+                }
+              />
+              <Segmented
+                value={filter()}
+                onChange={(v) => filter.set(v as LibFilter)}
+                options={[
+                  { value: "all", label: "All", count: activeCounts().total },
+                  { value: "installed", label: "Installed", count: activeCounts().inst },
+                  { value: "available", label: "Available", count: activeCounts().avail },
+                ]}
+              />
+            </View>
             <Input
               value={query()}
               onChange={(e) => query.set(e.value)}
@@ -468,273 +500,574 @@ export function ModelsView(props: {
             />
           </View>
 
-          {/* Library table */}
-          <Panel>
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 12,
-                paddingHorizontal: 16,
-                height: 36,
-                borderBottomWidth: 1,
-                borderColor: P().line,
-              }}
-            >
-              <Text style={{ flex: 1.5, minWidth: 180, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
-                Model / variant
-              </Text>
-              <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
-                Size
-              </Text>
-              <Text style={{ width: 132, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
-                Engine
-              </Text>
-              <Text style={{ flex: 1.1, minWidth: 150, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
-                On this machine
-              </Text>
-              <Text style={{ flex: 1, minWidth: 140, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
-                Status
-              </Text>
-              <View style={{ width: 96 }} />
-            </View>
-
-            <If
-              when={filteredFamilies().length > 0}
-              else={
-                <EmptyState
-                  compact={true}
-                  title={library() ? "No models match" : "Loading model catalog…"}
-                  desc={library() ? "Try another filter or search query." : undefined}
-                />
-              }
-            >
-              <Each of={filteredFamilies()} key={(f) => f.id}>
-                {(fam) => (
-                  <View>
-                    {/* Family row */}
-                    <View
-                      style={{
-                        paddingHorizontal: 16,
-                        paddingVertical: 7,
-                        backgroundColor: P()["surface-2"],
-                        borderBottomWidth: 1,
-                        borderColor: P().line,
-                      }}
-                    >
-                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, fontWeight: 600, color: P()["fg-2"] }}>
-                        {fam().label}
+          {/* ---- Apple Silicon MLX Catalog & Installed Models ---- */}
+          <If when={activePlatform() === "mlx"}>
+            <View style={{ gap: 14 }}>
+              {/* Custom HF repo download bar */}
+              <Panel>
+                <View style={{ paddingHorizontal: 16, paddingVertical: 12, gap: 8 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                    <View style={{ gap: 1 }}>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 600, color: P().fg }}>
+                        Download any Hugging Face MLX repository
+                      </Text>
+                      <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                        Pulls into your models folder or Hugging Face cache for Local MLX and Whizzfer Cluster.
                       </Text>
                     </View>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Btn label="New MLX" variant="ghost" compact={true} onPress={() => props.onDeployVariant("mlx:")} />
+                      <Btn label="New Cluster" variant="ghost" compact={true} onPress={() => props.onDeployVariant("mlx-cluster:")} />
+                    </View>
+                  </View>
+                  <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
+                    <Input
+                      value={mlxRepoInput()}
+                      onChange={(e) => mlxRepoInput.set(e.value)}
+                      placeholder="mlx-community/Qwen3.5-9B-MLX-4bit"
+                      style={{
+                        flex: 1,
+                        height: 32,
+                        paddingHorizontal: 10,
+                        borderRadius: RADIUS.md,
+                        backgroundColor: P().input,
+                        borderWidth: 1,
+                        borderColor: P()["line-strong"],
+                        color: P().fg,
+                        placeholderColor: P()["fg-3"],
+                        fontFamily: FONT_MONO,
+                        fontSize: 12,
+                      }}
+                    />
+                    <Btn
+                      label={mlxDownloading() ? "Starting…" : "Download HF repo"}
+                      variant="primary"
+                      compact={true}
+                      disabled={mlxDownloading()}
+                      onPress={() => startMlxRepoDownload()}
+                    />
+                  </View>
+                </View>
+              </Panel>
 
-                    <Each of={fam().models} key={(m) => m.id}>
-                      {(mod) => (
-                        <View>
-                          {/* Model header row */}
-                          <View
-                            style={{
-                              paddingHorizontal: 16,
-                              paddingVertical: 10,
-                              borderBottomWidth: 1,
-                              borderColor: P().line,
-                              gap: 2,
-                            }}
-                          >
-                            <Text style={{ fontFamily: FONT_SANS, fontSize: 13.5, fontWeight: 600, color: P().fg }}>
-                              {mod().label}
+              {/* MLX Catalog & Installed Table */}
+              <Panel>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 12,
+                    paddingHorizontal: 16,
+                    height: 36,
+                    borderBottomWidth: 1,
+                    borderColor: P().line,
+                  }}
+                >
+                  <Text style={{ flex: 1.8, minWidth: 220, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Model
+                  </Text>
+                  <Text style={{ width: 78, textAlign: "right", fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Size
+                  </Text>
+                  <Text style={{ flex: 1.1, minWidth: 150, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Fit
+                  </Text>
+                  <Text style={{ flex: 0.9, minWidth: 120, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Status
+                  </Text>
+                  <View style={{ width: 205 }} />
+                </View>
+
+                <If
+                  when={filteredMlx().length > 0}
+                  else={
+                    <EmptyState
+                      compact={true}
+                      title={library() ? "No MLX models match" : "Loading MLX catalog…"}
+                      desc={library() ? "Try another filter, search query, or enter a Hugging Face repo ID above." : undefined}
+                    />
+                  }
+                >
+                  <Each of={filteredMlx()} key={(m) => m.key || m.repo_id || m.id}>
+                    {(m: () => MlxModelInfo, idx) => {
+                      const dl = () => m().download;
+                      const downloading = () => isActiveDownload(dl());
+                      const installed = () => isMlxInstalled(m());
+                      const refStr = () => m().repo_id || m().path || m().key;
+                      const fit = () => m().fit;
+                      const fitCluster = () => m().fit_cluster;
+                      const fitLvl = () => fit()?.level || (fit()?.fits === false ? "bad" : "ok");
+                      const fitDot = () => (fitLvl() === "ok" ? "ok" : fitLvl() === "tight" ? "warn" : "err");
+                      const preferCluster = () => m().recommended_engine === "mlx-cluster";
+                      const isDraft = () => m().role === "draft";
+                      const draftForText = () => formatDraftFor(m().draft_for);
+
+                      return (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 12,
+                            paddingHorizontal: 16,
+                            paddingVertical: 12,
+                            borderBottomWidth: idx() < filteredMlx().length - 1 ? 1 : 0,
+                            borderColor: P().line,
+                          }}
+                        >
+                          {/* Model identity + badges + pairing hint */}
+                          <View style={{ flex: 1.8, minWidth: 220, gap: 3 }}>
+                            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg, numberOfLines: 1 }}>
+                                {m().label || m().name || m().repo_id}
+                              </Text>
+                              <If when={Boolean(m().params)}>
+                                <Badge label={m().params!} tone="plain" />
+                              </If>
+                              <If when={m().bits != null}>
+                                <Badge label={`${m().bits}-bit`} tone="plain" />
+                              </If>
+                              <If when={Boolean(m().is_vlm)}>
+                                <Badge label="Vision" tone="accent" />
+                              </If>
+                              <If when={isDraft()}>
+                                <Badge label="Draft model" tone="accent" />
+                              </If>
+                              <If when={m().source === "hf_cache"}>
+                                <Badge label="HF cache" tone="plain" />
+                              </If>
+                              <If when={m().source === "models_dir"}>
+                                <Badge label="Models folder" tone="plain" />
+                              </If>
+                            </View>
+                            <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: P()["fg-3"], numberOfLines: 1 }}>
+                              {m().repo_id || m().path || ""}
                             </Text>
-                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
-                              {mod().meta}
-                            </Text>
+                            <If when={Boolean(m().description)}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"], numberOfLines: 1 }}>
+                                {m().description!}
+                              </Text>
+                            </If>
+                            <If when={Boolean(m().draft_model)}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 11, color: P()["fg-2"], numberOfLines: 1 }}>
+                                {`Pairs with draft: ${m().draft_model}`}
+                              </Text>
+                            </If>
+                            <If when={Boolean(draftForText())}>
+                              <Text style={{ fontFamily: FONT_SANS, fontSize: 11, color: P()["fg-2"], numberOfLines: 1 }}>
+                                {`Speculative draft for: ${draftForText()}`}
+                              </Text>
+                            </If>
                           </View>
 
-                          {/* Variant rows */}
-                          <Each of={mod().variants} key={(v) => v.key}>
-                            {(v) => {
-                              const dl = () => v().download;
-                              const downloading = () => isActiveDownload(dl());
-                              const fitLvl = () => v().fit?.level || (v().fit?.fits ? "ok" : "bad");
-                              const fitDot = () => (fitLvl() === "ok" ? "ok" : fitLvl() === "tight" ? "warn" : "err");
-                              return (
-                                <View
+                          {/* Size */}
+                          <Text style={{ width: 78, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                            {m().size_bytes
+                              ? fmtBytes(m().size_bytes)
+                              : fit()?.est_gb != null
+                              ? `~${fmtNum(fit()!.est_gb, 1)} GB`
+                              : "—"}
+                          </Text>
+
+                          {/* Local + Cluster Fit */}
+                          <View style={{ flex: 1.1, minWidth: 150, gap: 3 }}>
+                            <If
+                              when={fit() != null}
+                              else={
+                                <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>—</Text>
+                              }
+                            >
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                <Dot kind={fitDot()} size={6} />
+                                <Text
                                   style={{
-                                    flexDirection: "row",
-                                    alignItems: "center",
-                                    gap: 12,
-                                    paddingLeft: 32,
-                                    paddingRight: 16,
-                                    paddingVertical: 11,
-                                    borderBottomWidth: 1,
-                                    borderColor: P().line,
+                                    fontFamily: FONT_SANS,
+                                    fontSize: 12,
+                                    color: fitLvl() === "bad" ? P().err : fitLvl() === "tight" ? P().warn : P()["fg-2"],
+                                    numberOfLines: 1,
+                                    flexShrink: 1,
                                   }}
                                 >
-                                  <View style={{ flex: 1.5, minWidth: 164, gap: 2 }}>
-                                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg }}>
-                                      {v().label}
+                                  {fit()!.reason || (fitLvl() === "ok" ? "Fits locally" : "Tight")}
+                                </Text>
+                              </View>
+                            </If>
+                            <If when={fitCluster() != null}>
+                              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                                <Dot
+                                  kind={fitCluster()!.level === "ok" ? "ok" : fitCluster()!.level === "tight" ? "warn" : "err"}
+                                  size={5}
+                                />
+                                <Text
+                                  style={{
+                                    fontFamily: FONT_SANS,
+                                    fontSize: 11,
+                                    color: fitCluster()!.level === "ok" ? P()["fg-2"] : fitCluster()!.level === "tight" ? P().warn : P()["fg-3"],
+                                    numberOfLines: 1,
+                                    flexShrink: 1,
+                                  }}
+                                >
+                                  {`Cluster: ${fitCluster()!.reason}`}
+                                </Text>
+                              </View>
+                            </If>
+                          </View>
+
+                          {/* Status / Download progress / used_by */}
+                          <View style={{ flex: 0.9, minWidth: 120 }}>
+                            <If
+                              when={downloading()}
+                              else={
+                                <If
+                                  when={installed()}
+                                  else={
+                                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
+                                      Available
                                     </Text>
-                                    <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: P()["fg-3"] }}>
-                                      {v().format || v().id}
-                                    </Text>
-                                  </View>
+                                  }
+                                >
+                                  <If
+                                    when={(m().used_by?.length ?? 0) > 0}
+                                    else={
+                                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"] }}>
+                                        Installed
+                                      </Text>
+                                    }
+                                  >
+                                    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                                      <Each of={m().used_by ?? []} key={(n) => n}>
+                                        {(name) => <Badge label={name()} mono={true} />}
+                                      </Each>
+                                    </View>
+                                  </If>
+                                </If>
+                              }
+                            >
+                              <MeterBar
+                                rightText={`${dlPct(dl()!)}%${dl()!.speed_bps ? ` · ${fmtSpeed(dl()!.speed_bps)}` : ""}${dl()!.eta_s ? ` · ${fmtDuration(dl()!.eta_s)}` : ""}`}
+                                segments={[{ key: "dl", pct: dlPct(dl()!), color: P().accent }]}
+                                height={5}
+                              />
+                            </If>
+                          </View>
 
-                                  <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"], fontVariant: TABULAR }}>
-                                    {v().size_bytes ? fmtBytes(v().size_bytes) : "—"}
-                                  </Text>
+                          {/* Actions */}
+                          <View style={{ width: 205, flexDirection: "row", justifyContent: "flex-end", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            <If when={downloading()}>
+                              <Btn
+                                label="Cancel"
+                                variant="danger"
+                                compact={true}
+                                onPress={() => cancelDownload(m().key, undefined, m().repo_id || m().key)}
+                              />
+                            </If>
+                            <If when={!downloading() && installed()}>
+                              <Btn
+                                label="Deploy MLX"
+                                variant={preferCluster() ? "secondary" : "primary"}
+                                compact={true}
+                                onPress={() => props.onDeployVariant(`mlx:${refStr()}`, m().draft_model || undefined)}
+                              />
+                              <Btn
+                                label="Cluster"
+                                variant={preferCluster() ? "primary" : "secondary"}
+                                compact={true}
+                                onPress={() => props.onDeployVariant(`mlx-cluster:${refStr()}`, m().draft_model || undefined)}
+                              />
+                              <If when={m().source === "models_dir"}>
+                                <Btn label="×" variant="ghost" compact={true} onPress={() => removeMlxModel(m().key)} />
+                              </If>
+                            </If>
+                            <If when={!downloading() && !installed()}>
+                              <Btn
+                                label="Download"
+                                variant="secondary"
+                                compact={true}
+                                onPress={() => startMlxRepoDownload(m().repo_id)}
+                              />
+                            </If>
+                          </View>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </If>
+              </Panel>
+            </View>
+          </If>
 
-                                  <Text style={{ width: 132, fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"], numberOfLines: 1 }}>
-                                    {v().engines.map((e) => e.label).join(", ") || "—"}
-                                  </Text>
+          {/* ---- CUDA (NVIDIA) Catalog ---- */}
+          <If when={activePlatform() === "cuda"}>
+            <View style={{ gap: 12 }}>
+              <If when={isDarwin()}>
+                <Banner
+                  tone="info"
+                  text="These CUDA catalog models target NVIDIA GPUs (Linux / Windows). Switch to Apple Silicon MLX for native macOS models."
+                />
+              </If>
+              <Panel>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 12,
+                    paddingHorizontal: 16,
+                    height: 36,
+                    borderBottomWidth: 1,
+                    borderColor: P().line,
+                  }}
+                >
+                  <Text style={{ flex: 1.5, minWidth: 180, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Model / variant
+                  </Text>
+                  <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Size
+                  </Text>
+                  <Text style={{ width: 132, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Engine
+                  </Text>
+                  <Text style={{ flex: 1.1, minWidth: 150, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    On this machine
+                  </Text>
+                  <Text style={{ flex: 1, minWidth: 140, fontFamily: FONT_SANS, fontSize: 11.5, fontWeight: 500, color: P()["fg-3"] }}>
+                    Status
+                  </Text>
+                  <View style={{ width: 96 }} />
+                </View>
 
-                                  <View style={{ flex: 1.1, minWidth: 150, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                                    <Dot kind={fitDot()} size={6} />
-                                    <Text
+                <If
+                  when={filteredFamilies().length > 0}
+                  else={
+                    <EmptyState
+                      compact={true}
+                      title={library() ? "No models match" : "Loading model catalog…"}
+                      desc={library() ? "Try another filter or search query." : undefined}
+                    />
+                  }
+                >
+                  <Each of={filteredFamilies()} key={(f) => f.id}>
+                    {(fam) => (
+                      <View>
+                        <View
+                          style={{
+                            paddingHorizontal: 16,
+                            paddingVertical: 7,
+                            backgroundColor: P()["surface-2"],
+                            borderBottomWidth: 1,
+                            borderColor: P().line,
+                          }}
+                        >
+                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12, fontWeight: 600, color: P()["fg-2"] }}>
+                            {fam().label}
+                          </Text>
+                        </View>
+
+                        <Each of={fam().models} key={(m) => m.id}>
+                          {(mod) => (
+                            <View>
+                              <View
+                                style={{
+                                  paddingHorizontal: 16,
+                                  paddingVertical: 10,
+                                  borderBottomWidth: 1,
+                                  borderColor: P().line,
+                                  gap: 2,
+                                }}
+                              >
+                                <Text style={{ fontFamily: FONT_SANS, fontSize: 13.5, fontWeight: 600, color: P().fg }}>
+                                  {mod().label}
+                                </Text>
+                                <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
+                                  {mod().meta}
+                                </Text>
+                              </View>
+
+                              <Each of={mod().variants} key={(v) => v.key}>
+                                {(v) => {
+                                  const dl = () => v().download;
+                                  const downloading = () => isActiveDownload(dl());
+                                  const fitLvl = () => v().fit?.level || (v().fit?.fits ? "ok" : "bad");
+                                  const fitDot = () => (fitLvl() === "ok" ? "ok" : fitLvl() === "tight" ? "warn" : "err");
+                                  return (
+                                    <View
                                       style={{
-                                        fontFamily: FONT_SANS,
-                                        fontSize: 12,
-                                        color: fitLvl() === "bad" ? P().err : fitLvl() === "tight" ? P().warn : P()["fg-2"],
-                                        numberOfLines: 1,
-                                        flexShrink: 1,
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        gap: 12,
+                                        paddingLeft: 32,
+                                        paddingRight: 16,
+                                        paddingVertical: 11,
+                                        borderBottomWidth: 1,
+                                        borderColor: P().line,
                                       }}
                                     >
-                                      {v().fit?.reason || (fitLvl() === "ok" ? "Fits" : "Too large")}
-                                    </Text>
-                                  </View>
+                                      <View style={{ flex: 1.5, minWidth: 164, gap: 2 }}>
+                                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg }}>
+                                          {v().label}
+                                        </Text>
+                                        <Text style={{ fontFamily: FONT_MONO, fontSize: 11, color: P()["fg-3"] }}>
+                                          {v().format || v().id}
+                                        </Text>
+                                      </View>
 
-                                  <View style={{ flex: 1, minWidth: 140 }}>
-                                    <If
-                                      when={downloading()}
-                                      else={
+                                      <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                                        {v().size_bytes ? fmtBytes(v().size_bytes) : "—"}
+                                      </Text>
+
+                                      <Text style={{ width: 132, fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"], numberOfLines: 1 }}>
+                                        {v().engines.map((e) => e.label).join(", ") || "—"}
+                                      </Text>
+
+                                      <View style={{ flex: 1.1, minWidth: 150, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                        <Dot kind={fitDot()} size={6} />
+                                        <Text
+                                          style={{
+                                            fontFamily: FONT_SANS,
+                                            fontSize: 12,
+                                            color: fitLvl() === "bad" ? P().err : fitLvl() === "tight" ? P().warn : P()["fg-2"],
+                                            numberOfLines: 1,
+                                            flexShrink: 1,
+                                          }}
+                                        >
+                                          {v().fit?.reason || (fitLvl() === "ok" ? "Fits" : "Too large")}
+                                        </Text>
+                                      </View>
+
+                                      <View style={{ flex: 1, minWidth: 140 }}>
                                         <If
-                                          when={v().installed}
+                                          when={downloading()}
                                           else={
-                                            <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
-                                              Not installed
-                                            </Text>
+                                            <If
+                                              when={v().installed}
+                                              else={
+                                                <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"] }}>
+                                                  Not installed
+                                                </Text>
+                                              }
+                                            >
+                                              <If
+                                                when={v().used_by.length > 0}
+                                                else={
+                                                  <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"] }}>
+                                                    Installed · not deployed
+                                                  </Text>
+                                                }
+                                              >
+                                                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                                                  <Each of={v().used_by} key={(n) => n}>
+                                                    {(name) => <Badge label={name()} mono={true} />}
+                                                  </Each>
+                                                </View>
+                                              </If>
+                                            </If>
                                           }
                                         >
-                                          <If
-                                            when={v().used_by.length > 0}
-                                            else={
-                                              <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-2"] }}>
-                                                Installed · not deployed
-                                              </Text>
-                                            }
-                                          >
-                                            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-                                              <Each of={v().used_by} key={(n) => n}>
-                                                {(name) => <Badge label={name()} mono={true} />}
-                                              </Each>
-                                            </View>
-                                          </If>
+                                          <MeterBar
+                                            rightText={`${dlPct(dl()!)}%${dl()!.speed_bps ? ` · ${fmtSpeed(dl()!.speed_bps)}` : ""}${dl()!.eta_s ? ` · ${fmtDuration(dl()!.eta_s)}` : ""}`}
+                                            segments={[{ key: "dl", pct: dlPct(dl()!), color: P().accent }]}
+                                            height={5}
+                                          />
                                         </If>
-                                      }
+                                      </View>
+
+                                      <View style={{ width: 96, alignItems: "flex-end" }}>
+                                        <If when={downloading()}>
+                                          <Btn
+                                            label="Cancel"
+                                            variant="danger"
+                                            compact={true}
+                                            onPress={() => cancelDownload(v().key)}
+                                          />
+                                        </If>
+                                        <If when={!downloading() && v().installed}>
+                                          <Btn
+                                            label="Deploy"
+                                            variant="primary"
+                                            compact={true}
+                                            onPress={() => props.onDeployVariant(v().key)}
+                                          />
+                                        </If>
+                                        <If when={!downloading() && !v().installed}>
+                                          <Btn
+                                            label="Download"
+                                            variant="secondary"
+                                            compact={true}
+                                            disabled={fitLvl() === "bad" || Boolean(v().fit?.platform_incompatible)}
+                                            onPress={() => startDownload(v())}
+                                          />
+                                        </If>
+                                      </View>
+                                    </View>
+                                  );
+                                }}
+                              </Each>
+
+                              <Each of={mod().addons} key={(a) => a.key}>
+                                {(a) => {
+                                  const dl = () => a().download;
+                                  const downloading = () => isActiveDownload(dl());
+                                  return (
+                                    <View
+                                      style={{
+                                        flexDirection: "row",
+                                        alignItems: "center",
+                                        gap: 12,
+                                        paddingLeft: 32,
+                                        paddingRight: 16,
+                                        paddingVertical: 9,
+                                        borderBottomWidth: 1,
+                                        borderColor: P().line,
+                                        opacity: 0.9,
+                                      }}
                                     >
-                                      <MeterBar
-                                        rightText={`${dlPct(dl()!)}%${dl()!.speed_bps ? ` · ${fmtSpeed(dl()!.speed_bps)}` : ""}${dl()!.eta_s ? ` · ${fmtDuration(dl()!.eta_s)}` : ""}`}
-                                        segments={[{ key: "dl", pct: dlPct(dl()!), color: P().accent }]}
-                                        height={5}
-                                      />
-                                    </If>
-                                  </View>
-
-                                  <View style={{ width: 96, alignItems: "flex-end" }}>
-                                    <If when={downloading()}>
-                                      <Btn
-                                        label="Cancel"
-                                        variant="danger"
-                                        compact={true}
-                                        onPress={() => cancelDownload(v().key)}
-                                      />
-                                    </If>
-                                    <If when={!downloading() && v().installed}>
-                                      <Btn
-                                        label="Deploy"
-                                        variant="primary"
-                                        compact={true}
-                                        onPress={() => props.onDeployVariant(v().key)}
-                                      />
-                                    </If>
-                                    <If when={!downloading() && !v().installed}>
-                                      <Btn
-                                        label="Download"
-                                        variant="secondary"
-                                        compact={true}
-                                        disabled={fitLvl() === "bad"}
-                                        onPress={() => startDownload(v())}
-                                      />
-                                    </If>
-                                  </View>
-                                </View>
-                              );
-                            }}
-                          </Each>
-
-                          {/* Add-on rows */}
-                          <Each of={mod().addons} key={(a) => a.key}>
-                            {(a) => {
-                              const dl = () => a().download;
-                              const downloading = () => isActiveDownload(dl());
-                              return (
-                                <View
-                                  style={{
-                                    flexDirection: "row",
-                                    alignItems: "center",
-                                    gap: 12,
-                                    paddingLeft: 32,
-                                    paddingRight: 16,
-                                    paddingVertical: 9,
-                                    borderBottomWidth: 1,
-                                    borderColor: P().line,
-                                    opacity: 0.9,
-                                  }}
-                                >
-                                  <View style={{ flex: 1.5, minWidth: 164, flexDirection: "row", alignItems: "center", gap: 6 }}>
-                                    <Badge label="Add-on" />
-                                    <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>
-                                      {a().label}
-                                    </Text>
-                                  </View>
-                                  <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR }}>
-                                    {a().size_bytes ? fmtBytes(a().size_bytes) : "—"}
-                                  </Text>
-                                  <View style={{ width: 132 }} />
-                                  <View style={{ flex: 1.1, minWidth: 150 }} />
-                                  <View style={{ flex: 1, minWidth: 140 }}>
-                                    <If when={downloading()}>
-                                      <MeterBar
-                                        rightText={`${dlPct(dl()!)}%`}
-                                        segments={[{ key: "adl", pct: dlPct(dl()!), color: P().accent }]}
-                                        height={5}
-                                      />
-                                    </If>
-                                    <If when={!downloading()}>
-                                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: a().installed ? P()["fg-2"] : P()["fg-3"] }}>
-                                        {a().installed ? "Installed" : "Not installed"}
+                                      <View style={{ flex: 1.5, minWidth: 164, flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                        <Badge label="Add-on" />
+                                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"] }}>
+                                          {a().label}
+                                        </Text>
+                                      </View>
+                                      <Text style={{ width: 82, textAlign: "right", fontFamily: FONT_SANS, fontSize: 12, color: P()["fg-3"], fontVariant: TABULAR }}>
+                                        {a().size_bytes ? fmtBytes(a().size_bytes) : "—"}
                                       </Text>
-                                    </If>
-                                  </View>
-                                  <View style={{ width: 96, alignItems: "flex-end" }}>
-                                    <If when={downloading()}>
-                                      <Btn
-                                        label="Cancel"
-                                        variant="danger"
-                                        compact={true}
-                                        onPress={() => cancelDownload(mod().id, a().id)}
-                                      />
-                                    </If>
-                                  </View>
-                                </View>
-                              );
-                            }}
-                          </Each>
-                        </View>
-                      )}
-                    </Each>
-                  </View>
-                )}
-              </Each>
-            </If>
-          </Panel>
+                                      <View style={{ width: 132 }} />
+                                      <View style={{ flex: 1.1, minWidth: 150 }} />
+                                      <View style={{ flex: 1, minWidth: 140 }}>
+                                        <If when={downloading()}>
+                                          <MeterBar
+                                            rightText={`${dlPct(dl()!)}%`}
+                                            segments={[{ key: "adl", pct: dlPct(dl()!), color: P().accent }]}
+                                            height={5}
+                                          />
+                                        </If>
+                                        <If when={!downloading()}>
+                                          <Text style={{ fontFamily: FONT_SANS, fontSize: 12, color: a().installed ? P()["fg-2"] : P()["fg-3"] }}>
+                                            {a().installed ? "Installed" : "Not installed"}
+                                          </Text>
+                                        </If>
+                                      </View>
+                                      <View style={{ width: 96, alignItems: "flex-end" }}>
+                                        <If when={downloading()}>
+                                          <Btn
+                                            label="Cancel"
+                                            variant="danger"
+                                            compact={true}
+                                            onPress={() => cancelDownload(mod().id, a().id)}
+                                          />
+                                        </If>
+                                      </View>
+                                    </View>
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          )}
+                        </Each>
+                      </View>
+                    )}
+                  </Each>
+                </If>
+              </Panel>
+            </View>
+          </If>
         </View>
       </Scroll>
     </View>

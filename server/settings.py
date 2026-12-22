@@ -402,20 +402,56 @@ DRAFT_MODES = {
     "off": {"drafts": 0, "p_draft": 0.0, "p_verify": 0.0, "label": "No drafting", "help": "Plain decoding."},
 }
 
+# per-engine live drafting/speculation modes
+MLX_SPEC_MODES = {
+    "auto": {"label": "Auto (draft + n-gram)", "help": "Combines zero-RAM prompt-lookup n-gram matching with the loaded draft model (hybrid cascade)."},
+    "spec": {"label": "Draft model", "help": "Dual-cache speculative decoding using the loaded draft model only."},
+    "ngram": {"label": "Prompt lookup (n-gram)", "help": "Zero-RAM prompt-lookup n-gram matching over prompt + output tokens."},
+    "plain": {"label": "Plain", "help": "Standard single-token decoding without speculation."},
+}
+
+CLUSTER_SPEC_MODES = {
+    "auto": {"label": "Auto", "help": "Automatically picks DFlash-2, MTP head, draft model, or zero-RAM n-gram."},
+    "draft": {"label": "Draft model", "help": "Speculative decoding with a smaller Rank-0 MLX draft model."},
+    "ngram": {"label": "Prompt lookup (n-gram)", "help": "Zero-RAM prompt-lookup n-gram matching."},
+    "dflash2": {"label": "DFlash-2", "help": "Block-diffusion speculative decoding (when supported)."},
+    "mtp": {"label": "MTP head", "help": "Multi-token prediction head (when supported)."},
+    "off": {"label": "Plain", "help": "Standard single-token decoding without speculation."},
+}
+
 # whole-setup presets for the Settings page (applied over the current values)
 PRESETS = {
     "default": {"label": "Default", "desc": "32K context, fp16 caches, up to 6 drafts by confidence. The tested setup.",
+                "engines": ["qwen4"],
                 "values": {"ctx": 32768, "prefill_chunk": 1024, "kv8": False, "pool16": False,
-                                                "mtp": True, "drafts": 6, "p_draft": 0.95, "p_verify": 0.6}},
+                           "mtp": True, "drafts": 6, "p_draft": 0.95, "p_verify": 0.6}},
     "long100k": {"label": "Long context (~100K)",
                  "desc": "102,400 tokens: int8 attention cache, fp16 index keys, 512-token prompt chunks, text-only (leaves out vision mmproj so 100K fits in 16+8 GB VRAM). Drafting stays on.",
+                 "engines": ["qwen4"],
                  "values": {"ctx": 102400, "prefill_chunk": 512, "kv8": True, "pool16": True, "mtp": True, "mmproj": ""}},
     "long128k": {"label": "Long context (128K)",
                  "desc": "131,072 tokens: int8 attention cache, fp16 index keys, 512-token prompt chunks, text-only (fits 24L/16L split in 16+8 GB VRAM with full MTP drafting).",
+                 "engines": ["qwen4"],
                  "values": {"ctx": 131072, "prefill_chunk": 512, "kv8": True, "pool16": True, "mtp": True, "mmproj": ""}},
     "no_drafting": {"label": "No MTP head (most layers on the main GPU)",
                     "desc": "Leaves the draft head out: ~0.8 GB more room on the main GPU, plain decoding only.",
+                    "engines": ["qwen4"],
                     "values": {"mtp": False, "drafts": 0}},
+    "mlx_turbo": {"label": "Apple Silicon Turbo (Auto + Batching)",
+                  "desc": "Auto hybrid speculation (draft + zero-RAM n-gram), continuous batching enabled, 32K context.",
+                  "engines": ["mlx"],
+                  "values": {"mlx_spec_mode": "auto", "mlx_num_draft_tokens": 5, "mlx_ngram_draft_tokens": 8,
+                             "mlx_continuous_batching": True, "mlx_ctx": 32768, "mlx_kv_bits": "none"}},
+    "mlx_ngram_0ram": {"label": "Zero-RAM Prompt Lookup (N-gram)",
+                       "desc": "Prompt-lookup n-gram acceleration with 0 extra GPU memory + 8-bit KV cache for long contexts.",
+                       "engines": ["mlx"],
+                       "values": {"mlx_spec_mode": "ngram", "mlx_ngram_draft_tokens": 8,
+                                  "mlx_continuous_batching": True, "mlx_ctx": 65536, "mlx_kv_bits": "8"}},
+    "mlx_cluster_peak": {"label": "Cluster Peak RAM (Auto TP/PP)",
+                         "desc": "Keep all active weights in pooled wired RAM across Macs with SSD KV parking.",
+                         "engines": ["mlx-cluster"],
+                         "values": {"cluster_parallelism": "auto", "cluster_memory_mode": "peak_ram",
+                                    "cluster_kv_park_ssd": True, "cluster_spec_mode": "auto", "mlx_ctx": 32768}},
 }
 
 

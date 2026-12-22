@@ -107,7 +107,9 @@ export function WhizzferApp() {
   const detailName = signal("");
   const detailTab = signal<DetailTab>("overview");
   const playgroundDep = signal("");
+  const playgroundSessionId = signal("");
   const newVariantKey = signal("");
+  const newDraftModel = signal("");
   const settingsTab = signal<SettingsTab>("keys");
 
   const apiUrl = signal(initialHost.url);
@@ -249,13 +251,15 @@ export function WhizzferApp() {
     navigate("deployment");
   }
 
-  function openPlayground(name: string) {
+  function openPlayground(name: string, sessionId = "") {
     playgroundDep.set(name);
+    playgroundSessionId.set(sessionId);
     navigate("playground");
   }
 
-  function openNew(variantKey = "") {
+  function openNew(variantKey = "", draftModel = "") {
     newVariantKey.set(variantKey);
+    newDraftModel.set(draftModel);
     navigate("new");
   }
 
@@ -707,7 +711,7 @@ export function WhizzferApp() {
             <View style={{ gap: 2 }}>
               <NavBtn id="overview" label="Overview" icon={overviewIcon} />
               <NavBtn id="deployments" label="Deployments" icon={deploymentsIcon} count={overview() ? allDeps().length : undefined} />
-              <NavBtn id="cluster" label="Cluster" icon={clusterIcon} count={(overview()?.cluster?.node_count ?? 0) > 0 ? overview()!.cluster!.online_count : undefined} />
+              <NavBtn id="cluster" label="Cluster" icon={clusterIcon} count={(overview()?.cluster?.node_count ?? 0) > 0 ? (overview()!.cluster!.online_count ?? overview()!.cluster!.online_nodes ?? 0) : undefined} />
               <NavBtn id="sessions" label="Sessions" icon={sessionsIcon} count={totalSessions() > 0 ? totalSessions() : undefined} />
               <NavBtn id="playground" label="Playground" icon={playgroundIcon} />
             </View>
@@ -791,14 +795,23 @@ export function WhizzferApp() {
                   <Each of={overview()?.gpus ?? []} key={(g) => String(g.index)}>
                     {(g) => (
                       <MeterBar
-                        label={shortGpu(g().name)}
-                        rightText={`${fmtGbNum(g().mem_used_mb)} / ${fmtGbNum(g().mem_total_mb)} GB`}
+                        label={g().unified ? `${shortGpu(g().name)} · Wired` : shortGpu(g().name)}
+                        rightText={
+                          g().unified
+                            ? `${fmtGbNum(g().mem_used_mb)} / ${fmtGbNum(g().wired_limit_mb && g().wired_limit_mb! > 0 ? g().wired_limit_mb! : g().mem_total_mb)} GB`
+                            : `${fmtGbNum(g().mem_used_mb)} / ${fmtGbNum(g().mem_total_mb)} GB`
+                        }
+                        subText={
+                          g().unified && (g().system_ram_mb ?? overview()?.ram?.total_mb)
+                            ? `${fmtGbNum(g().system_ram_mb ?? overview()!.ram!.total_mb)} GB unified memory`
+                            : undefined
+                        }
                         segments={gpuMeterSegments(g())}
                         height={4}
                       />
                     )}
                   </Each>
-                  <If when={Boolean(overview()?.ram?.total_mb)}>
+                  <If when={!overview()?.gpus?.[0]?.unified && Boolean(overview()?.ram?.total_mb)}>
                     <MeterBar
                       label="Memory"
                       rightText={`${fmtGbNum(overview()!.ram!.total_mb - overview()!.ram!.free_mb)} / ${fmtGbNum(overview()!.ram!.total_mb)} GB`}
@@ -889,6 +902,7 @@ export function WhizzferApp() {
             ov={overview}
             schema={schema}
             sessions={sessions}
+            sidebarCollapsed={sidebarCollapsed}
             onBack={() => navigate("deployments")}
             onRefresh={() => pollTick()}
             onRenamed={(next) => detailName.set(next)}
@@ -905,6 +919,7 @@ export function WhizzferApp() {
             ov={overview}
             schema={schema}
             preselectVariantKey={newVariantKey()}
+            initialMlxDraft={newDraftModel()}
             onCancel={() => navigate("deployments")}
             onModels={() => navigate("models")}
             onCluster={() => navigate("cluster")}
@@ -930,7 +945,7 @@ export function WhizzferApp() {
           <SessionsView
             ov={overview}
             sessions={sessions}
-            onOpenPlayground={(dep) => openPlayground(dep)}
+            onOpenPlayground={(dep, sid) => openPlayground(dep, sid || "")}
           />
           </PageEnter>
         </If>
@@ -942,6 +957,7 @@ export function WhizzferApp() {
             ov={overview}
             sessions={sessions}
             initialDeployment={playgroundDep()}
+            initialSessionId={playgroundSessionId()}
             onRefresh={() => pollTick()}
           />
           </PageEnter>
@@ -952,7 +968,7 @@ export function WhizzferApp() {
           <ModelsView
             api={api}
             ov={overview}
-            onDeployVariant={(key) => openNew(key)}
+            onDeployVariant={(key, draft) => openNew(key, draft || "")}
             onChangeStorage={() => openSettings("storage")}
             onRefreshOverview={() => pollTick()}
           />
@@ -965,6 +981,7 @@ export function WhizzferApp() {
             api={api}
             initialTab={settingsTab()}
             onRefreshOverview={() => pollTick()}
+            onOpenCluster={() => navigate("cluster")}
           />
           </PageEnter>
         </If>

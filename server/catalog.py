@@ -30,6 +30,20 @@ def engines():
     return data()["engines"]
 
 
+def mlx_catalog():
+    return list(data().get("mlx_catalog") or [])
+
+
+def mlx_catalog_entry(repo_id):
+    r = str(repo_id or "").strip()
+    if not r:
+        return None
+    for entry in mlx_catalog():
+        if entry.get("repo_id") == r:
+            return entry
+    return None
+
+
 def engine(eid):
     return engines().get(eid)
 
@@ -123,13 +137,56 @@ def check_install(entry, paths, abspath=lambda p: p):
     return probs
 
 
+def _hf_cache_snapshot_dir(repo_id):
+    """If repo_id ('owner/repo') is cached locally in Hugging Face hub cache with weights, return snapshot path."""
+    r = str(repo_id or "").strip().strip("/")
+    if "/" not in r or r.startswith("/") or os.path.isdir(os.path.expanduser(r)):
+        return None
+    hub = os.environ.get("HF_HUB_CACHE")
+    if not hub:
+        hf_home = os.environ.get("HF_HOME")
+        hub = os.path.join(os.path.expanduser(hf_home), "hub") if hf_home else os.path.expanduser("~/.cache/huggingface/hub")
+    repo_dir = os.path.join(hub, "models--" + r.replace("/", "--"))
+    snaps_dir = os.path.join(repo_dir, "snapshots")
+    if not os.path.isdir(snaps_dir):
+        return None
+    cands = []
+    ref_main = os.path.join(repo_dir, "refs", "main")
+    if os.path.isfile(ref_main):
+        try:
+            rev = open(ref_main, encoding="utf-8").read().strip()
+            if rev:
+                cands.append(os.path.join(snaps_dir, rev))
+        except OSError:
+            pass
+    try:
+        for fn in sorted(os.listdir(snaps_dir), reverse=True):
+            p = os.path.join(snaps_dir, fn)
+            if p not in cands and os.path.isdir(p):
+                cands.append(p)
+    except OSError:
+        pass
+    for c in cands:
+        if os.path.isdir(c) and any(fn.endswith(".safetensors") for fn in os.listdir(c)):
+            return c
+    return None
+
+
 def _dir_weights_mb(path):
-    """Total size (MiB) of .safetensors files in a local model folder, or 0 if not local."""
+    """Total size (MiB) of .safetensors files in a local model folder or HF cache snapshot, or 0 if not local."""
     if not path:
         return 0.0
-    p = os.path.abspath(os.path.expanduser(str(path)))
+    raw = str(path).strip()
+    p = os.path.abspath(os.path.expanduser(raw))
     if not os.path.isdir(p):
-        return 0.0
+        snap = _hf_cache_snapshot_dir(raw)
+        if snap:
+            p = snap
+        else:
+            ent = mlx_catalog_entry(raw)
+            if ent and ent.get("size_bytes"):
+                return float(ent["size_bytes"]) / (1024 * 1024)
+            return 0.0
     tot = 0
     try:
         for fn in os.listdir(p):

@@ -8,8 +8,8 @@ const GROUP_DESC = {
   drafting: "Speculative decoding with the model's own MTP head. Every setting gives the same text. Only the speed changes.",
   m5: "Settings of the Mistral 5 engine.",
   mg: "Settings of the Muse Glimmer 1.5 engine (NVFP4 + DFlash-2).",
-  mlx: "Apple Silicon local MLX engine (mlx-lm / mlx-vlm, prompt caching, speculative draft models).",
-  "mlx-cluster": "Whizzfer Cluster distributed Apple Silicon MLX engine (TB5 RDMA jaccl / Ring TCP, TP & asymmetric PP).",
+  mlx: "Apple Silicon local MLX engine — dual-cache speculative drafting, 0-RAM n-gram lookup, continuous batching, and vision.",
+  "mlx-cluster": "Whizzfer Cluster distributed Apple Silicon MLX engine — Thunderbolt 5 RDMA / Ring TCP, TP & asymmetric PP, and SSD KV parking.",
   cluster: "Whizzfer Cluster placement, memory mode, and parallelism settings.",
   server: "Defaults used when a request does not set them.",
 };
@@ -42,6 +42,7 @@ export function fmtVal(s, v) {
   if (s.kind === "bool") return v ? "on" : "off";
   if (s.kind === "choice") { const c = (s.choices || []).find((c) => String(c.value) === String(v)); return c ? c.label : String(v); }
   if (s.key === "split" && v === -1) return "automatic";
+  if ((s.key === "drafts" || s.key === "mlx_num_draft_tokens" || s.key === "mlx_ngram_draft_tokens") && Number(v) === 0) return "Off";
   if (s.key === "ctx") return fmt(v);
   if (s.kind === "float") return fmt(v, Math.max(0, Math.min(3, (String(s.step || 0.01).split(".")[1] || "").length)));
   if (v === "" || v == null) return "(none)";
@@ -69,7 +70,8 @@ export function control(s, v) {
   }
   if (s.kind === "int" && s.lo != null && s.hi != null && s.hi - s.lo <= 7 && (s.step || 1) === 1) {
     const items = [];
-    for (let n = s.lo; n <= s.hi; n++) items.push({ value: n, label: n === 0 && s.key === "drafts" ? "Off" : String(n) });
+    const zeroOff = s.key === "drafts" || s.key === "mlx_num_draft_tokens" || s.key === "mlx_ngram_draft_tokens";
+    for (let n = s.lo; n <= s.hi; n++) items.push({ value: n, label: n === 0 && zeroOff ? "Off" : String(n) });
     return seg(items, v, { attr: `data-k="${k}" data-v`, disabled: dis });
   }
   if (s.kind === "float" && s.lo != null && s.hi != null) return `<div style="display:flex;align-items:center;gap:10px;width:100%;max-width:240px">${rangeEl(v, s.lo, s.hi, s.step || 0.01, `data-k="${k}"${dis ? " disabled" : ""}`)}<span class="val num" data-out="${k}">${fmtVal(s, v)}</span></div>`;

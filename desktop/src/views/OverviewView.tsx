@@ -5,10 +5,7 @@ import { ApiClient, OverviewResp, SchemaResp, SessionsResp } from "../api";
 import {
   DeploymentRow,
   getTotalTpsHistory,
-  getTpsHistory,
-  restartDeploymentAction,
   showToast,
-  Sparkline,
   startDeploymentAction,
   stopDeploymentAction,
 } from "../components/Shared";
@@ -21,8 +18,6 @@ import {
   Dot,
   EmptyState,
   KvRow,
-  MeterBar,
-  MeterSegment,
   MetricCell,
   PageTop,
   Panel,
@@ -31,7 +26,6 @@ import {
   useTweenedText,
 } from "../components/Ui";
 import {
-  depColor,
   depStateInfo,
   fmtBytes,
   fmtGbNum,
@@ -41,7 +35,6 @@ import {
   FONT_SANS,
   P,
   RADIUS,
-  shortGpu,
   TABULAR,
 } from "../theme";
 
@@ -96,7 +89,7 @@ export function OverviewView(props: {
   sessions: () => SessionsResp | null;
   serverError: () => string;
   onRefresh: () => void;
-  onNavigate: (page: "deployments" | "new" | "settings" | "system" | "models") => void;
+  onNavigate: (page: "deployments" | "new" | "settings" | "system" | "models" | "cluster") => void;
   onOpenDeployment: (name: string, tab?: "overview" | "logs") => void;
   onChatDeployment: (name: string) => void;
   onOpenSettingsTab: (tab: "keys" | "network" | "storage") => void;
@@ -134,17 +127,6 @@ export function OverviewView(props: {
   const idleCount = computed(() => deps().filter((d) => depStateInfo(d).key === "idle").length);
   const startingCount = computed(() => deps().filter((d) => depStateInfo(d).key === "starting").length);
 
-  const throughputTps = computed(() => {
-    const t = props.ov()?.totals?.decode_tps;
-    if (t != null) return t;
-    return deps().reduce((a, d) => a + (depStateInfo(d).key === "live" ? d.status.decode_tps ?? 0 : 0), 0);
-  });
-
-  const thruHistory = computed(() => {
-    const active = servingNames()[0];
-    return active ? getTpsHistory(active) : [];
-  });
-
   const kvBytes = computed(() => {
     const list = props.sessions()?.sessions;
     if (!list) return null;
@@ -152,12 +134,17 @@ export function OverviewView(props: {
   });
 
   const onGpuSessions = computed(() => (props.sessions()?.sessions ?? []).filter((s) => s.where === "gpu").length);
+  const onSsdSessions = computed(() => (props.sessions()?.sessions ?? []).filter((s) => s.where === "ssd").length);
+  const inRamSessions = computed(() =>
+    Math.max(0, (props.sessions()?.sessions?.length ?? 0) - onGpuSessions() - onSsdSessions()),
+  );
   const totalSessionsCount = computed(() => props.ov()?.totals?.sessions ?? props.sessions()?.sessions?.length ?? 0);
 
   const snippetText = computed(() =>
     buildSnippet(snipLang(), baseUrl(), activeSnipModel(), Boolean(ep()?.require_api_key)),
   );
 
+  const isUnified = computed(() => Boolean(props.ov()?.gpus?.[0]?.unified));
   const gpuFreeMb = computed(() =>
     (props.ov()?.gpus ?? []).reduce((a, g) => a + Math.max(0, (g.mem_total_mb || 0) - (g.mem_used_mb || 0)), 0),
   );
@@ -171,7 +158,9 @@ export function OverviewView(props: {
       `${n} deployment${n === 1 ? "" : "s"}`,
       serving > 0 ? `${serving} serving` : "None running",
     ];
-    if ((props.ov()?.gpus?.length ?? 0) > 0) parts.push(`${fmtGbNum(gpuFreeMb())} GB GPU memory free`);
+    if ((props.ov()?.gpus?.length ?? 0) > 0) {
+      parts.push(`${fmtGbNum(gpuFreeMb())} GB ${isUnified() ? "wired budget free" : "GPU memory free"}`);
+    }
     const reqs = props.ov()?.totals?.requests ?? 0;
     if (reqs > 0) parts.push(`${fmtNum(reqs)} request${reqs === 1 ? "" : "s"} since start`);
     return parts.join("  ·  ");
@@ -246,6 +235,37 @@ export function OverviewView(props: {
         <View style={{ paddingHorizontal: 24, paddingTop: 8, paddingBottom: 24, gap: 16, maxWidth: 1220, width: "100%", alignSelf: "center" }}>
           <If when={Boolean(props.serverError())}>
             <Banner tone="err" text={`The Whizzfer server is not answering (${props.serverError()}). Retrying…`} />
+          </If>
+
+          {/* Whizzfer Cluster summary banner when nodes are registered */}
+          <If when={(props.ov()?.cluster?.node_count ?? 0) > 0}>
+            <Panel>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  paddingHorizontal: 16,
+                  paddingVertical: 11,
+                }}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 10, flexWrap: "wrap", flex: 1, minWidth: 0 }}>
+                  <Dot kind={(props.ov()?.cluster?.online_count ?? props.ov()?.cluster?.online_nodes ?? 0) > 0 ? "ok" : "warn"} size={7} />
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 13, fontWeight: 600, color: P().fg }}>
+                    Whizzfer Cluster
+                  </Text>
+                  <Badge
+                    label={props.ov()?.cluster?.rdma_ready ? "TB5 RDMA · jaccl" : "Thunderbolt / Ring TCP"}
+                    tone={props.ov()?.cluster?.rdma_ready ? "accent" : "plain"}
+                  />
+                  <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, color: P()["fg-2"], fontVariant: TABULAR }}>
+                    {`${props.ov()!.cluster!.online_count ?? props.ov()!.cluster!.online_nodes ?? 0} / ${props.ov()!.cluster!.node_count} Macs online · ${fmtNum(props.ov()!.cluster!.pooled_wired_gb, 1)} GB pooled wired`}
+                  </Text>
+                </View>
+                <Btn label="Open Cluster ›" variant="ghost" compact={true} onPress={() => props.onNavigate("cluster")} />
+              </View>
+            </Panel>
           </If>
 
           {/* Live panel: always present so its place is familiar before anything runs */}
@@ -389,7 +409,13 @@ export function OverviewView(props: {
                   liveScope()
                     ? "Cached conversations"
                     : props.sessions()
-                    ? `${onGpuSessions()} on GPU · ${Math.max(0, (props.sessions()?.sessions.length ?? 0) - onGpuSessions())} in RAM`
+                    ? [
+                        `${onGpuSessions()} ${isUnified() ? "active" : "on GPU"}`,
+                        inRamSessions() > 0 ? `${inRamSessions()} in RAM` : "",
+                        onSsdSessions() > 0 ? `${onSsdSessions()} on SSD` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")
                     : "Cached conversations"
                 }
                 borderRight={true}

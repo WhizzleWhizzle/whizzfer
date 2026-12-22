@@ -30,6 +30,7 @@ export function SettingsView(props: {
   api: () => ApiClient;
   initialTab?: SettingsTab;
   onRefreshOverview: () => void;
+  onOpenCluster?: () => void;
 }) {
   const tab = signal<SettingsTab>(props.initialTab ?? "keys");
   const ws = signal<WorkspaceResp | null>(null);
@@ -477,7 +478,7 @@ export function SettingsView(props: {
                       <Input
                         value={allowedHosts()}
                         onChange={(e) => allowedHosts.set(e.value)}
-                        placeholder="e.g. mypc.tail1234.ts.net"
+                        placeholder="e.g. mac-studio.tail1234.ts.net"
                         style={{
                           height: 32,
                           paddingHorizontal: 10,
@@ -528,15 +529,23 @@ export function SettingsView(props: {
                         backgroundColor: P()["surface-2"],
                         borderWidth: 1,
                         borderColor: P().line,
-                        gap: 4,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
                       }}
                     >
-                      <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg }}>
-                        Whizzfer Cluster (Apple Silicon)
-                      </Text>
-                      <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
-                        Manage Thunderbolt 5 RDMA, Bonjour peer discovery, pairing tokens, and per-node wired RAM limits from the Cluster tab.
-                      </Text>
+                      <View style={{ flex: 1, gap: 4 }}>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 12.5, fontWeight: 500, color: P().fg }}>
+                          Whizzfer Cluster (Apple Silicon)
+                        </Text>
+                        <Text style={{ fontFamily: FONT_SANS, fontSize: 11.5, color: P()["fg-3"] }}>
+                          Manage Thunderbolt 5 RDMA, Bonjour peer discovery, pairing tokens, and per-node wired RAM limits from the Cluster tab.
+                        </Text>
+                      </View>
+                      <If when={Boolean(props.onOpenCluster)}>
+                        <Btn label="Manage Cluster" variant="secondary" compact={true} onPress={() => props.onOpenCluster?.()} />
+                      </If>
                     </View>
 
                     <View style={{ flexDirection: "row", justifyContent: "flex-end" }}>
