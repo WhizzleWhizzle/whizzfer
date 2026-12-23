@@ -279,6 +279,10 @@ def _prefill_chunks(
     checkpoint_at = 0
     if on_checkpoint and any(type(c).__name__ == "ArraysCache" for c in cache):
         checkpoint_at = max(0, int(tokens.size) - 4)
+        if checkpoint_at == 0:
+            # A repeated prompt may have only the suffix left. Save the
+            # restored prefix again before the first step advances it.
+            on_checkpoint(cache)
     done = 0
     rem = tokens
     while rem.size > 1:

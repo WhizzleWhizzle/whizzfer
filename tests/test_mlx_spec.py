@@ -424,6 +424,13 @@ class TestPrefillKeepaliveAndPersistence(unittest.TestCase):
         self.assertEqual(sess["_draft_tail_ids"], followup[reused:])
         reference, _ = _plain_greedy(eng.text_model, followup, 6, eos_ids=())
         self.assertEqual(generated, reference)
+        # A four-token tail starts at the checkpoint. Every repeat must
+        # preserve it for the next one, on both models.
+        for _ in range(3):
+            reused, generated = run_turn(followup)
+            self.assertEqual(reused, len(followup) - 4)
+            self.assertEqual(sess["_draft_tail_ids"], followup[-4:])
+            self.assertEqual(generated, reference)
         edited = followup.copy()
         edited[5] = 83
         self.assertEqual(run_turn(edited)[0], 0)
@@ -522,14 +529,10 @@ class TestPrefillKeepaliveAndPersistence(unittest.TestCase):
             d_offset = next(c.offset for c in d_cache if hasattr(c, "offset"))
             self.assertEqual(d_offset, 0)
 
-    def test_serve_mlx_keepalive_responses_error_and_early_kv_commit(self):
+    def _start_tiny_server(self):
         import collections
-        import http.client
-        import io
-        import json
         import threading
         import time
-        from contextlib import redirect_stderr
         from mlx_lm.models import cache as cache_mod
 
         import responses_api as rapi
@@ -607,6 +610,63 @@ class TestPrefillKeepaliveAndPersistence(unittest.TestCase):
         t.start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
+        return eng, port
+
+    def test_responses_reasoning_off_is_explicit_and_qwen_only(self):
+        import json
+        from urllib.request import Request, urlopen
+        from unittest.mock import Mock
+
+        eng, port = self._start_tiny_server()
+        template = Mock(return_value="test prompt")
+        eng.tokenizer.apply_chat_template = template
+        for model_type, effort, expected in [
+            ("qwen3_5", "none", False),
+            ("qwen3_5", "low", None),
+            ("qwen3_5", None, None),
+            ("llama", "none", None),
+        ]:
+            with self.subTest(model=model_type, effort=effort):
+                eng.config_obj = {"model_type": model_type}
+                body = {"input": "Say OK", "max_output_tokens": 2, "store": False}
+                if effort:
+                    body["reasoning"] = {"effort": effort}
+                req = Request(f"http://127.0.0.1:{port}/v1/responses",
+                              data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+                with urlopen(req, timeout=10) as response:
+                    self.assertIn(json.load(response)["status"], ("completed", "incomplete"))
+                self.assertIs(template.call_args.kwargs.get("enable_thinking"), expected)
+                if effort == "low":
+                    self.assertEqual(template.call_args.kwargs["reasoning_effort"], "low")
+
+    def test_speculative_eos_is_counted_but_never_decoded(self):
+        from unittest.mock import Mock, patch
+
+        eng, _ = self._start_tiny_server()
+        tok = eng.text_tokenizer
+        tok.eos_token_ids = {90, 91}
+        tok.decode = Mock(side_effect=lambda ids: "OK" if ids == [1] else "<|im_end|>")
+        for buffered in (False, True):
+            tok.detokenizer = Mock(last_segment="OK") if buffered else None
+            if buffered:
+                tok.detokenizer.finalize.side_effect = lambda: setattr(tok.detokenizer, "last_segment", "")
+            with patch.object(mlx_spec, "speculative_generate_tokens",
+                              return_value=[(1, False, "target"), (91, True, "draft")]):
+                rows = list(eng.generate_stream([], "", [1, 2], [], None, 6, 0.0, 1.0, 0, 0.0, 1.0))
+            self.assertEqual([(piece, token) for piece, token, *_ in rows], [("OK", 1), ("", 91)])
+            if buffered:
+                tok.detokenizer.add_token.assert_called_once_with(1)
+        tok.decode.assert_called_once_with([1])
+
+    def test_serve_mlx_keepalive_responses_error_and_early_kv_commit(self):
+        import http.client
+        import io
+        import json
+        import time
+        from contextlib import redirect_stderr
+
+        eng, port = self._start_tiny_server()
+        target = eng.model
 
         orig_keepalive = serve_mlx.PREFILL_KEEPALIVE_S
         orig_gen = eng.generate_stream

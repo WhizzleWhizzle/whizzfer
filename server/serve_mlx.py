@@ -1039,8 +1039,13 @@ class MLXEngine:
                 should_abort=should_abort,
                 report=report,
             )
+            eos_ids = mlx_spec._eos_id_set(text_tok)
             for tok_id, from_draft, _src in gen:
-                if use_detok:
+                # Keep EOS in token accounting and cache history, but never
+                # feed it to the text decoder (including buffered decoders).
+                if tok_id in eos_ids:
+                    piece = ""
+                elif use_detok:
                     detok.add_token(tok_id)
                     piece = detok.last_segment
                 elif hasattr(text_tok, "decode"):
@@ -1216,6 +1221,12 @@ def make_handler(eng, port, defaults):
                 return self._err(400, "images were sent, but this MLX model is text-only (load a VLM model for vision)")
 
             kw_tpl = dict(body.get("chat_template_kwargs") or {})
+            if resp_req is not None and resp_req.effort == "none":
+                # Qwen's template ignores reasoning_effort="off". The parser
+                # format alone is insufficient because it defaults to qwen4.
+                model_type = eng.config_obj.get("model_type") or eng.model_ref
+                if "qwen" in str(model_type).lower():
+                    kw_tpl["enable_thinking"] = False
             reasoning_obj = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
             if body.get("reasoning_effort") or reasoning_obj.get("effort"):
                 kw_tpl.setdefault("reasoning_effort", body.get("reasoning_effort") or reasoning_obj.get("effort"))
