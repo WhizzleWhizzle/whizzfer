@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Sequence, Set, Tuple
 
 import mlx.core as mx
@@ -82,6 +82,10 @@ def _compiled_log_softmax(logits: mx.array) -> mx.array:
     return logits - mx.logsumexp(logits, axis=-1, keepdims=True)
 
 
+DEFAULT_PREFILL_STEP_SIZE = 2048
+DEFAULT_DRAFT_PREFILL_MAX_TOKENS = 16384
+
+
 @dataclass
 class SpecDecodeReport:
     """Per-request telemetry for speculative / n-gram decoding."""
@@ -100,8 +104,10 @@ class SpecDecodeReport:
     replays: int = 0
     zero_replay_commits: int = 0
     skipped_low_conf: int = 0
+    draft_skipped_large_prefill: bool = False
     prompt_tps: float = 0.0
     generation_tps: float = 0.0
+    committed_gen_tokens: List[int] = field(default_factory=list)
 
     @property
     def accept_rate(self) -> float:
@@ -109,7 +115,7 @@ class SpecDecodeReport:
 
     def to_drafting_dict(self, total_out: int) -> Dict[str, Any]:
         rate = self.accept_rate
-        return {
+        out: Dict[str, Any] = {
             "mode": self.mode,
             "proposed": self.proposed,
             "accepted": self.accepted,
@@ -124,6 +130,9 @@ class SpecDecodeReport:
             "replays": self.replays,
             "zero_replay_commits": self.zero_replay_commits,
         }
+        if self.draft_skipped_large_prefill:
+            out["draft_skipped_large_prefill"] = True
+        return out
 
 
 class PromptLookupNgram:
@@ -254,15 +263,30 @@ def _prefill_chunks(
     tokens: mx.array,
     cache: List[Any],
     *,
-    step_size: int = 512,
+    step_size: int = DEFAULT_PREFILL_STEP_SIZE,
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = 0,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+    on_checkpoint: Optional[Callable[[List[Any]], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
 ) -> mx.array:
     """Prefill `tokens[:-1]` into `cache` in bounded chunks and return final anchor `tokens[-1:]`."""
+    total = max(0, int(tokens.size) - 1)
+    # The next turn can replace the generation suffix (e.g. Qwen's
+    # <think> and newline). Leave four tokens, including the decode anchor,
+    # outside a single recurrent checkpoint. Pure KV caches can trim directly.
+    checkpoint_at = 0
+    if on_checkpoint and any(type(c).__name__ == "ArraysCache" for c in cache):
+        checkpoint_at = max(0, int(tokens.size) - 4)
+    done = 0
     rem = tokens
     while rem.size > 1:
+        if should_abort is not None and should_abort():
+            break
         step = min(step_size, int(rem.size) - 1)
+        if done < checkpoint_at:
+            step = min(step, checkpoint_at - done)
         model(rem[:step][None], cache=cache)
         if kv_bits is not None and _maybe_quantize_kv_cache is not None:
             _maybe_quantize_kv_cache(
@@ -273,6 +297,11 @@ def _prefill_chunks(
             )
         mx.eval([c.state for c in cache])
         rem = rem[step:]
+        done += step
+        if done == checkpoint_at and on_checkpoint:
+            on_checkpoint(cache)
+        if on_progress is not None:
+            on_progress(done, total)
     return rem
 
 
@@ -339,7 +368,12 @@ def speculative_generate_tokens(
     temp: float = 0.0,
     kv_bits: Optional[int] = None,
     kv_group_size: int = 64,
-    prefill_step_size: int = 512,
+    prefill_step_size: int = DEFAULT_PREFILL_STEP_SIZE,
+    draft_prefill_max_tokens: int = DEFAULT_DRAFT_PREFILL_MAX_TOKENS,
+    on_prefill_progress: Optional[Callable[[int, int], None]] = None,
+    on_prefill_done: Optional[Callable[[], None]] = None,
+    on_checkpoint: Optional[Callable[[List[Any]], None]] = None,
+    should_abort: Optional[Callable[[], bool]] = None,
     seed: Optional[int] = None,
     eos_token_ids: Optional[Iterable[int]] = None,
     report: Optional[SpecDecodeReport] = None,
@@ -357,17 +391,14 @@ def speculative_generate_tokens(
     rng = np.random.default_rng(int(seed) if seed is not None else int(time.time_ns() & 0xFFFFFFFF))
     eos_set = _eos_id_set(tokenizer, eos_token_ids)
 
+    full_prompt = [int(t) for t in prompt_ids]
+    target_tail = [int(t) for t in (tail_ids if tail_ids is not None else full_prompt)]
+    if not target_tail:
+        return rep
+
     mode_l = str(mode or "auto").strip().lower()
     use_draft = (draft_model is not None) and (int(num_draft_tokens) > 0) and mode_l in ("auto", "hybrid", "spec", "draft")
     use_ngram = (int(ngram_draft_tokens) > 0) and mode_l in ("auto", "hybrid", "ngram")
-    if use_draft and use_ngram:
-        rep.mode = "hybrid"
-    elif use_draft:
-        rep.mode = "spec"
-    elif use_ngram:
-        rep.mode = "ngram"
-    else:
-        rep.mode = "plain"
 
     model_cache = prompt_cache if prompt_cache is not None else make_prompt_cache(model)
     if not can_rollback_caches(model_cache):
@@ -378,16 +409,33 @@ def speculative_generate_tokens(
     target_replay_costly = target_recurrent and not target_zero_replay
 
     d_cache = None
+    d_tail: List[int] = []
     if use_draft:
-        d_cache = draft_cache if draft_cache is not None else make_prompt_cache(draft_model)
-        if not can_rollback_caches(d_cache):
+        d_tail = [int(t) for t in (draft_tail_ids if draft_tail_ids is not None else target_tail)]
+        max_dp = int(draft_prefill_max_tokens)
+        if max_dp > 0 and (len(target_tail) > max_dp or len(d_tail) > max_dp):
+            # Skip redundant neural draft prefill on large cold prompts and fall back to zero-RAM n-gram lookup
             use_draft = False
             d_cache = None
+            d_tail = []
+            rep.draft_skipped_large_prefill = True
+            if int(ngram_draft_tokens) > 0:
+                use_ngram = True
+        else:
+            d_cache = draft_cache if draft_cache is not None else make_prompt_cache(draft_model)
+            if not can_rollback_caches(d_cache):
+                use_draft = False
+                d_cache = None
+                d_tail = []
 
-    full_prompt = [int(t) for t in prompt_ids]
-    target_tail = [int(t) for t in (tail_ids if tail_ids is not None else full_prompt)]
-    if not target_tail:
-        return rep
+    if use_draft and use_ngram:
+        rep.mode = "hybrid"
+    elif use_draft:
+        rep.mode = "spec"
+    elif use_ngram:
+        rep.mode = "ngram"
+    else:
+        rep.mode = "plain"
 
     # Seed zero-RAM n-gram lookup with the FULL prompt (including reused prefix!)
     ngram_index: Optional[PromptLookupNgram] = None
@@ -414,6 +462,7 @@ def speculative_generate_tokens(
 
     # Prefill un-cached prompt tails into target (and draft) caches
     t_pf0 = time.perf_counter()
+    target_prefill_total = max(0, len(target_tail) - 1)
     y = _prefill_chunks(
         model,
         mx.array(target_tail, dtype=mx.uint32),
@@ -421,23 +470,44 @@ def speculative_generate_tokens(
         step_size=prefill_step_size,
         kv_bits=kv_bits,
         kv_group_size=kv_group_size,
+        on_progress=on_prefill_progress,
+        on_checkpoint=on_checkpoint,
+        should_abort=should_abort,
     )
+    if should_abort is not None and should_abort():
+        return rep
 
     draft_pending: List[int] = []
     if use_draft and d_cache is not None:
-        d_tail = [int(t) for t in (draft_tail_ids if draft_tail_ids is not None else target_tail)]
         if d_tail:
+            draft_cb = (
+                (lambda _d, _t: on_prefill_progress(target_prefill_total, target_prefill_total))
+                if on_prefill_progress is not None
+                else None
+            )
             dy_arr = _prefill_chunks(
                 draft_model,
                 mx.array(d_tail, dtype=mx.uint32),
                 d_cache,
                 step_size=prefill_step_size,
+                on_progress=draft_cb,
+                on_checkpoint=on_checkpoint,
+                should_abort=should_abort,
             )
+            if should_abort is not None and should_abort():
+                return rep
             draft_pending = [int(dy_arr.item())]
         else:
             draft_pending = [int(y.item())]
     t_pf1 = time.perf_counter()
     rep.prompt_tps = max(1, len(target_tail)) / max(t_pf1 - t_pf0, 1e-6)
+    if on_prefill_done is not None:
+        on_prefill_done()
+    if should_abort is not None and should_abort():
+        return rep
+
+    y_tok_id = target_tail[-1]
+    y_is_generated = False
 
     history_tokens = mx.array(full_prompt[:-1], dtype=mx.uint32) if len(full_prompt) > 1 else mx.array([], dtype=mx.uint32)
     max_draft_k = max(0, int(num_draft_tokens))
@@ -719,6 +789,11 @@ def speculative_generate_tokens(
                 model(accepted_prefix[None], cache=model_cache)
                 mx.eval([c.state for c in model_cache])
 
+        if y_is_generated:
+            rep.committed_gen_tokens.append(y_tok_id)
+        if kept_accepted:
+            rep.committed_gen_tokens.extend(kept_accepted)
+
         # ---- Step G: O(1) Zero-Replay Draft Cache Sync!
         if use_draft and d_cache is not None:
             if cand_source == "draft" and draft_snap is not None and draft_step_pending is not None:
@@ -783,6 +858,8 @@ def speculative_generate_tokens(
             else consumed
         )
         y = mx.array([bonus_tok], dtype=mx.uint32)
+        y_tok_id = bonus_tok
+        y_is_generated = True
 
         if hit_eos or ntoks >= max_tokens:
             break

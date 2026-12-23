@@ -20,6 +20,7 @@ if str(SERVER_DIR) not in sys.path:
 import mlx_batch  # noqa: E402
 import mlx_gdn_checkpoint  # noqa: E402
 import mlx_spec  # noqa: E402
+import serve_mlx  # noqa: E402
 import settings as cfg  # noqa: E402
 
 
@@ -373,6 +374,436 @@ class TestDualCacheSpeculativeAndNgram(unittest.TestCase):
                 ref_no_eos = [t for t in ref if t != 0]
                 self.assertEqual(got, ref_no_eos, msg=f"{name} batch req {idx} mismatch")
             self.assertGreaterEqual(runner.stats_dict()["peak_batch_size"], 2)
+
+
+class _ForbiddenDraftModel:
+    """Draft model stub that fails the test if ever invoked."""
+
+    def __call__(self, *args, **kwargs):
+        raise AssertionError("draft_model should have been skipped for large cold prefill")
+
+
+class TestPrefillKeepaliveAndPersistence(unittest.TestCase):
+    def test_recurrent_followup_rewinds_target_and_draft_only_for_matching_prefix(self):
+        import collections
+        import threading
+        from mlx_lm.models import cache as cache_mod
+
+        eng = serve_mlx.MLXEngine.__new__(serve_mlx.MLXEngine)
+        eng.state_lock = threading.Lock()
+        eng.sessions_map = collections.OrderedDict()
+        eng.max_sessions = 2
+        eng.max_kv_size = 0
+        eng.kv_bits_raw = "none"
+        eng.kv_group_size = 64
+        eng._cache_mod = cache_mod
+        eng.text_model = _build_tiny_qwen3_5(seed=160)
+        eng.draft_model = _build_tiny_qwen3_5(seed=161)
+        eng.text_tokenizer = _DummyTokenizer(eos_ids=())
+        eng.is_vlm = False
+        eng.spec_mode = "auto"
+        eng.num_draft_tokens = 2
+        eng.ngram_draft_tokens = 4
+
+        def run_turn(prompt):
+            _, sess, reused, tail = eng.prepare_session_cache(prompt, req_sid="followup")
+            generated = [tok for _, tok, _, _ in eng.generate_stream(
+                [], "", tail, [], sess, 6, 0.0, 1.0, 0, 0.0, 1.0
+            )]
+            eng.commit_session_cache(sess, prompt + generated)
+            return reused, generated
+
+        # The template drops the two final thinking tokens on the next turn.
+        prefix = list(range(1, 33))
+        self.assertEqual(run_turn(prefix + [71, 72])[0], 0)
+        followup = prefix + [51, 52, 53, 54, 55, 56, 71, 72]
+        reused, generated = run_turn(followup)
+        self.assertGreater(reused, 0)
+        self.assertLessEqual(reused, len(prefix))
+        sess = eng.sessions_map["followup"]
+        self.assertEqual(sess["_draft_tail_ids"], followup[reused:])
+        reference, _ = _plain_greedy(eng.text_model, followup, 6, eos_ids=())
+        self.assertEqual(generated, reference)
+        edited = followup.copy()
+        edited[5] = 83
+        self.assertEqual(run_turn(edited)[0], 0)
+        self.assertEqual(sess["_draft_tail_ids"], edited)
+
+    def test_prefill_default_chunk_size_and_progress_callbacks(self):
+        import inspect
+
+        self.assertEqual(mlx_spec.DEFAULT_PREFILL_STEP_SIZE, 2048)
+        self.assertEqual(
+            inspect.signature(mlx_spec._prefill_chunks).parameters["step_size"].default,
+            2048,
+        )
+        self.assertEqual(
+            inspect.signature(mlx_spec.speculative_generate_tokens).parameters["prefill_step_size"].default,
+            2048,
+        )
+
+        target = _build_tiny_qwen3_5(seed=131)
+        tok = _DummyTokenizer(eos_ids=(0,))
+        prompt = [((i % 20) + 1) for i in range(25)]
+        ref, _ = _plain_greedy(target, prompt, max_tokens=8, eos_ids=(0,))
+
+        events = []
+        progress = []
+
+        def on_prog(done, total):
+            progress.append((done, total))
+
+        def on_done():
+            events.append("prefill_done")
+
+        t_cache = make_prompt_cache(target)
+        rep = mlx_spec.SpecDecodeReport()
+        got = []
+        for tid, _fd, _src in mlx_spec.speculative_generate_tokens(
+            target,
+            tok,
+            prompt,
+            prompt_cache=t_cache,
+            mode="ngram",
+            prefill_step_size=8,
+            on_prefill_progress=on_prog,
+            on_prefill_done=on_done,
+            max_tokens=8,
+            temp=0.0,
+            report=rep,
+        ):
+            if not got:
+                events.append("first_token")
+            got.append(tid)
+
+        self.assertEqual(got, ref)
+        self.assertEqual(progress, [(8, 24), (16, 24), (24, 24)])
+        self.assertEqual(events, ["prefill_done", "first_token"])
+        # Verify committed_gen_tokens matches actual cache offset
+        cached_len = next(c.offset for c in t_cache if hasattr(c, "offset"))
+        self.assertEqual(len(prompt) + len(rep.committed_gen_tokens), cached_len)
+
+    def test_large_cold_prompt_skips_draft_and_falls_back_to_ngram(self):
+        target = _build_tiny_qwen3_5(seed=141)
+        tok = _DummyTokenizer(eos_ids=(0,))
+        # Prompt of 24 tokens (> threshold 16) with repeating pattern so n-gram lookup triggers
+        prompt = [2, 3, 4, 5, 6, 7, 8, 9] * 3
+        ref, _ = _plain_greedy(target, prompt, max_tokens=10, eos_ids=(0,))
+
+        for mode in ("auto", "spec"):
+            rep = mlx_spec.SpecDecodeReport()
+            t_cache = make_prompt_cache(target)
+            d_cache = make_prompt_cache(_build_tiny_qwen3_5(seed=142))
+            got = [
+                tid
+                for tid, _fd, _src in mlx_spec.speculative_generate_tokens(
+                    target,
+                    tok,
+                    prompt,
+                    prompt_cache=t_cache,
+                    draft_model=_ForbiddenDraftModel(),
+                    draft_cache=d_cache,
+                    mode=mode,
+                    num_draft_tokens=4,
+                    ngram_draft_tokens=6,
+                    draft_prefill_max_tokens=16,
+                    prefill_step_size=8,
+                    max_tokens=10,
+                    temp=0.0,
+                    report=rep,
+                )
+            ]
+            self.assertEqual(got, ref, msg=f"mismatch in mode={mode}")
+            self.assertTrue(rep.draft_skipped_large_prefill)
+            self.assertEqual(rep.mode, "ngram")
+            self.assertEqual(rep.draft_steps, 0)
+            self.assertGreater(rep.ngram_hits, 0)
+            # Draft cache was never prefilled
+            d_offset = next(c.offset for c in d_cache if hasattr(c, "offset"))
+            self.assertEqual(d_offset, 0)
+
+    def test_serve_mlx_keepalive_responses_error_and_early_kv_commit(self):
+        import collections
+        import http.client
+        import io
+        import json
+        import threading
+        import time
+        from contextlib import redirect_stderr
+        from mlx_lm.models import cache as cache_mod
+
+        import responses_api as rapi
+
+        target = _build_tiny_qwen3_5(seed=151)
+
+        class _SimpleTok:
+            # Random tiny models can emit token zero. Force a predictable
+            # length stop so the disconnect and retry cases exercise all steps.
+            eos_token_ids = set()
+            eos_token_id = None
+
+            def encode(self, s):
+                return [((ord(ch) % 40) + 1) for ch in s] or [1, 2, 3]
+
+            def decode(self, ids):
+                return "".join(chr(65 + (int(i) % 26)) for i in ids)
+
+        # Build a lightweight MLXEngine instance without downloading HF models
+        eng = serve_mlx.MLXEngine.__new__(serve_mlx.MLXEngine)
+        eng.values = {}
+        eng.model_ref = "tiny-qwen35"
+        eng.draft_ref = ""
+        eng.ctx = 2048
+        eng.spec_mode = "auto"
+        eng.num_draft_tokens = 0
+        eng.ngram_draft_tokens = 4
+        eng.continuous_batching = False
+        eng.kv_bits_raw = "none"
+        eng.kv_group_size = 64
+        eng.max_kv_size = 0
+        eng.temp = 0.0
+        eng.top_p = 1.0
+        eng.top_k = 0
+        eng.min_p = 0.0
+        eng.repeat_penalty = 1.0
+        eng.trust_remote_code = False
+        eng.lock = threading.Lock()
+        eng.state_lock = threading.Lock()
+        eng._inflight = 0
+        eng.started = time.time()
+        eng.loaded_s = 0.01
+        eng.active = None
+        eng.history = collections.deque(maxlen=32)
+        eng.totals = {
+            "requests": 0, "prompt_tokens": 0, "reused_tokens": 0, "completion_tokens": 0,
+            "draft_proposed": 0, "draft_accepted": 0, "verify_passes": 0,
+        }
+        eng.sessions_map = collections.OrderedDict()
+        eng.max_sessions = 4
+        eng.current_sid = None
+        eng.resp_store = rapi.Store()
+        eng.resp_sessions = {}
+        eng.config_obj = {}
+        eng.resolved_ref = "tiny-qwen35"
+        eng.parse_fmt = "qwen4"
+        eng.is_vlm = False
+        eng.model = target
+        eng.text_model = target
+        eng.tokenizer = _SimpleTok()
+        eng.text_tokenizer = eng.tokenizer
+        eng.processor = None
+        eng.draft_model = None
+        eng._mlx_lm = None
+        eng._mlx_vlm = None
+        eng._cache_mod = cache_mod
+        eng.batch_runner = None
+
+        defaults = {"max_tokens": 32, "allowed_hosts": "127.0.0.1,localhost"}
+        srv = serve_mlx.Server(("127.0.0.1", 0), serve_mlx.make_handler(eng, 0, defaults))
+        port = srv.server_address[1]
+        # Re-bind handler with actual assigned port for Host guard
+        srv.RequestHandlerClass = serve_mlx.make_handler(eng, port, defaults)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        orig_keepalive = serve_mlx.PREFILL_KEEPALIVE_S
+        orig_gen = eng.generate_stream
+        self.addCleanup(lambda: setattr(serve_mlx, "PREFILL_KEEPALIVE_S", orig_keepalive))
+
+        # 1) SSE keepalive emitted during slow prefill on /v1/responses + early KV commit on disconnect
+        serve_mlx.PREFILL_KEEPALIVE_S = 0.03
+        prefill_seen = []
+
+        def slow_gen_stream(*args, **kwargs):
+            orig_cb = kwargs.get("on_prefill_progress")
+            orig_done = kwargs.get("on_prefill_done")
+
+            def slow_cb(done, total):
+                time.sleep(0.05)
+                if orig_cb:
+                    orig_cb(done, total)
+
+            def slow_done():
+                time.sleep(0.05)
+                if orig_done:
+                    orig_done()
+                prefill_seen.append(dict(eng.sessions_map[eng.current_sid]))
+
+            kwargs["on_prefill_progress"] = slow_cb
+            kwargs["on_prefill_done"] = slow_done
+            yield from orig_gen(*args, **kwargs)
+
+        eng.generate_stream = slow_gen_stream
+
+        def assert_token_limit(raw_stream, limit):
+            events = [json.loads(line[6:]) for line in raw_stream.splitlines() if line.startswith("data: ")]
+            self.assertEqual(events[-1]["type"], "response.incomplete")
+            response = events[-1]["response"]
+            self.assertEqual(response["incomplete_details"], {"reason": "max_output_tokens"})
+            self.assertEqual(response["usage"]["output_tokens"], limit)
+
+        prompt_text = "hello world repeated context " * 3
+        req_body = json.dumps({
+            "model": "mlx-local",
+            "input": prompt_text,
+            "stream": True,
+            "max_output_tokens": 6,
+            "temperature": 0.0,
+            "reasoning": {"effort": "none"},
+        }).encode("utf-8")
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("POST", "/v1/responses", body=req_body, headers={"Content-Type": "application/json", "X-Session-Id": "sess-ka"})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8")
+        conn.close()
+
+        self.assertEqual(resp.status, 200)
+        self.assertIn(": keepalive\n\n", raw)
+        self.assertIn("event: response.created", raw)
+        assert_token_limit(raw, 6)
+        # Early commit already saved prompt tokens into session before generation finished
+        self.assertTrue(prefill_seen)
+        self.assertGreater(prefill_seen[0]["n_tokens"], 20)
+
+        # 2) Client disconnects right after prefill (before generation finishes):
+        #    KV cache MUST remain persisted and reused on retry!
+        eng.evict_sessions(sid="sess-ka")
+        # Use KVCache model here so mid-generation disconnect after Token 1 can also trim back to prompt_ids[:-1]
+        kv_target = _build_tiny_qwen3(seed=152)
+        eng.model = kv_target
+        eng.text_model = kv_target
+        eng.generate_stream = orig_gen
+
+        def disconnect_after_prefill(*args, **kwargs):
+            # Let prefill run normally, then pause after first token so client can close socket
+            first = True
+            for item in orig_gen(*args, **kwargs):
+                yield item
+                if first:
+                    first = False
+                    time.sleep(0.15)
+
+        eng.generate_stream = disconnect_after_prefill
+        conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn2.request("POST", "/v1/responses", body=req_body, headers={"Content-Type": "application/json", "X-Session-Id": "sess-disc"})
+        resp2 = conn2.getresponse()
+        # Read first chunk (response.created/in_progress + first delta) then drop socket
+        while line := resp2.readline():
+            if line.startswith(b"event: response.output_text.delta"):
+                break
+        self.assertTrue(line)
+        resp2.close()
+        conn2.close()
+        # Give server thread a brief moment to hit OSError and persist session
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            with eng.state_lock:
+                s = eng.sessions_map.get("sess-disc")
+                if eng.active is None and s and s.get("n_tokens", 0) > 0:
+                    break
+            time.sleep(0.02)
+
+        s_disc = eng.sessions_map.get("sess-disc")
+        self.assertIsNotNone(s_disc)
+        self.assertGreater(s_disc["n_tokens"], 20)
+
+        # Now retry the exact same prompt on sess-disc -> must reuse the prefilled KV cache!
+        eng.generate_stream = orig_gen
+        conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn3.request("POST", "/v1/responses", body=req_body, headers={"Content-Type": "application/json", "X-Session-Id": "sess-disc"})
+        resp3 = conn3.getresponse()
+        raw3 = resp3.read().decode("utf-8")
+        conn3.close()
+        self.assertEqual(resp3.status, 200)
+        assert_token_limit(raw3, 6)
+        self.assertGreater(eng.history[-1]["reused_tokens"], 20)
+
+        # 2b) Qwen3.5 ArraysCache: client disconnects mid-prefill via keepalive -> partial cache reused with 0 drop!
+        eng.model = target
+        eng.text_model = target
+        eng.evict_sessions(sid="sess-disc")
+        serve_mlx.PREFILL_KEEPALIVE_S = 0.02
+
+        def abort_mid_prefill(*args, **kwargs):
+            # Slow down prefill chunks so client closes socket after response.created and keepalive detects it
+            orig_cb = kwargs.get("on_prefill_progress")
+            def slow_cb(done, total):
+                time.sleep(0.06)
+                if orig_cb:
+                    orig_cb(done, total)
+            kwargs["on_prefill_progress"] = slow_cb
+            # Force tiny chunks on a longer prompt so multiple chunks run
+            orig_spec = mlx_spec.speculative_generate_tokens
+            def small_step_spec(*s_args, **s_kwargs):
+                s_kwargs["prefill_step_size"] = 8
+                return orig_spec(*s_args, **s_kwargs)
+            mlx_spec.speculative_generate_tokens = small_step_spec
+            try:
+                yield from orig_gen(*args, **kwargs)
+            finally:
+                mlx_spec.speculative_generate_tokens = orig_spec
+
+        eng.generate_stream = abort_mid_prefill
+        long_req_body = json.dumps({
+            "model": "mlx-local",
+            "input": "hello world repeated context " * 8,
+            "stream": True,
+            "max_output_tokens": 4,
+            "temperature": 0.0,
+            "reasoning": {"effort": "none"},
+        }).encode("utf-8")
+        conn2b = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn2b.request("POST", "/v1/responses", body=long_req_body, headers={"Content-Type": "application/json", "X-Session-Id": "sess-gdn"})
+        resp2b = conn2b.getresponse()
+        _ = resp2b.read1(512)
+        resp2b.close()
+        conn2b.close()
+        deadline = time.time() + 3.0
+        while time.time() < deadline:
+            with eng.state_lock:
+                s = eng.sessions_map.get("sess-gdn")
+                if eng.active is None and s and s.get("n_tokens", 0) > 0:
+                    break
+            time.sleep(0.02)
+
+        s_gdn = eng.sessions_map.get("sess-gdn")
+        self.assertIsNotNone(s_gdn)
+        self.assertGreater(s_gdn["n_tokens"], 0)
+        saved_gdn_n = s_gdn["n_tokens"]
+
+        # Retry exact same prompt on Qwen3.5 ArraysCache -> zero-drop reuse of saved prefill!
+        eng.generate_stream = orig_gen
+        conn3b = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn3b.request("POST", "/v1/responses", body=long_req_body, headers={"Content-Type": "application/json", "X-Session-Id": "sess-gdn"})
+        resp3b = conn3b.getresponse()
+        raw3b = resp3b.read().decode("utf-8")
+        conn3b.close()
+        self.assertEqual(resp3b.status, 200)
+        assert_token_limit(raw3b, 4)
+        self.assertGreaterEqual(eng.history[-1]["reused_tokens"], min(saved_gdn_n, len(eng.tokenizer.encode("user: " + "hello world repeated context " * 8 + "\nassistant:")) - 1))
+
+        # 3) Stream exception on /v1/responses logs traceback to stderr & emits Responses `event: error`
+        def boom_stream(*args, **kwargs):
+            raise RuntimeError("simulated metal oom")
+            yield  # pragma: no cover
+
+        eng.generate_stream = boom_stream
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            conn4 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn4.request("POST", "/v1/responses", body=req_body, headers={"Content-Type": "application/json"})
+            resp4 = conn4.getresponse()
+            raw4 = resp4.read().decode("utf-8")
+            conn4.close()
+
+        self.assertEqual(resp4.status, 200)
+        self.assertIn("event: error\n", raw4)
+        self.assertIn("simulated metal oom", raw4)
+        self.assertNotIn("[DONE]", raw4)
+        self.assertIn("RuntimeError: simulated metal oom", err_buf.getvalue())
 
 
 if __name__ == "__main__":

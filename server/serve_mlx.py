@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +44,8 @@ import settings as cfg  # noqa: E402
 from httpguard import local_request_ok, read_body  # noqa: E402
 
 MODEL_ID = "mlx-local"
+PREFILL_KEEPALIVE_S = 10.0
+DRAFT_PREFILL_MAX_TOKENS = mlx_spec.DEFAULT_DRAFT_PREFILL_MAX_TOKENS
 LIVE_KEYS = [
     "mlx_spec_mode",
     "mlx_num_draft_tokens",
@@ -284,6 +287,71 @@ def _lcp_len(a, b):
     while i < n and a[i] == b[i]:
         i += 1
     return i
+
+
+class _PrefillKeepalive:
+    """Thread-safe chunked SSE writer with periodic `: keepalive` heartbeats during long prefills."""
+
+    def __init__(self, wfile, enabled, interval=PREFILL_KEEPALIVE_S):
+        self.wfile = wfile
+        self.enabled = bool(enabled)
+        self.interval = float(interval)
+        self.lock = threading.Lock()
+        self.last_write_t = time.monotonic()
+        self.client_closed = False
+        self._stop = threading.Event()
+        self._thread = None
+
+    def send_chunk(self, data_bytes):
+        with self.lock:
+            self.wfile.write(f"{len(data_bytes):x}\r\n".encode() + data_bytes + b"\r\n")
+            self.wfile.flush()
+            self.last_write_t = time.monotonic()
+
+    def finish_chunked(self):
+        with self.lock:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+
+    def maybe_send_keepalive(self, force=False):
+        if not self.enabled or self.client_closed or self._stop.is_set():
+            return False
+        with self.lock:
+            if self.client_closed or self._stop.is_set():
+                return False
+            now_m = time.monotonic()
+            if not force and (now_m - self.last_write_t) < self.interval:
+                return False
+            try:
+                data_bytes = b": keepalive\n\n"
+                self.wfile.write(f"{len(data_bytes):x}\r\n".encode() + data_bytes + b"\r\n")
+                self.wfile.flush()
+                self.last_write_t = now_m
+                return True
+            except OSError:
+                self.client_closed = True
+                self._stop.set()
+                return False
+
+    def start(self):
+        if not self.enabled or self.interval <= 0:
+            return
+        self._stop.clear()
+        poll_s = min(1.0, max(0.01, self.interval))
+
+        def _loop():
+            while not self._stop.wait(timeout=poll_s):
+                self.maybe_send_keepalive()
+
+        self._thread = threading.Thread(target=_loop, daemon=True, name="mlx-prefill-keepalive")
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
 
 
 class MLXEngine:
@@ -542,8 +610,8 @@ class MLXEngine:
             mdl, **_filter_kwargs(self._cache_mod.make_prompt_cache, kw)
         )
 
-    def _reuse_or_reset_cache(self, cache, cached_toks, prompt_ids, target_model=None):
-        """Reuse longest common prefix in `cache` (zero-drop for ArraysCache, trim for KVCache)."""
+    def _reuse_or_reset_cache(self, cache, cached_toks, prompt_ids, target_model=None, checkpoint=None):
+        """Reuse an exact prefix, trimming KV layers or restoring mixed recurrent state."""
         if cache is not None and cached_toks and self.text_model is not None:
             cur_len = _cache_len(cache)
             lcp = _lcp_len(cached_toks, prompt_ids)
@@ -560,6 +628,14 @@ class MLXEngine:
                     trimmed = self._cache_mod.trim_prompt_cache(cache, drop)
                     if trimmed == drop:
                         return cache, lcp
+                elif checkpoint is not None:
+                    # Recurrent state cannot be trimmed. Only rewind to the saved
+                    # boundary if every token through that position still matches.
+                    position, snapshot = checkpoint
+                    if 0 < position <= lcp:
+                        mlx_spec.restore_caches(cache, snapshot)
+                        if _cache_len(cache) == position:
+                            return cache, position
         if self.text_model is not None:
             return self._new_prompt_cache(target_model=target_model), 0
         return None, 0
@@ -626,21 +702,32 @@ class MLXEngine:
 
             cached_toks = sess.get("tokens") or []
             sess["cache"], reused = self._reuse_or_reset_cache(
-                sess.get("cache"), cached_toks, prompt_ids, target_model=self.text_model
+                sess.get("cache"), cached_toks, prompt_ids, target_model=self.text_model,
+                checkpoint=sess.pop("_target_checkpoint", None),
             )
-            if self.draft_model is not None and self.text_model is not None:
-                sess["draft_cache"], draft_reused = self._reuse_or_reset_cache(
-                    sess.get("draft_cache"), cached_toks, prompt_ids, target_model=self.draft_model
-                )
-                sess["_draft_tail_ids"] = prompt_ids[draft_reused:] if draft_reused > 0 else prompt_ids
-            else:
-                sess["draft_cache"] = None
-                sess["_draft_tail_ids"] = None
-
             if reused == 0:
                 sess["tokens"] = []
 
             tail_ids = prompt_ids[reused:] if reused > 0 else prompt_ids
+            if self.draft_model is not None and self.text_model is not None:
+                sess["draft_cache"], draft_reused = self._reuse_or_reset_cache(
+                    sess.get("draft_cache"), cached_toks, prompt_ids, target_model=self.draft_model,
+                    checkpoint=sess.pop("_draft_checkpoint", None),
+                )
+                draft_tail = prompt_ids[draft_reused:] if draft_reused > 0 else prompt_ids
+                if DRAFT_PREFILL_MAX_TOKENS > 0 and (
+                    len(tail_ids) > DRAFT_PREFILL_MAX_TOKENS or len(draft_tail) > DRAFT_PREFILL_MAX_TOKENS
+                ):
+                    if sess.get("draft_cache") is not None:
+                        sess["draft_cache"] = None
+                        _mx_clear_cache()
+                    sess["_draft_tail_ids"] = None
+                else:
+                    sess["_draft_tail_ids"] = draft_tail
+            else:
+                sess["draft_cache"] = None
+                sess["_draft_tail_ids"] = None
+
             sess["_full_prompt_ids"] = list(prompt_ids)
             return sess["id"], sess, reused, tail_ids
 
@@ -679,6 +766,8 @@ class MLXEngine:
                 "reused_tokens": reused,
                 "matched_tokens": reused,
                 "prev_seq_tokens": 0,
+                "prefill_done": 0,
+                "prefill_total": max(0, int(n_prompt) - int(reused)),
                 "prefill_ms": None,
                 "completion_tokens": 0,
                 "predicted_per_second": None,
@@ -690,6 +779,22 @@ class MLXEngine:
                 "spec": self.active_drafts,
                 "session": sid,
             }
+
+    def update_prefill_progress(self, done, total):
+        with self.state_lock:
+            if self.active and self.active.get("phase") == "prefill":
+                self.active["prefill_done"] = int(done)
+                self.active["prefill_total"] = int(total)
+
+    def commit_session_cache(self, sess, tokens, n_tokens=None):
+        if sess is None or sess.get("cache") is None:
+            return
+        with self.state_lock:
+            tok_list = list(tokens)
+            sess["tokens"] = tok_list
+            sess["n_tokens"] = int(n_tokens) if n_tokens is not None else len(tok_list)
+            sess["kv_bytes"] = _cache_bytes_estimate(sess.get("cache"), sess["n_tokens"])
+            sess["last_active"] = time.time()
 
     def update_progress(self, n_tok, avg_tps, rates, prefill_ms=None, drafting=None):
         with self.state_lock:
@@ -823,7 +928,25 @@ class MLXEngine:
                 "batching": self.batch_runner.stats_dict() if self.batch_runner is not None else None,
             }
 
-    def generate_stream(self, msgs, prompt_str, tail_ids, images, sess, max_tokens, temp, top_p, top_k, min_p, repeat_penalty):
+    def generate_stream(
+        self,
+        msgs,
+        prompt_str,
+        tail_ids,
+        images,
+        sess,
+        max_tokens,
+        temp,
+        top_p,
+        top_k,
+        min_p,
+        repeat_penalty,
+        *,
+        on_prefill_progress=None,
+        on_prefill_done=None,
+        should_abort=None,
+        spec_report=None,
+    ):
         """Yield (piece_text, token_id, from_draft, resp_obj) tuples from mlx_lm, mlx_spec, or mlx_vlm."""
         # Use mlx_vlm when images are actually provided OR when no text_model sub-module exists
         if self.is_vlm and (images or self.text_model is None):
@@ -869,12 +992,26 @@ class MLXEngine:
         text_tok = self.text_tokenizer or self.tokenizer
 
         if active_mode in ("hybrid", "spec", "ngram") or self.is_vlm:
-            report = mlx_spec.SpecDecodeReport()
+            report = spec_report if spec_report is not None else mlx_spec.SpecDecodeReport()
             full_prompt_ids = (sess.get("_full_prompt_ids") if sess else None) or tail_ids
             detok = getattr(text_tok, "detokenizer", None)
             use_detok = detok is not None and hasattr(detok, "reset") and hasattr(detok, "add_token")
             if use_detok:
                 detok.reset()
+
+            use_draft_here = (
+                active_mode in ("hybrid", "spec")
+                and self.draft_model is not None
+                and (sess is None or sess.get("draft_cache") is not None)
+            )
+            def save_checkpoint(cache):
+                # KV layers keep their existing storage. Only the recurrent
+                # states and the KV offsets need to survive the generated reply.
+                position = _cache_len(cache)
+                if not position:
+                    return
+                key = "_target_checkpoint" if cache is sess["cache"] else "_draft_checkpoint"
+                sess[key] = (position, mlx_spec.snapshot_caches(cache))
 
             gen = mlx_spec.speculative_generate_tokens(
                 text_model,
@@ -882,9 +1019,9 @@ class MLXEngine:
                 full_prompt_ids,
                 tail_ids=tail_ids,
                 prompt_cache=sess.get("cache") if sess else None,
-                draft_model=self.draft_model if active_mode in ("hybrid", "spec") else None,
-                draft_cache=sess.get("draft_cache") if (sess and active_mode in ("hybrid", "spec")) else None,
-                draft_tail_ids=sess.get("_draft_tail_ids") if (sess and active_mode in ("hybrid", "spec")) else None,
+                draft_model=self.draft_model if use_draft_here else None,
+                draft_cache=sess.get("draft_cache") if (sess and use_draft_here) else None,
+                draft_tail_ids=sess.get("_draft_tail_ids") if (sess and use_draft_here) else None,
                 mode=active_mode,
                 num_draft_tokens=self.num_draft_tokens,
                 ngram_draft_tokens=self.ngram_draft_tokens,
@@ -894,6 +1031,12 @@ class MLXEngine:
                 temp=temp,
                 kv_bits=self.kv_bits,
                 kv_group_size=self.kv_group_size,
+                prefill_step_size=mlx_spec.DEFAULT_PREFILL_STEP_SIZE,
+                draft_prefill_max_tokens=DRAFT_PREFILL_MAX_TOKENS,
+                on_prefill_progress=on_prefill_progress,
+                on_prefill_done=on_prefill_done,
+                on_checkpoint=save_checkpoint if sess and not self.max_kv_size else None,
+                should_abort=should_abort,
                 report=report,
             )
             for tok_id, from_draft, _src in gen:
@@ -921,6 +1064,8 @@ class MLXEngine:
             "kv_bits": self.kv_bits,
             "kv_group_size": self.kv_group_size if self.kv_bits is not None else None,
             "max_kv_size": self.max_kv_size if self.max_kv_size > 0 else None,
+            "prefill_step_size": mlx_spec.DEFAULT_PREFILL_STEP_SIZE,
+            "prompt_progress_callback": on_prefill_progress,
         }
         kw = {k: v for k, v in kw.items() if v is not None}
         kw = _filter_kwargs(mlx_lm.stream_generate, kw)
@@ -1143,9 +1288,10 @@ def make_handler(eng, port, defaults):
                     logits_procs = _make_logits_processors(repeat_penalty)
                     sid = req_sid or ("b_" + uuid.uuid4().hex[:10])
 
+                    keepalive_b = _PrefillKeepalive(self.wfile, enabled=stream, interval=PREFILL_KEEPALIVE_S)
+
                     def send_chunk_b(data_bytes):
-                        self.wfile.write(f"{len(data_bytes):x}\r\n".encode() + data_bytes + b"\r\n")
-                        self.wfile.flush()
+                        keepalive_b.send_chunk(data_bytes)
 
                     def send_chat_sse_b(obj):
                         raw_b = b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode("utf-8")) + b"\n\n"
@@ -1178,6 +1324,7 @@ def make_handler(eng, port, defaults):
                     finish = "stop"
                     hit_stop = False
                     peak_b = 1
+                    keepalive_b.start()
                     try:
                         for piece, tok_id, _fd, binfo in eng.batch_runner.stream_request(
                             prompt_ids,
@@ -1187,6 +1334,7 @@ def make_handler(eng, port, defaults):
                         ):
                             now = time.perf_counter()
                             if t_first is None:
+                                keepalive_b.stop()
                                 t_first = now
                             if isinstance(binfo, dict) and binfo.get("batch_size"):
                                 peak_b = max(peak_b, int(binfo["batch_size"]))
@@ -1225,18 +1373,32 @@ def make_handler(eng, port, defaults):
                         if not hit_stop and len(gen_ids) >= max_tokens:
                             finish = "length"
                     except OSError:
+                        keepalive_b.stop()
+                        print(f"MLX batch client disconnected during {endpoint} (gen_tokens={len(gen_ids)})", file=sys.stderr, flush=True)
                         return
                     except Exception as e:
+                        keepalive_b.stop()
+                        print(f"MLX batch generation error ({endpoint}): {e}", file=sys.stderr, flush=True)
+                        traceback.print_exc(file=sys.stderr)
+                        sys.stderr.flush()
                         if not stream:
                             return self._err(500, f"MLX batch generation error: {e}", "server_error")
                         try:
-                            send_chat_sse_b({"error": {"message": f"MLX batch generation error: {e}", "type": "server_error"}})
-                            send_chat_sse_b(b"[DONE]")
-                            self.wfile.write(b"0\r\n\r\n")
-                            self.wfile.flush()
+                            msg = f"MLX batch generation error: {e}"
+                            if resp_req is not None:
+                                if rstream is not None:
+                                    rstream.send("error", code="server_error", message=msg, param=None)
+                                else:
+                                    send_resp_sse_b("error", {"type": "error", "code": "server_error", "message": msg, "param": None})
+                            else:
+                                send_chat_sse_b({"error": {"message": msg, "type": "server_error"}})
+                                send_chat_sse_b(b"[DONE]")
+                            keepalive_b.finish_chunked()
                         except OSError:
                             pass
                         return
+                    finally:
+                        keepalive_b.stop()
 
                     t2 = time.perf_counter()
                     if t_first is None:
@@ -1318,9 +1480,10 @@ def make_handler(eng, port, defaults):
                     sid, sess, reused, tail_ids = eng.prepare_session_cache(prompt_ids, req_sid=req_sid, preview=preview)
                     eng.begin_request(endpoint, len(prompt_ids), reused=reused, sid=sid)
 
+                    keepalive = _PrefillKeepalive(self.wfile, enabled=stream, interval=PREFILL_KEEPALIVE_S)
+
                     def send_chunk(data_bytes):
-                        self.wfile.write(f"{len(data_bytes):x}\r\n".encode() + data_bytes + b"\r\n")
-                        self.wfile.flush()
+                        keepalive.send_chunk(data_bytes)
 
                     def send_chat_sse(obj):
                         raw_b = b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode("utf-8")) + b"\n\n"
@@ -1375,6 +1538,7 @@ def make_handler(eng, port, defaults):
                     t0 = time.perf_counter()
                     t_first = None
                     gen_ids = []
+                    real_gen_ids = []
                     origins = {"m": 0, "d": 0, "p": 0}
                     req_drafts = eng.active_drafts
                     draft_acc = 0
@@ -1387,17 +1551,66 @@ def make_handler(eng, port, defaults):
                     prompt_tps_report = None
                     gen_tps_report = None
                     last_resp_obj = None
+                    spec_report = mlx_spec.SpecDecodeReport()
+                    prefill_committed = False
 
+                    def _on_prefill_progress(done, total):
+                        eng.update_prefill_progress(done, total)
+                        keepalive.maybe_send_keepalive()
+
+                    def _on_prefill_done():
+                        nonlocal prefill_committed
+                        prefill_committed = True
+                        eng.commit_session_cache(sess, prompt_ids, n_tokens=len(prompt_ids))
+
+                    def _commit_partial_cache_on_disconnect():
+                        if sess is None or sess.get("cache") is None:
+                            return
+                        cached_n = _cache_len(sess.get("cache"))
+                        if cached_n <= 0:
+                            return
+                        if cached_n < len(prompt_ids) - 1:
+                            # Disconnected mid-prefill: cache holds exact prefix prompt_ids[:cached_n]
+                            eng.commit_session_cache(sess, prompt_ids[:cached_n], n_tokens=cached_n)
+                            return
+                        if spec_report.committed_gen_tokens:
+                            committed_toks = list(prompt_ids) + list(spec_report.committed_gen_tokens)
+                        else:
+                            committed_toks = list(prompt_ids) + list(real_gen_ids)
+                        if len(committed_toks) > cached_n + 1:
+                            committed_toks = committed_toks[:cached_n + 1]
+                        eng.commit_session_cache(sess, committed_toks, n_tokens=len(committed_toks))
+
+                    keepalive.start()
                     try:
                         for piece, tok_id, from_draft, resp_obj in eng.generate_stream(
-                            msgs, prompt_str, tail_ids, images, sess, max_tokens, temp, top_p, top_k, min_p, repeat_penalty
+                            msgs,
+                            prompt_str,
+                            tail_ids,
+                            images,
+                            sess,
+                            max_tokens,
+                            temp,
+                            top_p,
+                            top_k,
+                            min_p,
+                            repeat_penalty,
+                            on_prefill_progress=_on_prefill_progress,
+                            on_prefill_done=_on_prefill_done,
+                            should_abort=lambda: keepalive.client_closed,
+                            spec_report=spec_report,
                         ):
                             now = time.perf_counter()
                             if t_first is None:
+                                keepalive.stop()
                                 t_first = now
+                                if not prefill_committed:
+                                    _on_prefill_done()
                             last_resp_obj = resp_obj
                             if tok_id is not None:
-                                gen_ids.append(int(tok_id))
+                                tok_int = int(tok_id)
+                                gen_ids.append(tok_int)
+                                real_gen_ids.append(tok_int)
                             else:
                                 gen_ids.append(0)
                             if req_drafts > 0:
@@ -1449,21 +1662,53 @@ def make_handler(eng, port, defaults):
                                     }
                                 eng.update_progress(n_tok, avg, rates, prefill_ms=(t_first - t0) * 1e3, drafting=dr_live)
 
+                        if keepalive.client_closed:
+                            keepalive.stop()
+                            _commit_partial_cache_on_disconnect()
+                            print(
+                                f"MLX client disconnected during {endpoint} "
+                                f"(prefill_committed={prefill_committed}, cached={_cache_len(sess.get('cache') if sess else None)}, gen_tokens={len(real_gen_ids)})",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            return
+
                         if not hit_stop and len(gen_ids) >= max_tokens:
                             finish = "length"
                     except OSError:
+                        keepalive.stop()
+                        _commit_partial_cache_on_disconnect()
+                        print(
+                            f"MLX client disconnected during {endpoint} "
+                            f"(prefill_committed={prefill_committed}, cached={_cache_len(sess.get('cache') if sess else None)}, gen_tokens={len(real_gen_ids)})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
                         return
                     except Exception as e:
+                        keepalive.stop()
+                        _commit_partial_cache_on_disconnect()
+                        print(f"MLX generation error ({endpoint}): {e}", file=sys.stderr, flush=True)
+                        traceback.print_exc(file=sys.stderr)
+                        sys.stderr.flush()
                         if not stream:
                             return self._err(500, f"MLX generation error: {e}", "server_error")
                         try:
-                            send_chat_sse({"error": {"message": f"MLX generation error: {e}", "type": "server_error"}})
-                            send_chat_sse(b"[DONE]")
-                            self.wfile.write(b"0\r\n\r\n")
-                            self.wfile.flush()
+                            msg = f"MLX generation error: {e}"
+                            if resp_req is not None:
+                                if rstream is not None:
+                                    rstream.send("error", code="server_error", message=msg, param=None)
+                                else:
+                                    send_resp_sse("error", {"type": "error", "code": "server_error", "message": msg, "param": None})
+                            else:
+                                send_chat_sse({"error": {"message": msg, "type": "server_error"}})
+                                send_chat_sse(b"[DONE]")
+                            keepalive.finish_chunked()
                         except OSError:
                             pass
                         return
+                    finally:
+                        keepalive.stop()
 
                     t2 = time.perf_counter()
                     if t_first is None:
@@ -1519,7 +1764,7 @@ def make_handler(eng, port, defaults):
                     else:
                         final_finish = finish
 
-                    full_tokens = (prompt_ids + [t for t in gen_ids if t is not None]) if (sess and sess.get("cache") is not None) else None
+                    full_tokens = (prompt_ids + real_gen_ids) if (sess and sess.get("cache") is not None) else None
                     eng.record(dict(
                         timings, t=time.time(), endpoint=endpoint,
                         prompt_tokens=len(prompt_ids), reused_tokens=reused, matched_tokens=reused,
@@ -1535,8 +1780,7 @@ def make_handler(eng, port, defaults):
                         r_obj, reasoning, _ = rstream.finish(status, u, incomplete)
                         if stream:
                             try:
-                                self.wfile.write(b"0\r\n\r\n")
-                                self.wfile.flush()
+                                keepalive.finish_chunked()
                             except OSError:
                                 return
                         else:
@@ -1562,8 +1806,7 @@ def make_handler(eng, port, defaults):
                         try:
                             send_chat_sse(last_chunk)
                             send_chat_sse(b"[DONE]")
-                            self.wfile.write(b"0\r\n\r\n")
-                            self.wfile.flush()
+                            keepalive.finish_chunked()
                         except OSError:
                             return
                     else:
