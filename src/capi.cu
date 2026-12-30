@@ -22,8 +22,9 @@ extern "C" {
 // API version: 5 = mdl_create_kv, mdl_last_error, mdl_version; 6 = mdl_sample_set; 7 = the draft_ids key;
 // 8 = images: the mmproj key, mdl_vision_cell, mdl_encode_image, mdl_prefill_mm, mdl_vision_* (encoder alone);
 // 9 = prefix-cache checkpoints: mdl_ckpt_save, mdl_ckpt_restore, mdl_ckpt_drop, mdl_ckpt_clear;
-// 10 = multi-session KV/state store: mdl_sess_save, mdl_sess_load, mdl_sess_drop, mdl_sess_clear, mdl_sess_bytes
-MDL_API int mdl_version() { return 10; }
+// 10 = multi-session KV/state store: mdl_sess_save, mdl_sess_load, mdl_sess_drop, mdl_sess_clear, mdl_sess_bytes;
+// 11 = single-GPU A100 + multi-slot continuous batching: max_slots key, mdl_max_slots, mdl_slot_*, mdl_decode_batch
+MDL_API int mdl_version() { return 11; }
 MDL_API const char* mdl_last_error() { return g_err.c_str(); }
 
 // Creates the engine from "key=value" lines (unknown keys are an error). Keys: model, ngram, ctx, split, graphs,
@@ -48,6 +49,7 @@ MDL_API void* mdl_create_kv(const char* text) {
             if (k == "model") c.trunk_path = v;
             else if (k == "ngram") c.engram_path = v;
             else if (k == "ctx") c.max_ctx = I();
+            else if (k == "max_slots") c.max_slots = I();
             else if (k == "split") c.split_layer = I();
             else if (k == "graphs") c.use_graphs = B();
             else if (k == "gpu0") c.dev0 = I();
@@ -70,7 +72,7 @@ MDL_API void* mdl_create_kv(const char* text) {
             else throw std::runtime_error("unknown setting: " + k);
         }
         if (c.trunk_path.empty() || c.engram_path.empty()) throw std::runtime_error("model and ngram paths are needed");
-        if (c.dev0 == c.dev1) throw std::runtime_error("gpu0 and gpu1 must be two different CUDA devices");
+        if (c.dev0 < 0) throw std::runtime_error("gpu0 must be >= 0");
         if (!c.hot_path.empty() && c.hot_mb > 0) c.moe_dedup = 1;  // hot experts run on the dedup kernels
         g_err.clear();
         return new Engine(c);
@@ -273,5 +275,40 @@ MDL_API int mdl_step_logits(void* h, int token, float* logits) {
         fprintf(stderr, "mdl_step_logits: %s\n", e.what());
         return -1;
     }
+}
+
+// ---- multi-slot continuous batching (version 11)
+MDL_API int mdl_max_slots(void* h) { return h ? ((Engine*)h)->max_slots() : 0; }
+MDL_API void mdl_slot_reset(void* h, int slot) { if (h) ((Engine*)h)->slot_reset(slot); }
+MDL_API int mdl_slot_pos(void* h, int slot) { return h ? ((Engine*)h)->slot_pos(slot) : 0; }
+MDL_API int mdl_slot_cur_tok(void* h, int slot) { return h ? ((Engine*)h)->slot_cur_tok(slot) : -1; }
+MDL_API int mdl_slot_history(void* h, int slot, int* out, int cap) { return h ? ((Engine*)h)->slot_history(slot, out, cap) : 0; }
+MDL_API int mdl_slot_has_spec(void* h, int slot) { return (h && ((Engine*)h)->slot_has_spec(slot)) ? 1 : 0; }
+MDL_API int mdl_slot_set_sampling(void* h, int slot, float temperature, float top_p, int top_k, unsigned long long seed) {
+    try { ((Engine*)h)->slot_set_sampling(slot, temperature, top_p, top_k, seed); return 0; }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_slot_set_sampling: %s\n", e.what()); return -1; }
+}
+MDL_API int mdl_slot_fork(void* h, int src_slot, int dst_slot, int n_prefix) {
+    try { return ((Engine*)h)->slot_fork(src_slot, dst_slot, n_prefix); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_slot_fork: %s\n", e.what()); return -1; }
+}
+MDL_API int mdl_slot_prefill_chunk(void* h, int slot, const int* toks, int n, int pos0, int compute_logits, int claim_spec) {
+    try { return ((Engine*)h)->slot_prefill_chunk(slot, toks, n, pos0, compute_logits != 0, claim_spec != 0); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_slot_prefill_chunk: %s\n", e.what()); return -1; }
+}
+MDL_API int mdl_slot_prefill(void* h, int slot, const int* toks, int n, int claim_spec) {
+    return mdl_slot_prefill_chunk(h, slot, toks, n, 0, 1, claim_spec);
+}
+MDL_API int mdl_slot_extend(void* h, int slot, const int* toks, int n, int claim_spec) {
+    if (!h) return -1;
+    return mdl_slot_prefill_chunk(h, slot, toks, n, ((Engine*)h)->slot_pos(slot), 1, claim_spec);
+}
+MDL_API int mdl_slot_decode_spec(void* h, int slot, int* out_toks, int max_emit) {
+    try { return ((Engine*)h)->slot_decode_spec(slot, out_toks, max_emit); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_slot_decode_spec: %s\n", e.what()); return -1; }
+}
+MDL_API int mdl_decode_batch(void* h, const int* slot_ids, int B, int* out_toks) {
+    try { return ((Engine*)h)->decode_batch(slot_ids, B, out_toks); }
+    catch (const std::exception& e) { g_err = e.what(); fprintf(stderr, "mdl_decode_batch: %s\n", e.what()); return -1; }
 }
 }

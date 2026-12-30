@@ -149,6 +149,8 @@ struct Engine::Impl {
 
     // Runtime device scratch buffers (GPU 0 & GPU 1)
     int pf_max = 256;
+    int max_slots = 1;
+    int glb_cap = 0;
     float*    x0 = nullptr;       // [pf_max, DIM]
     uint16_t* h_bf0 = nullptr;    // [pf_max, FF]
     float*    qkvg0 = nullptr;    // [pf_max, QKV_G_DIM]
@@ -158,10 +160,11 @@ struct Engine::Impl {
     float*    part_l0 = nullptr;
     float*    part_o0 = nullptr;  // [MAX_VER * NKVH * ATTN_CH * GQA * HD]
     float*    logits0 = nullptr;  // [MAX_VER, VOCAB]
-    int*      d_amax0 = nullptr;  // [MAX_VER]
-    int*      d_topk_ids0 = nullptr;   // [MAX_VER, 64]
-    float*    d_topk_vals0 = nullptr;  // [MAX_VER, 64]
+    int*      d_amax0 = nullptr;  // [MAX_BATCH]
+    int*      d_topk_ids0 = nullptr;   // [MAX_BATCH, 64]
+    float*    d_topk_vals0 = nullptr;  // [MAX_BATCH, 64]
     DParams*  d_dp0 = nullptr;
+    BParams*  d_bp0 = nullptr;
     int*      d_toks_pf0 = nullptr;    // [pf_max]
 
     // GPU 1 scratch (only if split < NLAY)
@@ -174,6 +177,7 @@ struct Engine::Impl {
     float*    part_l1 = nullptr;
     float*    part_o1 = nullptr;
     DParams*  d_dp1 = nullptr;
+    BParams*  d_bp1 = nullptr;
 
     // Cross-GPU tap buffers & pinned bounce buffers
     uint16_t* tap_bf0 = nullptr;          // GPU 0 [pf_max, DF_TAPS * DIM]
@@ -182,9 +186,10 @@ struct Engine::Impl {
     float*    h_x_bounce = nullptr;       // pinned [pf_max, DIM]
     uint16_t* h_tap_bounce = nullptr;     // pinned [pf_max, DIM]
     DParams*  h_dp_pin = nullptr;         // pinned DParams
-    int*      h_amax_pin = nullptr;       // pinned [MAX_VER]
-    int*      h_topk_ids_pin = nullptr;   // pinned [MAX_VER, 64]
-    float*    h_topk_vals_pin = nullptr;  // pinned [MAX_VER, 64]
+    BParams*  h_bp_pin = nullptr;         // pinned BParams
+    int*      h_amax_pin = nullptr;       // pinned [MAX_BATCH]
+    int*      h_topk_ids_pin = nullptr;   // pinned [MAX_BATCH, 64]
+    float*    h_topk_vals_pin = nullptr;  // pinned [MAX_BATCH, 64]
     float*    h_logits_pin = nullptr;     // pinned [VOCAB] (only allocated lazily when top_k==0 or >64)
 
     // DFlash-2 scratch buffers on GPU 0
@@ -216,9 +221,18 @@ struct Engine::Impl {
     cudaGraphExec_t g0_v_pre = nullptr,  g1_v_mid = nullptr,  g0_v_post = nullptr;
     cudaGraphExec_t g_df_draft = nullptr;
 
-    // RNGs for exact stochastic sampling + DFlash-2 probabilistic drafting
-    std::mt19937 rng_tgt{42};
-    std::mt19937 rng_dft{42 ^ 0x85ebca6bu};
+    // Per-slot RNGs for exact stochastic sampling + DFlash-2 probabilistic drafting
+    std::vector<std::mt19937> slot_rng_tgt;
+    std::vector<std::mt19937> slot_rng_dft;
+
+    // DFlash-2 KV ring ownership (shared single 20 MiB SWA ring for B==1 auto-speculation)
+    int  df_owner_slot = -1;
+    int  df_owner_pos = 0;
+    bool df_owner_valid = false;
+
+    int clamp_slot(int s) const {
+        return std::max(0, std::min(max_slots - 1, s));
+    }
 
     // ---- Helper: load BF16 tensor to device
     bool load_bf16(const SafeTensors& st, const std::string& name, DevArena& ar, uint16_t** dst,
@@ -314,7 +328,8 @@ struct Engine::Impl {
 
     // ---- Run layers [l_begin .. l_end) on device `dev` (for either decode/verify with `dp != nullptr` or prefill with `dp == nullptr`)
     void run_layer_range(int dev, int l_begin, int l_end, int n_grid, int pos0_fixed,
-                         const DParams* dp, bool save_taps, bool is_prefill, cudaStream_t st) {
+                         const DParams* dp, bool save_taps, bool is_prefill, cudaStream_t st,
+                         int slot_fixed = 0) {
         if (l_begin >= l_end) return;
         float* x       = (dev == 0) ? x0 : x1;
         uint16_t* h_bf = (dev == 0) ? h_bf0 : h_bf1;
@@ -329,10 +344,10 @@ struct Engine::Impl {
         {
             const TargetLayer& L0 = layers[l_begin];
             if (save_taps) {
-                int slot = tap_slot_for_layer(l_begin);
-                if (slot >= 0) {
-                    if (dev == 0) k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf0, slot, DF_TAPS, n_grid, dp);
-                    else          k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf1[slot], 0, 1, n_grid, dp);
+                int tslot = tap_slot_for_layer(l_begin);
+                if (tslot >= 0) {
+                    if (dev == 0) k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf0, tslot, DF_TAPS, n_grid, dp);
+                    else          k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf1[tslot], 0, 1, n_grid, dp);
                 }
             }
             k_rmsnorm<<<n_grid, 256, 0, st>>>(x, L0.in_norm, nullptr, h_bf, DIM, RMS_EPS, /*centered=*/1, dp);
@@ -347,7 +362,7 @@ struct Engine::Impl {
             // 2. QK-norm + RoPE (SWA) + KV write
             k_mg_qk_prep<<<dim3(NQH + NKVH, n_grid), 64, 0, st>>>(
                 qkvg, L.Kc_bf, L.Vc_bf, L.Kc_q, L.Kc_s, L.Vc_q, L.Vc_s,
-                L.is_swa ? 1 : 0, opt.kv_fp4, pos0_fixed, dp);
+                L.is_swa ? 1 : 0, opt.kv_fp4, pos0_fixed, dp, glb_cap, slot_fixed);
 
             // 3. Attention + Gate -> h_bf[n, Q_DIM]
             if (is_prefill) {
@@ -355,15 +370,15 @@ struct Engine::Impl {
                 if (L.is_swa) {
                     k_mg_attn_tc<1, 0, 0><<<ga, 128, 0, st>>>(
                         qkvg, L.Kc_bf, L.Vc_bf, nullptr, nullptr, nullptr, nullptr,
-                        nullptr, nullptr, nullptr, h_bf, 1, pos0_fixed, n_grid, nullptr);
+                        nullptr, nullptr, nullptr, h_bf, 1, pos0_fixed, n_grid, nullptr, glb_cap, slot_fixed);
                 } else if (opt.kv_fp4) {
                     k_mg_attn_tc<0, 1, 0><<<ga, 128, 0, st>>>(
                         qkvg, nullptr, nullptr, L.Kc_q, L.Kc_s, L.Vc_q, L.Vc_s,
-                        nullptr, nullptr, nullptr, h_bf, 1, pos0_fixed, n_grid, nullptr);
+                        nullptr, nullptr, nullptr, h_bf, 1, pos0_fixed, n_grid, nullptr, glb_cap, slot_fixed);
                 } else {
                     k_mg_attn_tc<0, 0, 0><<<ga, 128, 0, st>>>(
                         qkvg, L.Kc_bf, L.Vc_bf, nullptr, nullptr, nullptr, nullptr,
-                        nullptr, nullptr, nullptr, h_bf, 1, pos0_fixed, n_grid, nullptr);
+                        nullptr, nullptr, nullptr, h_bf, 1, pos0_fixed, n_grid, nullptr, glb_cap, slot_fixed);
                 }
             } else {
                 // Use vectorized uint4 Tensor Core split-K attention for BOTH n=1 and n=2..16 (guarantees 100% bit-identical PLAIN vs DFLASH2!)
@@ -372,15 +387,15 @@ struct Engine::Impl {
                 if (L.is_swa) {
                     k_mg_attn_tc<1, 0, 1><<<ga, 128, 0, st>>>(
                         qkvg, L.Kc_bf, L.Vc_bf, nullptr, nullptr, nullptr, nullptr,
-                        pm, pl, po, nullptr, nch, pos0_fixed, n_grid, dp);
+                        pm, pl, po, nullptr, nch, pos0_fixed, n_grid, dp, glb_cap, slot_fixed);
                 } else if (opt.kv_fp4) {
                     k_mg_attn_tc<0, 1, 1><<<ga, 128, 0, st>>>(
                         qkvg, nullptr, nullptr, L.Kc_q, L.Kc_s, L.Vc_q, L.Vc_s,
-                        pm, pl, po, nullptr, nch, pos0_fixed, n_grid, dp);
+                        pm, pl, po, nullptr, nch, pos0_fixed, n_grid, dp, glb_cap, slot_fixed);
                 } else {
                     k_mg_attn_tc<0, 0, 1><<<ga, 128, 0, st>>>(
                         qkvg, L.Kc_bf, L.Vc_bf, nullptr, nullptr, nullptr, nullptr,
-                        pm, pl, po, nullptr, nch, pos0_fixed, n_grid, dp);
+                        pm, pl, po, nullptr, nch, pos0_fixed, n_grid, dp, glb_cap, slot_fixed);
                 }
                 k_mg_attn_combine_gate<<<dim3(NQH, n_grid), 128, 0, st>>>(pm, pl, po, qkvg, h_bf, nch, dp);
             }
@@ -407,12 +422,81 @@ struct Engine::Impl {
 
             // Tap residual `x` entering layer `l + 1`!
             if (save_taps && has_next) {
-                int slot = tap_slot_for_layer(l + 1);
-                if (slot >= 0) {
-                    if (dev == 0) k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf0, slot, DF_TAPS, n_grid, dp);
-                    else          k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf1[slot], 0, 1, n_grid, dp);
+                int tslot = tap_slot_for_layer(l + 1);
+                if (tslot >= 0) {
+                    if (dev == 0) k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf0, tslot, DF_TAPS, n_grid, dp);
+                    else          k_mg_save_tap<<<dim3((DIM + 511) / 512, n_grid), 256, 0, st>>>(x, tap_bf1[tslot], 0, 1, n_grid, dp);
                 }
             }
+        }
+    }
+
+    // ---- Run layers [l_begin .. l_end) on device `dev` for heterogeneous continuous batching (B = 1..64)
+    void run_layer_range_batch(int dev, int l_begin, int l_end, int B, const BParams* d_bp, cudaStream_t st) {
+        if (l_begin >= l_end || B <= 0) return;
+        float* x       = (dev == 0) ? x0 : x1;
+        uint16_t* h_bf = (dev == 0) ? h_bf0 : h_bf1;
+        float* qkvg    = (dev == 0) ? qkvg0 : qkvg1;
+        float* gu      = (dev == 0) ? gu0 : gu1;
+        float* sub     = (dev == 0) ? sub0 : sub1;
+        float* pm      = (dev == 0) ? part_m0 : part_m1;
+        float* pl      = (dev == 0) ? part_l0 : part_l1;
+        float* po      = (dev == 0) ? part_o0 : part_o1;
+
+        k_rmsnorm<<<B, 256, 0, st>>>(x, layers[l_begin].in_norm, nullptr, h_bf, DIM, RMS_EPS, /*centered=*/1, nullptr);
+
+        // Ensure B * nch <= MAX_VER * ATTN_CH (512) so part_m/l/o fit in zero extra scratch VRAM
+        const int glb_nch = std::min(ATTN_CH, std::max(1, (MAX_VER * ATTN_CH) / B));
+        const int swa_nch = std::min(SWA_CH,  std::max(1, (MAX_VER * ATTN_CH) / B));
+
+        for (int l = l_begin; l < l_end; l++) {
+            const TargetLayer& L = layers[l];
+
+            // 1. Batched QKVG projection
+            launch_nvfp4(L.qkvg, h_bf, qkvg, QKV_G_DIM, B, B, nullptr, st);
+
+            // 2. Heterogeneous per-slot QK-norm + RoPE + KV write
+            k_mg_qk_prep_batch<<<dim3(NQH + NKVH, B), 64, 0, st>>>(
+                qkvg, L.Kc_bf, L.Vc_bf, L.Kc_q, L.Kc_s, L.Vc_q, L.Vc_s,
+                L.is_swa ? 1 : 0, opt.kv_fp4, glb_cap, d_bp);
+
+            // 3. Heterogeneous per-slot BF16 Tensor Core Split-K FlashAttention + Gate
+            const int nch = L.is_swa ? swa_nch : glb_nch;
+            dim3 ga(nch, NKVH, B);
+            if (L.is_swa) {
+                k_mg_attn_batch_tc<1, 0><<<ga, 128, 0, st>>>(
+                    qkvg, L.Kc_bf, L.Vc_bf, nullptr, nullptr, nullptr, nullptr,
+                    pm, pl, po, nch, glb_cap, d_bp);
+            } else if (opt.kv_fp4) {
+                k_mg_attn_batch_tc<0, 1><<<ga, 128, 0, st>>>(
+                    qkvg, nullptr, nullptr, L.Kc_q, L.Kc_s, L.Vc_q, L.Vc_s,
+                    pm, pl, po, nch, glb_cap, d_bp);
+            } else {
+                k_mg_attn_batch_tc<0, 0><<<ga, 128, 0, st>>>(
+                    qkvg, L.Kc_bf, L.Vc_bf, nullptr, nullptr, nullptr, nullptr,
+                    pm, pl, po, nch, glb_cap, d_bp);
+            }
+            k_mg_attn_combine_gate<<<dim3(NQH, B), 128, 0, st>>>(pm, pl, po, qkvg, h_bf, nch, nullptr);
+
+            // 4. Batched o_proj -> sub
+            launch_nvfp4(L.o_proj, h_bf, sub, DIM, B, B, nullptr, st);
+
+            // 5. Fused post_attn_norm + residual + pre_ffn_norm
+            k_postnorm_add_prenorm<<<B, 256, 0, st>>>(
+                x, sub, L.post_attn_norm, POST_EPS, L.pre_ffn_norm, RMS_EPS,
+                nullptr, h_bf, DIM, /*pre_centered=*/1, nullptr);
+
+            // 6. Batched MLP gate+up -> SwiGLU -> down_proj
+            launch_nvfp4(L.gu, h_bf, gu, 2 * FF, B, B, nullptr, st);
+            k_swiglu_bf16<<<dim3((FF + 255) / 256, B), 256, 0, st>>>(gu, h_bf, FF, nullptr);
+            launch_nvfp4(L.down, h_bf, sub, DIM, B, B, nullptr, st);
+
+            // 7. post_ffn_norm + residual (+ fuse next layer's input_layernorm)
+            const bool has_next = (l + 1 < l_end);
+            const uint16_t* next_in_norm = has_next ? layers[l + 1].in_norm : nullptr;
+            k_postnorm_add_prenorm<<<B, 256, 0, st>>>(
+                x, sub, L.post_ffn_norm, POST_EPS, next_in_norm, RMS_EPS,
+                nullptr, has_next ? h_bf : nullptr, DIM, /*pre_centered=*/1, nullptr);
         }
     }
 
@@ -558,11 +642,12 @@ struct Engine::Impl {
         if (!opt.use_graphs || graphs_ready) return;
         destroy_graphs();
 
-        // Initialize d_dp0 / d_dp1 with safe dummy values (pos=0, ntok=1, tok=0) before capture
+        // Initialize d_dp0 / d_dp1 with safe dummy values (pos=0, ntok=1, slot=0, tok=0) before capture
         DParams dummy{};
         dummy.pos = 0;
         dummy.ntok = 1;
         dummy.df_ctx_len = 0;
+        dummy.slot_id = 0;
         for (int i = 0; i < MAX_VER; i++) dummy.toks[i] = 0;
         CK(cudaSetDevice(0)); CK(cudaMemcpy(d_dp0, &dummy, sizeof(DParams), cudaMemcpyHostToDevice));
         if (split < NLAY) { CK(cudaSetDevice(1)); CK(cudaMemcpy(d_dp1, &dummy, sizeof(DParams), cudaMemcpyHostToDevice)); }
@@ -632,10 +717,11 @@ struct Engine::Impl {
     double prof_df_draft = 0, prof_df_sel = 0, prof_df_inj = 0;
     int prof_steps = 0;
 
-    void forward_target_step(const int* toks, int n, int pos) {
+    void forward_target_step(const int* toks, int n, int pos, int slot = 0) {
         h_dp_pin->pos = pos;
         h_dp_pin->ntok = n;
         h_dp_pin->df_ctx_len = pos;
+        h_dp_pin->slot_id = slot;
         for (int i = 0; i < n; i++) h_dp_pin->toks[i] = std::max(0, std::min(VOCAB - 1, toks[i]));
         for (int i = n; i < MAX_VER; i++) h_dp_pin->toks[i] = 0;
 
@@ -688,17 +774,17 @@ struct Engine::Impl {
 
     // ---- Exact target probability distribution for a single row `t` in logits0[t]
     // Computes truncated & normalized distribution (ids, probs) matching temperature, top_k, top_p!
-    void build_target_dist(int t, int n_rows, const SamplingParams& sp,
+    void build_target_dist(int t, int topk_stride, const SamplingParams& sp,
                            std::vector<int>& out_ids, std::vector<float>& out_probs) {
         out_ids.clear();
         out_probs.clear();
         const float inv_t = 1.0f / sp.temperature;
         const int eff_k = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : VOCAB;
 
-        if (eff_k <= 64) {
+        if (eff_k <= 64 && topk_stride >= eff_k) {
             // Fast path: top-K already extracted by GPU k_mg_topk into h_topk_ids_pin / h_topk_vals_pin!
-            const int* ids = h_topk_ids_pin + t * eff_k;
-            const float* vals = h_topk_vals_pin + t * eff_k;
+            const int* ids = h_topk_ids_pin + t * topk_stride;
+            const float* vals = h_topk_vals_pin + t * topk_stride;
             const float mx = vals[0];
             std::vector<float> pr(eff_k);
             float sum = 0.f;
@@ -760,10 +846,10 @@ struct Engine::Impl {
         }
     }
 
-    int sample_categorical(const std::vector<int>& ids, const std::vector<float>& probs) {
+    int sample_categorical_rng(std::mt19937& rng, const std::vector<int>& ids, const std::vector<float>& probs) {
         if (ids.empty()) return 0;
         std::uniform_real_distribution<float> dist(0.f, 1.f);
-        float u = dist(rng_tgt);
+        float u = dist(rng);
         float c = 0.f;
         for (size_t i = 0; i < ids.size(); i++) {
             c += probs[i];
@@ -773,13 +859,14 @@ struct Engine::Impl {
     }
 
     // ---- Run DFlash-2 draft block (returns up to `n_draft` <= 15 draft tokens + candidate q distributions)
-    void run_dflash_draft(int anchor_tok, int pos, int n_draft, const SamplingParams& sp, DraftResult* out) {
+    void run_dflash_draft(int slot, int anchor_tok, int pos, int n_draft, const SamplingParams& sp, DraftResult* out) {
         out->n_draft = std::max(0, std::min(DF_BLOCK - 1, n_draft));
         if (!df_loaded || out->n_draft <= 0) return;
 
         h_df_dp_pin->pos = pos;
         h_df_dp_pin->ntok = DF_BLOCK;
         h_df_dp_pin->df_ctx_len = pos;
+        h_df_dp_pin->slot_id = slot;
         h_df_dp_pin->toks[0] = std::max(0, std::min(VOCAB - 1, anchor_tok));
         for (int i = 1; i < DF_BLOCK; i++) h_df_dp_pin->toks[i] = DF_MASK_TOK;
 
@@ -847,7 +934,7 @@ struct Engine::Impl {
                 }
                 std::sort(order, order + DF_SEL_TOPK, [&](int a, int b) { return cids[a] < cids[b]; });
                 std::uniform_real_distribution<float> dist(0.f, 1.f);
-                float u = dist(rng_dft);
+                float u = dist(slot_rng_dft[clamp_slot(slot)]);
                 float c = 0.f;
                 pick_k = best_k;
                 for (int j = 0; j < DF_SEL_TOPK; j++) {
@@ -871,19 +958,39 @@ Engine::~Engine() { unload(); delete p; }
 
 bool Engine::is_loaded() const { return p->loaded; }
 bool Engine::has_dflash() const { return p->df_loaded; }
+bool Engine::slot_has_dflash(int slot, int pos) const {
+    return p->df_loaded && p->df_owner_valid && p->df_owner_slot == slot && p->df_owner_pos == pos;
+}
 int Engine::max_ctx() const { return p->opt.max_ctx; }
+int Engine::max_slots() const { return p->max_slots; }
 int Engine::split_layer() const { return p->split; }
 int Engine::num_gpus() const { return p->ngpus; }
 
+void Engine::set_slot_seed(int slot, uint32_t seed) {
+    if (p->slot_rng_tgt.empty()) return;
+    int s = p->clamp_slot(slot);
+    p->slot_rng_tgt[s].seed(seed);
+    p->slot_rng_dft[s].seed(seed ^ 0x85ebca6bu);
+}
+
 void Engine::set_seed(uint32_t seed) {
-    p->rng_tgt.seed(seed);
-    p->rng_dft.seed(seed ^ 0x85ebca6bu);
+    for (int s = 0; s < (int)p->slot_rng_tgt.size(); s++) {
+        p->slot_rng_tgt[s].seed(seed + (uint32_t)s * 2654435761u);
+        p->slot_rng_dft[s].seed((seed + (uint32_t)s * 2654435761u) ^ 0x85ebca6bu);
+    }
 }
 
 bool Engine::load(const Options& opt, std::string* err) {
     unload();
     p->opt = opt;
-    p->pf_max = std::max(16, std::min(512, opt.pf_chunk));
+    p->max_slots = std::max(1, std::min(MAX_BATCH, opt.max_slots));
+    p->glb_cap   = (opt.max_ctx + MAX_VER + 15) & ~15;
+    p->pf_max    = std::max(MAX_BATCH, std::min(512, opt.pf_chunk));
+    p->slot_rng_tgt.assign(p->max_slots, std::mt19937(42));
+    p->slot_rng_dft.assign(p->max_slots, std::mt19937(42 ^ 0x85ebca6bu));
+    p->df_owner_slot = -1;
+    p->df_owner_pos = 0;
+    p->df_owner_valid = false;
 
     CK(cudaGetDeviceCount(&p->ngpus));
     if (p->ngpus <= 0) {
@@ -1006,12 +1113,13 @@ bool Engine::load(const Options& opt, std::string* err) {
         p->part_l0    = (float*)p->a0.alloc((size_t)MAX_VER * NKVH * ATTN_CH * GQA * 4);
         p->part_o0    = (float*)p->a0.alloc((size_t)MAX_VER * NKVH * ATTN_CH * GQA * HD * 4);
         p->logits0    = (float*)p->a0.alloc((size_t)MAX_VER * VOCAB * 4);
-        p->d_amax0    = (int*)p->a0.alloc(MAX_VER * sizeof(int));
-        p->d_topk_ids0  = (int*)p->a0.alloc(MAX_VER * 64 * sizeof(int));
-        p->d_topk_vals0 = (float*)p->a0.alloc(MAX_VER * 64 * sizeof(float));
+        p->d_amax0    = (int*)p->a0.alloc(MAX_BATCH * sizeof(int));
+        p->d_topk_ids0  = (int*)p->a0.alloc(MAX_BATCH * 64 * sizeof(int));
+        p->d_topk_vals0 = (float*)p->a0.alloc(MAX_BATCH * 64 * sizeof(float));
         p->d_dp0      = (DParams*)p->a0.alloc(sizeof(DParams));
+        p->d_bp0      = (BParams*)p->a0.alloc(sizeof(BParams));
         p->d_toks_pf0 = (int*)p->a0.alloc(T * sizeof(int));
-        if (!p->x0 || !p->h_bf0 || !p->qkvg0 || !p->gu0 || !p->sub0 || !p->part_o0 || !p->logits0 || !p->d_dp0) return false;
+        if (!p->x0 || !p->h_bf0 || !p->qkvg0 || !p->gu0 || !p->sub0 || !p->part_o0 || !p->logits0 || !p->d_dp0 || !p->d_bp0) return false;
 
         if (p->df_loaded) {
             p->tap_bf0   = (uint16_t*)p->a0.alloc((size_t)T * DF_TAPS * DIM * 2);
@@ -1048,11 +1156,11 @@ bool Engine::load(const Options& opt, std::string* err) {
         const bool is_swa = (l % 4 != 3);
         size_t kv_nb = 0;
         if (is_swa) {
-            kv_nb = 2ULL * SWA_RING * KV_DIM * 2;  // 4.19 MB fixed
+            kv_nb = 2ULL * p->max_slots * SWA_RING * KV_DIM * 2;  // 4.19 MB/slot fixed
         } else if (opt.kv_fp4) {
-            kv_nb = 2ULL * opt.max_ctx * ((KV_DIM / 2) + (KV_DIM / 16));  // 288 B/tok
+            kv_nb = 2ULL * p->max_slots * p->glb_cap * ((KV_DIM / 2) + (KV_DIM / 16));  // 288 B/tok/slot
         } else {
-            kv_nb = 2ULL * opt.max_ctx * KV_DIM * 2;  // 1024 B/tok
+            kv_nb = 2ULL * p->max_slots * p->glb_cap * KV_DIM * 2;  // 1024 B/tok/slot
         }
         return w_nb + kv_nb;
     };
@@ -1090,7 +1198,8 @@ bool Engine::load(const Options& opt, std::string* err) {
         p->part_l1 = (float*)p->a1.alloc((size_t)MAX_VER * NKVH * ATTN_CH * GQA * 4);
         p->part_o1 = (float*)p->a1.alloc((size_t)MAX_VER * NKVH * ATTN_CH * GQA * HD * 4);
         p->d_dp1   = (DParams*)p->a1.alloc(sizeof(DParams));
-        if (!p->x1 || !p->h_bf1 || !p->qkvg1 || !p->gu1 || !p->sub1 || !p->part_o1 || !p->d_dp1) {
+        p->d_bp1   = (BParams*)p->a1.alloc(sizeof(BParams));
+        if (!p->x1 || !p->h_bf1 || !p->qkvg1 || !p->gu1 || !p->sub1 || !p->part_o1 || !p->d_dp1 || !p->d_bp1) {
             if (err) *err = "GPU 1 OOM allocating scratch buffers";
             unload();
             return false;
@@ -1110,9 +1219,10 @@ bool Engine::load(const Options& opt, std::string* err) {
     CK(cudaHostAlloc(&p->h_x_bounce, (size_t)p->pf_max * DIM * sizeof(float), cudaHostAllocDefault));
     CK(cudaHostAlloc(&p->h_tap_bounce, (size_t)p->pf_max * DIM * sizeof(uint16_t), cudaHostAllocDefault));
     CK(cudaHostAlloc(&p->h_dp_pin, sizeof(DParams), cudaHostAllocDefault));
-    CK(cudaHostAlloc(&p->h_amax_pin, MAX_VER * sizeof(int), cudaHostAllocDefault));
-    CK(cudaHostAlloc(&p->h_topk_ids_pin, MAX_VER * 64 * sizeof(int), cudaHostAllocDefault));
-    CK(cudaHostAlloc(&p->h_topk_vals_pin, MAX_VER * 64 * sizeof(float), cudaHostAllocDefault));
+    CK(cudaHostAlloc(&p->h_bp_pin, sizeof(BParams), cudaHostAllocDefault));
+    CK(cudaHostAlloc(&p->h_amax_pin, MAX_BATCH * sizeof(int), cudaHostAllocDefault));
+    CK(cudaHostAlloc(&p->h_topk_ids_pin, MAX_BATCH * 64 * sizeof(int), cudaHostAllocDefault));
+    CK(cudaHostAlloc(&p->h_topk_vals_pin, MAX_BATCH * 64 * sizeof(float), cudaHostAllocDefault));
     CK(cudaHostAlloc(&p->h_df_dp_pin, sizeof(DParams), cudaHostAllocDefault));
     CK(cudaHostAlloc(&p->h_df_cids_pin, DF_BLOCK * DF_SEL_TOPK * sizeof(int), cudaHostAllocDefault));
     CK(cudaHostAlloc(&p->h_df_cvals_pin, DF_BLOCK * DF_SEL_TOPK * sizeof(float), cudaHostAllocDefault));
@@ -1139,18 +1249,18 @@ bool Engine::load(const Options& opt, std::string* err) {
         ok = ok && p->load_nvfp4_concat(st, {pre + "mlp.down_proj"}, FF, ar, &L.down, err);
         if (!ok) { unload(); return false; }
 
-        // Allocate KV cache
+        // Allocate multi-slot KV cache
         CK(cudaSetDevice(dev));
         if (L.is_swa) {
-            const size_t nb = (size_t)SWA_RING * KV_DIM * sizeof(uint16_t);
+            const size_t nb = (size_t)p->max_slots * SWA_RING * KV_DIM * sizeof(uint16_t);
             L.Kc_bf = (uint16_t*)ar.alloc(nb);
             L.Vc_bf = (uint16_t*)ar.alloc(nb);
             if (!L.Kc_bf || !L.Vc_bf) { if (err) *err = "OOM allocating SWA KV cache at layer " + std::to_string(l); unload(); return false; }
             CK(cudaMemset(L.Kc_bf, 0, nb));
             CK(cudaMemset(L.Vc_bf, 0, nb));
         } else if (opt.kv_fp4) {
-            const size_t qnb = (size_t)opt.max_ctx * (KV_DIM / 2);
-            const size_t snb = (size_t)opt.max_ctx * (KV_DIM / 16);
+            const size_t qnb = (size_t)p->max_slots * p->glb_cap * (KV_DIM / 2);
+            const size_t snb = (size_t)p->max_slots * p->glb_cap * (KV_DIM / 16);
             L.Kc_q = (uint8_t*)ar.alloc(qnb);
             L.Kc_s = (uint8_t*)ar.alloc(snb);
             L.Vc_q = (uint8_t*)ar.alloc(qnb);
@@ -1161,7 +1271,7 @@ bool Engine::load(const Options& opt, std::string* err) {
                 return false;
             }
         } else {
-            const size_t nb = (size_t)opt.max_ctx * KV_DIM * sizeof(uint16_t);
+            const size_t nb = (size_t)p->max_slots * p->glb_cap * KV_DIM * sizeof(uint16_t);
             L.Kc_bf = (uint16_t*)ar.alloc(nb);
             L.Vc_bf = (uint16_t*)ar.alloc(nb);
             if (!L.Kc_bf || !L.Vc_bf) {
@@ -1178,9 +1288,9 @@ bool Engine::load(const Options& opt, std::string* err) {
     if (opt.verbose) {
         Info inf = info();
         fprintf(stderr,
-                "[mg] loaded Muse Glimmer 1.5 NVFP4: %d GPU(s), split=%d/%d layers, max_ctx=%d, kv=%s, dflash2=%s, graphs=%s\n"
+                "[mg] loaded Muse Glimmer 1.5 NVFP4: %d GPU(s), split=%d/%d layers, max_ctx=%d, max_slots=%d, kv=%s, dflash2=%s, graphs=%s\n"
                 "[mg] VRAM: GPU0=%zu MiB, GPU1=%zu MiB, pinned_host=%zu MiB, p2p=%d\n",
-                inf.num_gpus, inf.gpu0_layers, inf.gpu1_layers, inf.max_ctx,
+                inf.num_gpus, inf.gpu0_layers, inf.gpu1_layers, inf.max_ctx, inf.max_slots,
                 opt.kv_fp4 ? "NVFP4(3744 B/tok)" : "BF16(13312 B/tok)",
                 p->df_loaded ? "ON" : "OFF",
                 p->graphs_ready ? "ON" : "OFF",
@@ -1198,7 +1308,7 @@ void Engine::unload() {
     p->a1.free_all();
     auto fh = [](auto*& ptr) { if (ptr) { cudaFreeHost(ptr); ptr = nullptr; } };
     fh(p->h_emb_W); fh(p->h_emb_S); p->d_emb_W = nullptr; p->d_emb_S = nullptr;
-    fh(p->h_x_bounce); fh(p->h_tap_bounce); fh(p->h_dp_pin);
+    fh(p->h_x_bounce); fh(p->h_tap_bounce); fh(p->h_dp_pin); fh(p->h_bp_pin);
     fh(p->h_amax_pin); fh(p->h_topk_ids_pin); fh(p->h_topk_vals_pin); fh(p->h_logits_pin);
     fh(p->h_df_dp_pin); fh(p->h_df_cids_pin); fh(p->h_df_cvals_pin); fh(p->h_df_gate_pin);
     p->h_pred_cb.clear(); p->h_pred_cb.shrink_to_fit();
@@ -1211,16 +1321,46 @@ void Engine::unload() {
     for (int s = 0; s < DF_TAPS; s++) p->tap_bf1[s] = nullptr;
 }
 
+void Engine::reset_slot(int slot) {
+    if (!p->loaded) return;
+    slot = p->clamp_slot(slot);
+    const size_t swa_off = (size_t)slot * SWA_RING * KV_DIM;
+    const size_t nb = (size_t)SWA_RING * KV_DIM * sizeof(uint16_t);
+    for (int l = 0; l < NLAY; l++) {
+        if (p->layers[l].is_swa && p->layers[l].Kc_bf) {
+            CK(cudaSetDevice(p->layers[l].dev));
+            cudaStream_t st = (p->layers[l].dev == 0) ? p->s0 : p->s1;
+            CK(cudaMemsetAsync(p->layers[l].Kc_bf + swa_off, 0, nb, st));
+            CK(cudaMemsetAsync(p->layers[l].Vc_bf + swa_off, 0, nb, st));
+        }
+    }
+    if (p->df_loaded && p->df_owner_slot == slot) {
+        p->df_owner_valid = false;
+        p->df_owner_pos = 0;
+        CK(cudaSetDevice(0));
+        const size_t df_nb = (size_t)DF_SWA * DF_KV_DIM * sizeof(uint16_t);
+        for (int il = 0; il < DF_NLAY; il++) {
+            CK(cudaMemsetAsync(p->df_layers[il].Kc_bf, 0, df_nb, p->s0));
+            CK(cudaMemsetAsync(p->df_layers[il].Vc_bf, 0, df_nb, p->s0));
+        }
+    }
+    CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(p->s0));
+    if (p->split < NLAY) { CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(p->s1)); }
+}
+
 void Engine::reset() {
     if (!p->loaded) return;
     p->prof_g0_pre = p->prof_c01 = p->prof_g1 = p->prof_c10 = p->prof_g0_post = 0;
     p->prof_df_draft = p->prof_df_sel = p->prof_df_inj = 0;
     p->prof_steps = 0;
-    // Zero SWA rings for determinism (global KV is always addressed causally [0..pos])
+    p->df_owner_slot = -1;
+    p->df_owner_pos = 0;
+    p->df_owner_valid = false;
+    // Zero all SWA rings for determinism (global KV is always addressed causally [0..pos])
     for (int l = 0; l < NLAY; l++) {
         if (p->layers[l].is_swa && p->layers[l].Kc_bf) {
             CK(cudaSetDevice(p->layers[l].dev));
-            const size_t nb = (size_t)SWA_RING * KV_DIM * sizeof(uint16_t);
+            const size_t nb = (size_t)p->max_slots * SWA_RING * KV_DIM * sizeof(uint16_t);
             CK(cudaMemsetAsync(p->layers[l].Kc_bf, 0, nb, p->layers[l].dev == 0 ? p->s0 : p->s1));
             CK(cudaMemsetAsync(p->layers[l].Vc_bf, 0, nb, p->layers[l].dev == 0 ? p->s0 : p->s1));
         }
@@ -1237,10 +1377,84 @@ void Engine::reset() {
     if (p->split < NLAY) { CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(p->s1)); }
 }
 
+void Engine::fork_slot(int src_slot, int dst_slot, int n_prefix) {
+    if (!p->loaded || n_prefix <= 0) return;
+    src_slot = p->clamp_slot(src_slot);
+    dst_slot = p->clamp_slot(dst_slot);
+    if (src_slot == dst_slot) return;
+    n_prefix = std::min(n_prefix, p->opt.max_ctx);
+    if (p->df_owner_slot == dst_slot) p->df_owner_valid = false;
+
+    const int n_swa = std::min(n_prefix, SWA_WIN);
+    const int p0 = n_prefix - n_swa;
+    const int r0 = p0 & SWA_MASK;
+    const int first = std::min(n_swa, SWA_RING - r0);
+    const int second = n_swa - first;
+    const size_t swa_row_nb = (size_t)KV_DIM * sizeof(uint16_t);
+
+    for (int l = 0; l < NLAY; l++) {
+        TargetLayer& L = p->layers[l];
+        CK(cudaSetDevice(L.dev));
+        cudaStream_t st = (L.dev == 0) ? p->s0 : p->s1;
+        if (L.is_swa) {
+            const size_t s_off = (size_t)src_slot * SWA_RING * KV_DIM;
+            const size_t d_off = (size_t)dst_slot * SWA_RING * KV_DIM;
+            auto copy_ring = [&](uint16_t* base) {
+                CK(cudaMemcpyAsync(base + d_off + (size_t)r0 * KV_DIM,
+                                   base + s_off + (size_t)r0 * KV_DIM,
+                                   (size_t)first * swa_row_nb, cudaMemcpyDeviceToDevice, st));
+                if (second > 0) {
+                    CK(cudaMemcpyAsync(base + d_off, base + s_off,
+                                       (size_t)second * swa_row_nb, cudaMemcpyDeviceToDevice, st));
+                }
+            };
+            copy_ring(L.Kc_bf);
+            copy_ring(L.Vc_bf);
+        } else if (p->opt.kv_fp4) {
+            const size_t sq = (size_t)src_slot * p->glb_cap * (KV_DIM / 2);
+            const size_t dq = (size_t)dst_slot * p->glb_cap * (KV_DIM / 2);
+            const size_t ss = (size_t)src_slot * p->glb_cap * (KV_DIM / 16);
+            const size_t ds = (size_t)dst_slot * p->glb_cap * (KV_DIM / 16);
+            const size_t qnb = (size_t)n_prefix * (KV_DIM / 2);
+            const size_t snb = (size_t)n_prefix * (KV_DIM / 16);
+            CK(cudaMemcpyAsync(L.Kc_q + dq, L.Kc_q + sq, qnb, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(L.Kc_s + ds, L.Kc_s + ss, snb, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(L.Vc_q + dq, L.Vc_q + sq, qnb, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(L.Vc_s + ds, L.Vc_s + ss, snb, cudaMemcpyDeviceToDevice, st));
+        } else {
+            const size_t sb = (size_t)src_slot * p->glb_cap * KV_DIM;
+            const size_t db = (size_t)dst_slot * p->glb_cap * KV_DIM;
+            const size_t nb = (size_t)n_prefix * KV_DIM * sizeof(uint16_t);
+            CK(cudaMemcpyAsync(L.Kc_bf + db, L.Kc_bf + sb, nb, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(L.Vc_bf + db, L.Vc_bf + sb, nb, cudaMemcpyDeviceToDevice, st));
+        }
+    }
+    CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(p->s0));
+    if (p->split < NLAY) { CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(p->s1)); }
+}
+
 int Engine::prefill(const int* toks, int n, int pos0, const SamplingParams& sp) {
+    return prefill_slot(0, toks, n, pos0, sp, true, true);
+}
+
+int Engine::prefill_slot(int slot, const int* toks, int n, int pos0, const SamplingParams& sp,
+                         bool compute_logits, bool claim_dflash) {
     if (!p->loaded || n <= 0) return -1;
+    slot = p->clamp_slot(slot);
     const int pos_end = pos0 + n;
     const int df_keep_start = std::max(pos0, pos_end - DF_SWA);  // DFlash-2 only sees last 2048 positions!
+
+    // Determine whether this prefill cleanly maintains or takes over the DFlash-2 SWA ring
+    bool do_df = false;
+    if (p->df_loaded && claim_dflash) {
+        if (pos0 == 0 || (p->df_owner_valid && p->df_owner_slot == slot && p->df_owner_pos == pos0)) {
+            do_df = true;
+        } else if (p->df_owner_slot == slot) {
+            p->df_owner_valid = false;
+        }
+    } else if (p->df_owner_slot == slot) {
+        p->df_owner_valid = false;
+    }
 
     int off = 0;
     while (off < n) {
@@ -1250,13 +1464,18 @@ int Engine::prefill(const int* toks, int n, int pos0, const SamplingParams& sp) 
         // Only tap & inject chunks overlapping [df_keep_start .. pos_end)
         const int inj_beg = std::max(cpos, df_keep_start);
         const int inj_end = cpos + cn;
-        const bool need_tap = p->df_loaded && (inj_beg < inj_end);
+        const bool need_tap = do_df && (inj_beg < inj_end);
 
-        if (cn <= 16 && is_last) {
+        if (cn <= 16 && is_last && compute_logits) {
             // Short tail <= 16: use decode/verify path (graph-accelerated!)
-            p->forward_target_step(toks + off, cn, cpos);
+            p->forward_target_step(toks + off, cn, cpos, slot);
             if (need_tap) {
                 p->dflash_inject(inj_beg - cpos, inj_end - inj_beg, inj_beg);
+            }
+            if (do_df) {
+                p->df_owner_slot = slot;
+                p->df_owner_pos = pos_end;
+                p->df_owner_valid = true;
             }
             const int last_row = cn - 1;
             if (sp.temperature <= 0.f) {
@@ -1276,8 +1495,8 @@ int Engine::prefill(const int* toks, int n, int pos0, const SamplingParams& sp) 
                     CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(p->s0));
                 }
                 std::vector<int> ids; std::vector<float> pr;
-                p->build_target_dist(last_row, cn, sp, ids, pr);
-                return p->sample_categorical(ids, pr);
+                p->build_target_dist(last_row, eff_k <= 64 ? eff_k : 0, sp, ids, pr);
+                return p->sample_categorical_rng(p->slot_rng_tgt[slot], ids, pr);
             }
         }
 
@@ -1287,12 +1506,12 @@ int Engine::prefill(const int* toks, int n, int pos0, const SamplingParams& sp) 
         CK(cudaSetDevice(0));
         CK(cudaMemcpyAsync(p->d_toks_pf0, clean_toks.data(), cn * sizeof(int), cudaMemcpyHostToDevice, p->s0));
         k_nvfp4_embed<<<cn, 256, 0, p->s0>>>(p->d_emb_W, p->d_emb_S, p->emb_scale2, p->d_toks_pf0, p->x0, 1, nullptr);
-        p->run_layer_range(0, 0, p->split, cn, cpos, nullptr, need_tap, /*is_prefill=*/true, p->s0);
+        p->run_layer_range(0, 0, p->split, cn, cpos, nullptr, need_tap, /*is_prefill=*/true, p->s0, slot);
         if (p->split < NLAY) {
             p->copy_x_0_to_1(cn);
             CK(cudaSetDevice(1));
-            p->run_layer_range(1, p->split, NLAY, cn, cpos, nullptr, need_tap, /*is_prefill=*/true, p->s1);
-            if (is_last || need_tap) {
+            p->run_layer_range(1, p->split, NLAY, cn, cpos, nullptr, need_tap, /*is_prefill=*/true, p->s1, slot);
+            if ((is_last && compute_logits) || need_tap) {
                 p->copy_x_and_taps_1_to_0(cn, need_tap);
             }
         }
@@ -1301,6 +1520,16 @@ int Engine::prefill(const int* toks, int n, int pos0, const SamplingParams& sp) 
         }
 
         if (is_last) {
+            if (do_df) {
+                p->df_owner_slot = slot;
+                p->df_owner_pos = pos_end;
+                p->df_owner_valid = true;
+            }
+            if (!compute_logits) {
+                CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(p->s0));
+                if (p->split < NLAY) { CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(p->s1)); }
+                return -1;
+            }
             // Only run final norm + lm_head on the SINGLE last token (cn - 1)!
             CK(cudaSetDevice(0));
             const float* last_x = p->x0 + (size_t)(cn - 1) * DIM;
@@ -1320,8 +1549,8 @@ int Engine::prefill(const int* toks, int n, int pos0, const SamplingParams& sp) 
                 }
                 CK(cudaStreamSynchronize(p->s0));
                 std::vector<int> ids; std::vector<float> pr;
-                p->build_target_dist(0, 1, sp, ids, pr);
-                return p->sample_categorical(ids, pr);
+                p->build_target_dist(0, eff_k <= 64 ? eff_k : 0, sp, ids, pr);
+                return p->sample_categorical_rng(p->slot_rng_tgt[slot], ids, pr);
             }
         }
         off += cn;
@@ -1330,10 +1559,18 @@ int Engine::prefill(const int* toks, int n, int pos0, const SamplingParams& sp) 
 }
 
 int Engine::decode_one(int tok, int pos, const SamplingParams& sp) {
+    return decode_one_slot(0, tok, pos, sp);
+}
+
+int Engine::decode_one_slot(int slot, int tok, int pos, const SamplingParams& sp) {
     if (!p->loaded) return -1;
-    p->forward_target_step(&tok, 1, pos);
-    if (p->df_loaded) {
+    slot = p->clamp_slot(slot);
+    p->forward_target_step(&tok, 1, pos, slot);
+    if (p->df_loaded && p->df_owner_valid && p->df_owner_slot == slot && p->df_owner_pos == pos) {
         p->dflash_inject(0, 1, pos);
+        p->df_owner_pos = pos + 1;
+    } else if (p->df_owner_slot == slot) {
+        p->df_owner_valid = false;
     }
     CK(cudaSetDevice(0));
     if (sp.temperature <= 0.f) {
@@ -1349,8 +1586,87 @@ int Engine::decode_one(int tok, int pos, const SamplingParams& sp) {
     }
     CK(cudaStreamSynchronize(p->s0));
     std::vector<int> ids; std::vector<float> pr;
-    p->build_target_dist(0, 1, sp, ids, pr);
-    return p->sample_categorical(ids, pr);
+    p->build_target_dist(0, eff_k <= 64 ? eff_k : 0, sp, ids, pr);
+    return p->sample_categorical_rng(p->slot_rng_tgt[slot], ids, pr);
+}
+
+void Engine::decode_batch(const int* slots, const int* toks, const int* positions, int B,
+                          const SamplingParams* sps, int* out_toks) {
+    if (!p->loaded || B <= 0 || !slots || !toks || !positions || !sps || !out_toks) return;
+    if (B == 1) {
+        out_toks[0] = decode_one_slot(slots[0], toks[0], positions[0], sps[0]);
+        return;
+    }
+    B = std::min(B, MAX_BATCH);
+
+    // Prepare heterogeneous BParams on host pinned memory
+    p->h_bp_pin->B = B;
+    for (int b = 0; b < B; b++) {
+        const int s = p->clamp_slot(slots[b]);
+        p->h_bp_pin->slots[b] = s;
+        p->h_bp_pin->toks[b] = std::max(0, std::min(VOCAB - 1, toks[b]));
+        p->h_bp_pin->positions[b] = positions[b];
+        if (p->df_owner_slot == s) p->df_owner_valid = false;
+    }
+
+    CK(cudaSetDevice(0));
+    CK(cudaMemcpyAsync(p->d_bp0, p->h_bp_pin, sizeof(BParams), cudaMemcpyHostToDevice, p->s0));
+    if (p->split < NLAY) {
+        CK(cudaSetDevice(1));
+        CK(cudaMemcpyAsync(p->d_bp1, p->h_bp_pin, sizeof(BParams), cudaMemcpyHostToDevice, p->s1));
+    }
+
+    // 1. Batched embedding + all 52 layers (GPU 0 + optional GPU 1)
+    CK(cudaSetDevice(0));
+    k_nvfp4_embed<<<B, 256, 0, p->s0>>>(p->d_emb_W, p->d_emb_S, p->emb_scale2, p->d_bp0->toks, p->x0, 1, nullptr);
+    p->run_layer_range_batch(0, 0, p->split, B, p->d_bp0, p->s0);
+    if (p->split < NLAY) {
+        p->copy_x_0_to_1(B);
+        CK(cudaSetDevice(1));
+        p->run_layer_range_batch(1, p->split, NLAY, B, p->d_bp1, p->s1);
+        p->copy_x_and_taps_1_to_0(B, /*need_taps=*/false);
+    }
+
+    // 2. Final RMSNorm for all B items -> h_bf0[0..B-1][DIM]
+    CK(cudaSetDevice(0));
+    k_rmsnorm<<<B, 256, 0, p->s0>>>(p->x0, p->d_final_norm, nullptr, p->h_bf0, DIM, RMS_EPS, /*centered=*/0, nullptr);
+
+    // 3. Chunked LM head + softcap + per-item greedy/stochastic sampling (reuses existing 12.9 MiB logits0!)
+    std::vector<int> ids;
+    std::vector<float> pr;
+    for (int off = 0; off < B; off += MAX_VER) {
+        const int cn = std::min(MAX_VER, B - off);
+        p->launch_nvfp4(p->lm_head, p->h_bf0 + (size_t)off * DIM, p->logits0, VOCAB, cn, cn, nullptr, p->s0);
+        k_mg_logit_softcap_argmax<<<cn, 1024, 0, p->s0>>>(p->logits0, p->d_amax0, 1, cn, nullptr);
+
+        int max_small_k = 0;
+        bool any_stoch = false;
+        for (int r = 0; r < cn; r++) {
+            const SamplingParams& sp = sps[off + r];
+            if (sp.temperature > 0.f) {
+                any_stoch = true;
+                if (sp.top_k > 0 && sp.top_k <= 64) max_small_k = std::max(max_small_k, sp.top_k);
+            }
+        }
+        CK(cudaMemcpyAsync(p->h_amax_pin, p->d_amax0, cn * sizeof(int), cudaMemcpyDeviceToHost, p->s0));
+        if (max_small_k > 0) {
+            k_mg_topk<<<cn, 1024, 0, p->s0>>>(p->logits0, p->d_topk_ids0, p->d_topk_vals0, max_small_k, 0, cn, nullptr);
+            CK(cudaMemcpyAsync(p->h_topk_ids_pin,  p->d_topk_ids0,  cn * max_small_k * sizeof(int),   cudaMemcpyDeviceToHost, p->s0));
+            CK(cudaMemcpyAsync(p->h_topk_vals_pin, p->d_topk_vals0, cn * max_small_k * sizeof(float), cudaMemcpyDeviceToHost, p->s0));
+        }
+        CK(cudaStreamSynchronize(p->s0));
+
+        for (int r = 0; r < cn; r++) {
+            const SamplingParams& sp = sps[off + r];
+            if (!any_stoch || sp.temperature <= 0.f) {
+                out_toks[off + r] = p->h_amax_pin[r];
+            } else {
+                const int eff_k = (sp.top_k > 0 && sp.top_k < VOCAB) ? sp.top_k : VOCAB;
+                p->build_target_dist(r, (eff_k <= 64) ? max_small_k : 0, sp, ids, pr);
+                out_toks[off + r] = p->sample_categorical_rng(p->slot_rng_tgt[p->h_bp_pin->slots[off + r]], ids, pr);
+            }
+        }
+    }
 }
 
 static inline bool is_eos_tok(int tok, const int* eos_ids, int n_eos) {
@@ -1360,12 +1676,19 @@ static inline bool is_eos_tok(int tok, const int* eos_ids, int n_eos) {
 
 void Engine::decode_dflash(int anchor_tok, int pos, int n_draft, int max_emit,
                            const int* eos_ids, int n_eos, const SamplingParams& sp, VerifyOut* out) {
+    decode_dflash_slot(0, anchor_tok, pos, n_draft, max_emit, eos_ids, n_eos, sp, out);
+}
+
+void Engine::decode_dflash_slot(int slot, int anchor_tok, int pos, int n_draft, int max_emit,
+                                const int* eos_ids, int n_eos, const SamplingParams& sp, VerifyOut* out) {
     *out = VerifyOut{};
     if (!p->loaded || max_emit <= 0) return;
+    slot = p->clamp_slot(slot);
 
-    const int max_d = p->df_loaded ? std::min({DF_BLOCK - 1, n_draft, max_emit - 1, p->opt.max_ctx - pos - 1}) : 0;
+    const bool df_ready = p->df_loaded && p->df_owner_valid && p->df_owner_slot == slot && p->df_owner_pos == pos;
+    const int max_d = df_ready ? std::min({DF_BLOCK - 1, n_draft, max_emit - 1, p->opt.max_ctx - pos - 1}) : 0;
     if (max_d <= 0) {
-        int next = decode_one(anchor_tok, pos, sp);
+        int next = decode_one_slot(slot, anchor_tok, pos, sp);
         out->n_commit = 1;
         out->committed[0] = anchor_tok;
         out->next_tok = next;
@@ -1382,14 +1705,14 @@ void Engine::decode_dflash(int anchor_tok, int pos, int n_draft, int max_emit,
 
     // 1. Draft max_d tokens using DFlash-2
     DraftResult dr{};
-    p->run_dflash_draft(anchor_tok, pos, max_d, sp, &dr);
+    p->run_dflash_draft(slot, anchor_tok, pos, max_d, sp, &dr);
 
     // 2. Verify [anchor_tok, dr.toks[0..max_d-1]] in ONE parallel target forward pass!
     int vtoks[MAX_VER];
     vtoks[0] = anchor_tok;
     for (int i = 0; i < dr.n_draft; i++) vtoks[i + 1] = dr.toks[i];
     const int n_ver = dr.n_draft + 1;
-    p->forward_target_step(vtoks, n_ver, pos);
+    p->forward_target_step(vtoks, n_ver, pos, slot);
 
     int acc = 0;
     int bonus = 0;
@@ -1430,17 +1753,18 @@ void Engine::decode_dflash(int anchor_tok, int pos, int n_draft, int max_emit,
         std::vector<int> p_ids;
         std::vector<float> p_pr;
         std::uniform_real_distribution<float> udist(0.f, 1.f);
+        auto& rng = p->slot_rng_tgt[slot];
         bool rejected = false;
 
         for (int k = 0; k < dr.n_draft; k++) {
-            p->build_target_dist(k, n_ver, sp, p_ids, p_pr);
+            p->build_target_dist(k, eff_k <= 64 ? eff_k : 0, sp, p_ids, p_pr);
             const int x = dr.toks[k];
             float px = 0.f;
             for (size_t j = 0; j < p_ids.size(); j++) {
                 if (p_ids[j] == x) { px = p_pr[j]; break; }
             }
             const float qx = dr.chosen_q[k];
-            const float u = udist(p->rng_tgt);
+            const float u = udist(rng);
             if (qx > 0.f && u * qx <= px) {
                 if (is_eos_tok(x, eos_ids, n_eos)) {
                     bonus = x;
@@ -1453,8 +1777,8 @@ void Engine::decode_dflash(int anchor_tok, int pos, int n_draft, int max_emit,
                 acc++;
                 if (acc >= max_emit) {
                     // We reached max_emit on accepted drafts; still compute next_tok at row `acc`
-                    p->build_target_dist(acc, n_ver, sp, p_ids, p_pr);
-                    bonus = p->sample_categorical(p_ids, p_pr);
+                    p->build_target_dist(acc, eff_k <= 64 ? eff_k : 0, sp, p_ids, p_pr);
+                    bonus = p->sample_categorical_rng(rng, p_ids, p_pr);
                     rejected = true;
                     break;
                 }
@@ -1475,9 +1799,9 @@ void Engine::decode_dflash(int anchor_tok, int pos, int n_draft, int max_emit,
                 if (rsum > 1e-12f) {
                     const float inv_r = 1.f / rsum;
                     for (float& v : res_pr) v *= inv_r;
-                    bonus = p->sample_categorical(p_ids, res_pr);
+                    bonus = p->sample_categorical_rng(rng, p_ids, res_pr);
                 } else {
-                    bonus = p->sample_categorical(p_ids, p_pr);
+                    bonus = p->sample_categorical_rng(rng, p_ids, p_pr);
                 }
                 if (is_eos_tok(bonus, eos_ids, n_eos)) hit_eos = true;
                 rejected = true;
@@ -1485,15 +1809,13 @@ void Engine::decode_dflash(int anchor_tok, int pos, int n_draft, int max_emit,
             }
         }
         if (!rejected) {
-            p->build_target_dist(dr.n_draft, n_ver, sp, p_ids, p_pr);
-            bonus = p->sample_categorical(p_ids, p_pr);
+            p->build_target_dist(dr.n_draft, eff_k <= 64 ? eff_k : 0, sp, p_ids, p_pr);
+            bonus = p->sample_categorical_rng(rng, p_ids, p_pr);
             if (is_eos_tok(bonus, eos_ids, n_eos)) hit_eos = true;
         }
     }
 
     // Commit vtoks[0 .. acc] (`acc + 1` input tokens at [pos .. pos + acc])!
-    // Notice: if hit_eos was triggered by draft[acc] == EOS, vtoks[0..acc] ends right BEFORE EOS,
-    // and next_tok = EOS — 100% consistent with bonus == EOS for exact multi-turn prefix hits!
     out->n_commit = acc + 1;
     for (int k = 0; k < out->n_commit; k++) out->committed[k] = vtoks[k];
     out->n_acc = acc;
@@ -1510,6 +1832,9 @@ void Engine::decode_dflash(int anchor_tok, int pos, int n_draft, int max_emit,
     // 3. Inject ONLY the `n_commit` committed positions [pos .. pos + n_commit - 1] into DFlash-2 SWA-2048 ring!
     auto ti0 = std::chrono::steady_clock::now();
     p->dflash_inject(0, out->n_commit, pos);
+    p->df_owner_slot = slot;
+    p->df_owner_pos = pos + out->n_commit;
+    p->df_owner_valid = true;
     if (p->opt.verbose >= 2) {
         CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(p->s0));
         p->prof_df_inj += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ti0).count();
@@ -1580,16 +1905,18 @@ static void load_ring_slice(int dev, uint16_t* d_ring, int ring_sz, int row_elem
     }
 }
 
-void Engine::ckpt_save(void* dst_v, int pos) const {
+void Engine::ckpt_save(void* dst_v, int pos, int slot) const {
     if (!p->loaded || pos <= 0) return;
+    slot = p->clamp_slot(slot);
     CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(p->s0));
     if (p->split < NLAY) { CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(p->s1)); }
     uint8_t* dst = (uint8_t*)dst_v;
+    const size_t swa_off = (size_t)slot * SWA_RING * KV_DIM;
     for (int l = 0; l < NLAY; l++) {
         const TargetLayer& L = p->layers[l];
         if (!L.is_swa) continue;
-        save_ring_slice(L.dev, L.Kc_bf, SWA_RING, KV_DIM, pos, SWA_WIN, dst);
-        save_ring_slice(L.dev, L.Vc_bf, SWA_RING, KV_DIM, pos, SWA_WIN, dst);
+        save_ring_slice(L.dev, L.Kc_bf + swa_off, SWA_RING, KV_DIM, pos, SWA_WIN, dst);
+        save_ring_slice(L.dev, L.Vc_bf + swa_off, SWA_RING, KV_DIM, pos, SWA_WIN, dst);
     }
     if (p->df_loaded) {
         for (int il = 0; il < DF_NLAY; il++) {
@@ -1599,22 +1926,27 @@ void Engine::ckpt_save(void* dst_v, int pos) const {
     }
 }
 
-void Engine::ckpt_load(const void* src_v, int pos) {
+void Engine::ckpt_load(const void* src_v, int pos, int slot) {
     if (!p->loaded || pos <= 0) return;
+    slot = p->clamp_slot(slot);
     CK(cudaSetDevice(0)); CK(cudaStreamSynchronize(p->s0));
     if (p->split < NLAY) { CK(cudaSetDevice(1)); CK(cudaStreamSynchronize(p->s1)); }
     const uint8_t* src = (const uint8_t*)src_v;
+    const size_t swa_off = (size_t)slot * SWA_RING * KV_DIM;
     for (int l = 0; l < NLAY; l++) {
         TargetLayer& L = p->layers[l];
         if (!L.is_swa) continue;
-        load_ring_slice(L.dev, L.Kc_bf, SWA_RING, KV_DIM, pos, SWA_WIN, src);
-        load_ring_slice(L.dev, L.Vc_bf, SWA_RING, KV_DIM, pos, SWA_WIN, src);
+        load_ring_slice(L.dev, L.Kc_bf + swa_off, SWA_RING, KV_DIM, pos, SWA_WIN, src);
+        load_ring_slice(L.dev, L.Vc_bf + swa_off, SWA_RING, KV_DIM, pos, SWA_WIN, src);
     }
     if (p->df_loaded) {
         for (int il = 0; il < DF_NLAY; il++) {
             load_ring_slice(0, p->df_layers[il].Kc_bf, DF_SWA, DF_KV_DIM, pos, DF_SWA, src);
             load_ring_slice(0, p->df_layers[il].Vc_bf, DF_SWA, DF_KV_DIM, pos, DF_SWA, src);
         }
+        p->df_owner_slot = slot;
+        p->df_owner_pos = pos;
+        p->df_owner_valid = true;
     }
 }
 
@@ -1631,10 +1963,14 @@ size_t Engine::state_bytes(int pos) const {
     return b;
 }
 
-void Engine::state_save(void* dst_v, int pos) const {
+void Engine::state_save(void* dst_v, int pos, int slot) const {
     if (!p->loaded || pos <= 0) return;
-    ckpt_save(dst_v, pos);
+    slot = p->clamp_slot(slot);
+    ckpt_save(dst_v, pos, slot);
     uint8_t* dst = (uint8_t*)dst_v + ckpt_bytes(pos);
+    const size_t q_off = (size_t)slot * p->glb_cap * (KV_DIM / 2);
+    const size_t s_off = (size_t)slot * p->glb_cap * (KV_DIM / 16);
+    const size_t b_off = (size_t)slot * p->glb_cap * KV_DIM;
     for (int l = 0; l < NLAY; l++) {
         const TargetLayer& L = p->layers[l];
         if (L.is_swa) continue;
@@ -1642,22 +1978,26 @@ void Engine::state_save(void* dst_v, int pos) const {
         if (p->opt.kv_fp4) {
             const size_t qnb = (size_t)pos * (KV_DIM / 2);
             const size_t snb = (size_t)pos * (KV_DIM / 16);
-            CK(cudaMemcpy(dst, L.Kc_q, qnb, cudaMemcpyDeviceToHost)); dst += qnb;
-            CK(cudaMemcpy(dst, L.Kc_s, snb, cudaMemcpyDeviceToHost)); dst += snb;
-            CK(cudaMemcpy(dst, L.Vc_q, qnb, cudaMemcpyDeviceToHost)); dst += qnb;
-            CK(cudaMemcpy(dst, L.Vc_s, snb, cudaMemcpyDeviceToHost)); dst += snb;
+            CK(cudaMemcpy(dst, L.Kc_q + q_off, qnb, cudaMemcpyDeviceToHost)); dst += qnb;
+            CK(cudaMemcpy(dst, L.Kc_s + s_off, snb, cudaMemcpyDeviceToHost)); dst += snb;
+            CK(cudaMemcpy(dst, L.Vc_q + q_off, qnb, cudaMemcpyDeviceToHost)); dst += qnb;
+            CK(cudaMemcpy(dst, L.Vc_s + s_off, snb, cudaMemcpyDeviceToHost)); dst += snb;
         } else {
             const size_t nb = (size_t)pos * KV_DIM * sizeof(uint16_t);
-            CK(cudaMemcpy(dst, L.Kc_bf, nb, cudaMemcpyDeviceToHost)); dst += nb;
-            CK(cudaMemcpy(dst, L.Vc_bf, nb, cudaMemcpyDeviceToHost)); dst += nb;
+            CK(cudaMemcpy(dst, L.Kc_bf + b_off, nb, cudaMemcpyDeviceToHost)); dst += nb;
+            CK(cudaMemcpy(dst, L.Vc_bf + b_off, nb, cudaMemcpyDeviceToHost)); dst += nb;
         }
     }
 }
 
-void Engine::state_load(const void* src_v, int pos) {
+void Engine::state_load(const void* src_v, int pos, int slot) {
     if (!p->loaded || pos <= 0) return;
-    ckpt_load(src_v, pos);
+    slot = p->clamp_slot(slot);
+    ckpt_load(src_v, pos, slot);
     const uint8_t* src = (const uint8_t*)src_v + ckpt_bytes(pos);
+    const size_t q_off = (size_t)slot * p->glb_cap * (KV_DIM / 2);
+    const size_t s_off = (size_t)slot * p->glb_cap * (KV_DIM / 16);
+    const size_t b_off = (size_t)slot * p->glb_cap * KV_DIM;
     for (int l = 0; l < NLAY; l++) {
         TargetLayer& L = p->layers[l];
         if (L.is_swa) continue;
@@ -1665,14 +2005,14 @@ void Engine::state_load(const void* src_v, int pos) {
         if (p->opt.kv_fp4) {
             const size_t qnb = (size_t)pos * (KV_DIM / 2);
             const size_t snb = (size_t)pos * (KV_DIM / 16);
-            CK(cudaMemcpy(L.Kc_q, src, qnb, cudaMemcpyHostToDevice)); src += qnb;
-            CK(cudaMemcpy(L.Kc_s, src, snb, cudaMemcpyHostToDevice)); src += snb;
-            CK(cudaMemcpy(L.Vc_q, src, qnb, cudaMemcpyHostToDevice)); src += qnb;
-            CK(cudaMemcpy(L.Vc_s, src, snb, cudaMemcpyHostToDevice)); src += snb;
+            CK(cudaMemcpy(L.Kc_q + q_off, src, qnb, cudaMemcpyHostToDevice)); src += qnb;
+            CK(cudaMemcpy(L.Kc_s + s_off, src, snb, cudaMemcpyHostToDevice)); src += snb;
+            CK(cudaMemcpy(L.Vc_q + q_off, src, qnb, cudaMemcpyHostToDevice)); src += qnb;
+            CK(cudaMemcpy(L.Vc_s + s_off, src, snb, cudaMemcpyHostToDevice)); src += snb;
         } else {
             const size_t nb = (size_t)pos * KV_DIM * sizeof(uint16_t);
-            CK(cudaMemcpy(L.Kc_bf, src, nb, cudaMemcpyHostToDevice)); src += nb;
-            CK(cudaMemcpy(L.Vc_bf, src, nb, cudaMemcpyHostToDevice)); src += nb;
+            CK(cudaMemcpy(L.Kc_bf + b_off, src, nb, cudaMemcpyHostToDevice)); src += nb;
+            CK(cudaMemcpy(L.Vc_bf + b_off, src, nb, cudaMemcpyHostToDevice)); src += nb;
         }
     }
 }
@@ -1685,6 +2025,7 @@ Engine::Info Engine::info() const {
     inf.kv_fp4 = p->opt.kv_fp4;
     inf.has_dflash = p->df_loaded ? 1 : 0;
     inf.max_ctx = p->opt.max_ctx;
+    inf.max_slots = p->max_slots;
     inf.gpu0_vram_mb = p->a0.total_bytes / (1024 * 1024);
     inf.gpu1_vram_mb = p->a1.total_bytes / (1024 * 1024);
     inf.host_pinned_mb = (p->pinned_bytes + (p->h_pred_cb.size() + p->h_succ_cb.size()) * 2) / (1024 * 1024);

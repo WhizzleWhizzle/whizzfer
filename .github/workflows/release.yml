@@ -11,9 +11,9 @@ on:
         required: false
         default: ''
       cuda_arch:
-        description: 'CUDA SM architectures to compile (space-separated, e.g. "86 89 120")'
+        description: 'CUDA SM architectures to compile (space-separated, e.g. "80 86 89 120")'
         required: false
-        default: '86 89 120'
+        default: '80 86 89 120'
       platforms:
         description: 'Target platforms to build'
         type: choice
@@ -68,7 +68,7 @@ jobs:
           set -euo pipefail
           BASE_VER="$(python3 -c 'import json; print(json.load(open("desktop/nsh.json"))["version"])')"
           CUDA_ARCH="${{ inputs.cuda_arch }}"
-          [ -z "${CUDA_ARCH// /}" ] && CUDA_ARCH="86 89 120"
+          [ -z "${CUDA_ARCH// /}" ] && CUDA_ARCH="80 86 89 120"
 
           if [ "${{ github.ref_type }}" = "tag" ]; then
             TAG="${{ github.ref_name }}"

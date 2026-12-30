@@ -27,8 +27,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import batch_http  # noqa: E402
+import batch_scheduler as bsched  # noqa: E402
 import settings as cfg  # noqa: E402
 import chat_parse as cparse  # noqa: E402
+import responses_api as rapi  # noqa: E402
 from httpguard import local_request_ok, read_body  # noqa: E402
 
 MODEL_ID = "muse-glimmer-1.5-30b"
@@ -60,7 +63,8 @@ class MGChat:
         from tokenizers import Tokenizer
         import jinja2
 
-        self.tok = Tokenizer.from_file(tok_path)
+        _tok = Tokenizer.from_file(tok_path)
+        self.tok = _tok.compile() if hasattr(_tok, "compile") else _tok
         with open(tpl_path, "r", encoding="utf-8") as f:
             src = f.read()
         # Strip HuggingFace-specific generation tags not built into vanilla jinja2
@@ -207,6 +211,7 @@ class MGModel:
             "model": model_dir,
             "draft": draft_dir if (v.get("mg_dflash", True) and draft_dir) else "",
             "ctx": int(v["mg_ctx"]),
+            "max_slots": max(1, min(64, int(v.get("mg_max_slots", 1)))),
             "kv_fp4": 1 if v.get("mg_kv_fp4", True) else 0,
             "dflash": 1 if v.get("mg_dflash", True) else 0,
             "gpu0_layers": int(v.get("mg_gpu0_layers", -1)),
@@ -225,6 +230,7 @@ class MGModel:
             raise RuntimeError(f"mg_create failed: {err}")
 
         self.ctx = int(L.mg_max_ctx(self.h))
+        self.max_slots = int(L.mg_max_slots(self.h)) if hasattr(L, "mg_max_slots") else 1
         self.has_dflash = bool(L.mg_has_dflash(self.h))
         self.split_layer = int(L.mg_split_layer(self.h))
         self.has_sess = True
@@ -239,6 +245,14 @@ class MGModel:
         self.loaded_s = 0.0
         self.lock = threading.Lock()
         self.state_lock = threading.Lock()
+        self.adapter = None
+        self.scheduler = None
+        if self.max_slots > 1 and hasattr(L, "mg_decode_batch"):
+            self.adapter = bsched.MGBatchAdapter(self.lib, self.h, eos_ids=eos_ids, lock=self.lock)
+            self.scheduler = bsched.ContinuousBatchScheduler(
+                self.adapter, pf_chunk=int(v.get("mg_pf_chunk", 256)), max_batch=self.max_slots
+            )
+            self.scheduler.start()
         self.active = None
         self.history = collections.deque(maxlen=200)
         self.totals = {"requests": 0, "prompt_tokens": 0, "completion_tokens": 0,
@@ -776,6 +790,18 @@ class MGModel:
                 )
 
     def record(self, rec):
+        if self.scheduler is not None:
+            with self.state_lock:
+                self.history.append(rec)
+                self.totals["requests"] += 1
+                self.totals["prompt_tokens"] += rec["prompt_tokens"]
+                self.totals["reused_tokens"] += rec.get("reused_tokens", 0)
+                self.totals["completion_tokens"] += rec["completion_tokens"]
+                dr = rec.get("drafting") or {}
+                self.totals["draft_proposed"] += dr.get("proposed", 0)
+                self.totals["draft_accepted"] += dr.get("accepted", 0)
+                self.totals["verify_passes"] += dr.get("passes", 0)
+            return
         hist = self._engine_history()
         pos = len(hist)
         kv_b = self._live_kv_bytes(pos) if pos > 0 else 0
@@ -803,7 +829,7 @@ class MGModel:
                     s["prefill_tps"] = rec["prompt_per_second"]
 
     def status_dict(self):
-        pos = int(self.lib.mg_pos(self.h))
+        pos = 0 if self.scheduler is not None else int(self.lib.mg_pos(self.h))
         with self.state_lock:
             act = dict(self.active) if self.active else None
             last = dict(self.history[-1]) if self.history else None
@@ -811,14 +837,18 @@ class MGModel:
             totals = dict(self.totals)
         return {
             "engine": "ready", "model": MODEL_ID, "backend": "mg",
-            "ctx": self.ctx, "position": pos, "checkpoints": len(self.ckpts),
+            "ctx": self.ctx, "max_slots": self.max_slots, "position": pos, "checkpoints": len(self.ckpts),
             "loaded_s": round(self.loaded_s, 2),
             "mtp": self.has_dflash, "dflash": self.has_dflash, "split_layer": self.split_layer,
             "spec": self.max_drafts, "mode": self.mode or "custom", "drafts": self.max_drafts,
             "mg_effort": self.effort, "mg_temperature": self.temperature,
             "mg_top_p": self.top_p, "mg_top_k": self.top_k,
+            "batch": self.scheduler.stats() if self.scheduler is not None else None,
             "active": act, "last": last, "sessions": sessions, "totals": totals,
-            "engine_features": {"multi_session": True, "prefix_rollback": True, "dflash2": self.has_dflash},
+            "engine_features": {
+                "multi_session": True, "prefix_rollback": True, "dflash2": self.has_dflash,
+                "continuous_batching": self.scheduler is not None, "responses_api": True,
+            },
         }
 
     def stats_dict(self):
@@ -826,7 +856,10 @@ class MGModel:
             hist = list(self.history)
             tot = dict(self.totals)
             act = dict(self.active) if self.active else None
-        return {"model": MODEL_ID, "backend": "mg", "requests": hist, "totals": tot, "active": act}
+        return {
+            "model": MODEL_ID, "backend": "mg", "requests": hist, "totals": tot, "active": act,
+            "batch": self.scheduler.stats() if self.scheduler is not None else None,
+        }
 
 
 class Server(ThreadingHTTPServer):
@@ -864,6 +897,7 @@ def _preview_of(msgs):
 
 def make_handler(model, chat, port, defaults):
     hosts = cfg.allowed_hosts(defaults)
+    rstore = rapi.Store()
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -917,6 +951,12 @@ def make_handler(model, chat, port, defaults):
                 return self._json(200, {"values": model.values, "live": LIVE_KEYS})
             if p == "/api/stats":
                 return self._json(200, model.stats_dict())
+            if p.startswith("/v1/responses/"):
+                rid = p[len("/v1/responses/"):].strip("/")
+                try:
+                    return self._json(200, rstore.get(rid)[0])
+                except rapi.NotFound as e:
+                    return self._err(404, str(e), "not_found")
             self._err(404, "not found", "not_found")
 
         def do_POST(self):
@@ -946,10 +986,18 @@ def make_handler(model, chat, port, defaults):
                     )
                 return self._json(200, {"ok": True, "status": model.status_dict(), "values": model.values})
             if p == "/v1/chat/completions":
-                return self._chat(body)
+                return self._chat(body, resp=None)
+            if p.rstrip("/") == "/v1/responses":
+                try:
+                    resp = rapi.Request(body, rstore, defaults["max_tokens"], backend="mg")
+                except rapi.BadRequest as e:
+                    return self._err(400, str(e))
+                except rapi.NotFound as e:
+                    return self._err(404, str(e), "not_found")
+                return self._chat(resp.chat, resp=resp)
             self._err(404, "not found", "not_found")
 
-        def _chat(self, body):
+        def _chat(self, body, resp=None):
             msgs = body.get("messages")
             if not isinstance(msgs, list) or not msgs:
                 return self._err(400, "messages must be a non-empty list")
@@ -989,18 +1037,43 @@ def make_handler(model, chat, port, defaults):
 
             stream = bool(body.get("stream"))
             want_spans = stream and bool(body.get("x_spans"))
-            cid = "chatcmpl-" + uuid.uuid4().hex[:12]
+
+            if getattr(model, "scheduler", None) is not None:
+                return batch_http.serve_batched_generation(
+                    self,
+                    model.scheduler,
+                    chat.decode,
+                    ids,
+                    max_tokens,
+                    chat.eos_ids,
+                    fmt="mg",
+                    model_id=MODEL_ID,
+                    stream=stream,
+                    body=body,
+                    want_spans=want_spans,
+                    resp=resp,
+                    rstore=rstore,
+                    thinking=False,
+                    temperature=temp,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    record_fn=model.record,
+                )
+
+            cid = resp.id if resp is not None else ("chatcmpl-" + uuid.uuid4().hex[:12])
             created = int(time.time())
             preview = _preview_of(msgs)
+            endpoint = "/v1/responses" if resp is not None else "/v1/chat/completions"
             sys_end = chat.sys_prefix_len(msgs, ids)
             stable_sys_end = chat.stable_sys_prefix_len(
                 msgs, ids, effort=effort, tools=body.get("tools"), sys_end=sys_end, current_date=cur_date
             )
-            parser = cparse.ChatStreamParser("mg", in_think=False, tools=body.get("tools"), stop=body.get("stop"))
+            parser = None if resp is not None else cparse.ChatStreamParser("mg", in_think=False, tools=body.get("tools"), stop=body.get("stop"))
 
             with model.lock, model.run_guard():
                 model.lib.mg_set_sampling(model.h, temp, top_p, top_k, seed)
-                model.begin_request("/v1/chat/completions", len(ids))
+                model.begin_request(endpoint, len(ids))
                 t0 = time.perf_counter()
                 try:
                     # For greedy (temp <= 0), exact-same-prompt checkpoint restore gives 100% identical first token in ~2 ms!
@@ -1023,10 +1096,25 @@ def make_handler(model, chat, port, defaults):
                         self.send_header("X-Session-Id", active_sid)
                     self.end_headers()
 
-                def send(obj):
+                def send(obj, event=None):
                     data = b"data: " + (obj if isinstance(obj, bytes) else json.dumps(obj).encode("utf-8")) + b"\n\n"
+                    if event:
+                        data = b"event: " + event.encode("utf-8") + b"\n" + data
                     self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
                     self.wfile.flush()
+
+                rstream = None
+                if resp is not None:
+                    rstream = rapi.Stream(
+                        resp,
+                        (lambda typ, payload: send(payload, typ)) if stream else (lambda typ, payload: None),
+                        thinking=False,
+                        model_id=MODEL_ID,
+                        fmt="mg",
+                        tools=body.get("tools"),
+                        stop=body.get("stop"),
+                    )
+                    rstream.begin()
 
                 out, origin, pass_of = [], [], []
                 pass_hist = {}
@@ -1036,6 +1124,15 @@ def make_handler(model, chat, port, defaults):
                 prev_decoded = ""
                 emitted_n = 0
                 finish = "length"
+                closed_at = None
+
+                def json_stop():
+                    nonlocal closed_at
+                    if not (rstream and rstream.done):
+                        return False
+                    if closed_at is None:
+                        closed_at = len(out)
+                    return len(out) - closed_at >= batch_http.JSON_TAIL
 
                 def send_parsed_events(events, sp=None):
                     if not stream:
@@ -1062,13 +1159,14 @@ def make_handler(model, chat, port, defaults):
 
                 def emit_delta(force=False):
                     nonlocal prev_decoded, emitted_n
-                    if (not stream and not parser.stops) or len(out) <= emitted_n:
+                    if (not stream and rstream is None and not (parser and parser.stops)) or len(out) <= emitted_n:
                         return
                     cur_text = chat.decode(out)
                     if len(cur_text) > len(prev_decoded) and (force or not cur_text.endswith("\ufffd")):
                         piece = cur_text[len(prev_decoded):]
+                        n_new = len(out) - emitted_n
                         sp = None
-                        if want_spans:
+                        if want_spans and rstream is None:
                             spans = []
                             p_prev = prev_decoded
                             for j in range(emitted_n, len(out)):
@@ -1084,8 +1182,11 @@ def make_handler(model, chat, port, defaults):
                             sp = spans
                         prev_decoded = cur_text
                         emitted_n = len(out)
-                        events = parser.feed(piece)
-                        send_parsed_events(events, sp=sp)
+                        if rstream is not None:
+                            rstream.piece(piece, n_tokens=n_new)
+                        else:
+                            events = parser.feed(piece)
+                            send_parsed_events(events, sp=sp)
 
                 def tick_live():
                     nonlocal last_pub
@@ -1106,6 +1207,11 @@ def make_handler(model, chat, port, defaults):
                         avg = (n_tok - 1) / (now - t1) if n_tok > 1 and now > t1 else None
                         model.update_progress(n_tok, avg, rates, pass_hist, tot_prop, tot_acc, tot_passes)
 
+                def is_stopped():
+                    if rstream is not None:
+                        return rstream.stopped or rstream.mg_eot or json_stop()
+                    return parser.stopped or getattr(parser, "mg_eot", False)
+
                 try:
                     if first in chat.eos_ids:
                         finish = "stop"
@@ -1123,7 +1229,7 @@ def make_handler(model, chat, port, defaults):
                         c_eos = ctypes.c_int(0)
                         last_gen_ckpt = 0
 
-                        while len(out) < max_tokens and not parser.stopped and not getattr(parser, "mg_eot", False):
+                        while len(out) < max_tokens and not is_stopped():
                             rem = max_tokens - len(out)
                             got = int(model.lib.mg_decode_step(
                                 model.h, min(16, rem), buf_toks, buf_dr,
@@ -1143,7 +1249,7 @@ def make_handler(model, chat, port, defaults):
                             if len(out) - last_gen_ckpt >= 2048:
                                 model.save_ckpt(pinned=False)
                                 last_gen_ckpt = len(out)
-                            if parser.stopped or getattr(parser, "mg_eot", False):
+                            if is_stopped():
                                 finish = "stop"
                                 break
                             if c_eos.value or got == 0:
@@ -1155,15 +1261,18 @@ def make_handler(model, chat, port, defaults):
 
                 t2 = time.perf_counter()
                 text = chat.decode(out)
-                if not stream and not parser.stops:
-                    parser.feed(text)
-                tail_events = parser.finish()
-                if stream and tail_events:
-                    try:
-                        send_parsed_events(tail_events)
-                    except OSError:
-                        return
-                final_finish = parser.finish_reason(finish)
+                if parser is not None:
+                    if not stream and not parser.stops:
+                        parser.feed(text)
+                    tail_events = parser.finish()
+                    if stream and tail_events:
+                        try:
+                            send_parsed_events(tail_events)
+                        except OSError:
+                            return
+                    final_finish = parser.finish_reason(finish)
+                else:
+                    final_finish = finish
 
                 drafting = {
                     "proposed": tot_prop, "accepted": tot_acc, "passes": tot_passes,
@@ -1184,18 +1293,35 @@ def make_handler(model, chat, port, defaults):
                     "sampling": {"temperature": temp, "top_p": top_p, "top_k": top_k},
                 }
                 model.record(dict(
-                    timings, t=time.time(), endpoint="/v1/chat/completions",
+                    timings, t=time.time(), endpoint=endpoint,
                     prompt_tokens=len(ids), reused_tokens=reused, matched_tokens=matched, prev_seq_tokens=prev_n,
                     completion_tokens=len(out), finish=final_finish, stream=stream,
                     position=int(model.lib.mg_pos(model.h)),
                     pass_hist=pass_hist, rates=rates,
                 ))
-                if final_finish in ("stop", "tool_calls") and not parser.stopped and active_sid:
+                if parser is not None and final_finish in ("stop", "tool_calls") and not parser.stopped and active_sid:
                     model.record_turn_continuation(
                         active_sid, msgs, body.get("tools"), effort, ids, out, chat.eot_id,
                         parser.content, parser.tool_calls,
                     )
-                if stream:
+                if resp is not None:
+                    u = rapi.usage(len(ids), reused, len(out), min(len(out), rstream.reasoning_tokens))
+                    done = (finish == "stop") or rstream.done
+                    status = "completed" if done else "incomplete"
+                    incomplete = None if done else "max_output_tokens"
+                    r, _, _ = rstream.finish(status, u, incomplete)
+                    if resp.store:
+                        rstore.put(resp.id, r, resp.messages + [rstream.assistant_message()])
+                    if stream:
+                        try:
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
+                        except OSError:
+                            return
+                    else:
+                        self._json(200, dict(r, timings=timings),
+                                   extra_headers={"X-Session-Id": active_sid} if active_sid else None)
+                elif stream:
                     last = {
                         "id": cid, "object": "chat.completion.chunk", "created": created, "model": MODEL_ID,
                         "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish}],
@@ -1223,10 +1349,13 @@ def make_handler(model, chat, port, defaults):
 
 def main():
     global MODEL_ID
-    ap = argparse.ArgumentParser(description="whizzfer Muse Glimmer 1.5 server (OpenAI-compatible, local only)")
+    ap = argparse.ArgumentParser(description="whizzfer Muse Glimmer 1.5 server (OpenAI & Responses API)")
     ap.add_argument("--config", default=None)
     ap.add_argument("--settings-file", default=None)
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=None)
+    ap.add_argument("--max-slots", type=int, default=None, help="Concurrent continuous-batching slots (1..64)")
+    ap.add_argument("--allowed-hosts", default=None, help="Extra allowed Host headers (comma-separated, or '*')")
     ap.add_argument("--model-id", default=None, help=f"model name in /v1/models and replies (default {MODEL_ID})")
     a = ap.parse_args()
     if a.model_id:
@@ -1237,6 +1366,12 @@ def main():
             over.update(json.load(f))
     if a.port:
         over["engine_port"] = a.port
+    if a.max_slots is not None:
+        over["mg_max_slots"] = a.max_slots
+    if a.allowed_hosts is not None:
+        over["allowed_hosts"] = a.allowed_hosts
+    elif a.host not in ("127.0.0.1", "localhost", "::1"):
+        over.setdefault("allowed_hosts", "*")
     v = cfg.resolve(over, a.config)
     t0 = time.time()
     try:
@@ -1248,9 +1383,10 @@ def main():
         sys.exit(3)
     m.loaded_s = time.time() - t0
     port = int(v["engine_port"])
-    srv = Server(("127.0.0.1", port), make_handler(m, chat, port, v))
-    print(f"whizzfer mg serving on http://127.0.0.1:{port}/v1 (loaded in {m.loaded_s:.1f} s; "
-          f"dflash2: {m.mode or 'custom'}; split: {m.split_layer}/{52 - m.split_layer}; context {m.ctx})", flush=True)
+    srv = Server((a.host, port), make_handler(m, chat, port, v))
+    print(f"whizzfer mg serving on http://{a.host}:{port}/v1 (loaded in {m.loaded_s:.1f} s; "
+          f"slots: {m.max_slots}; dflash2: {m.mode or 'custom'}; split: {m.split_layer}/{52 - m.split_layer}; "
+          f"context {m.ctx})", flush=True)
     srv.serve_forever()
 
 

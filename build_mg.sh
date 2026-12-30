@@ -23,7 +23,7 @@ fi
 export PATH="$CUDA_PATH/bin:$PATH"
 
 OUTDIR="${OUTDIR:-build_mg}"
-CUDA_ARCH="${CUDA_ARCH:-86 120}"
+CUDA_ARCH="${CUDA_ARCH:-80 86 120}"
 OBJ="$OUTDIR/obj_linux"
 mkdir -p "$OUTDIR" "$OBJ"
 

@@ -4,7 +4,7 @@
 # Options (environment variables):
 #   CUDA_PATH   CUDA toolkit root (auto-detected from nvcc in PATH, /usr/local/cuda, or $HOME/cuda)
 #   OUTDIR      output folder (default: build)
-#   CUDA_ARCH   GPU architectures, e.g. "86 89 120" (default: "86 120")
+#   CUDA_ARCH   GPU architectures, e.g. "80 86 89 120" (default: "80 86 120")
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -28,7 +28,7 @@ fi
 export PATH="$CUDA_PATH/bin:$PATH"
 
 OUTDIR="${OUTDIR:-build}"
-CUDA_ARCH="${CUDA_ARCH:-86 120}"
+CUDA_ARCH="${CUDA_ARCH:-80 86 120}"
 OBJ="$OUTDIR/obj_linux"
 mkdir -p "$OUTDIR" "$OBJ"
 

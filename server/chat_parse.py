@@ -78,6 +78,23 @@ def normalize_mg_effort(effort, enable_thinking=None):
     return mapping.get(e, "medium")
 
 
+def normalize_ds41_effort(effort, enable_thinking=None):
+    """Map OpenAI reasoning_effort + enable_thinking to DeepSeek-V4.1 (thinking_mode, reasoning_effort)."""
+    if enable_thinking is False:
+        return "chat", "high"
+    if effort is None:
+        return ("thinking" if enable_thinking is not False else "chat"), "high"
+    if isinstance(effort, int) and not isinstance(effort, bool):
+        return "thinking", max(1, min(100, effort))
+    e = str(effort).strip().lower()
+    if e in ("off", "none"):
+        return ("thinking" if enable_thinking is True else "chat"), "high"
+    if e.isdigit():
+        return "thinking", max(1, min(100, int(e)))
+    valid = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"}
+    return "thinking", valid.get(e, "high")
+
+
 def _parse_args_to_dict(raw):
     """OpenAI tool_calls[].function.arguments (JSON string or dict) -> dict for Qwen4 jinja template."""
     if isinstance(raw, dict):
@@ -172,6 +189,24 @@ def normalize_mg_messages(messages):
             if not m.get("name"):
                 tcid = str(m.get("tool_call_id") or "")
                 m["name"] = known_ids.get(tcid) or (tcid if tcid else "tool")
+    return out
+
+
+def normalize_ds41_messages(messages):
+    """Template-safe copy of OpenAI messages for DeepSeek-V4.1's chat_template.jinja.
+
+    - Maps role='developer' -> 'system' (template rejects 'developer').
+    - Converts tool_calls[].function.arguments JSON strings -> dicts (template raises on strings).
+    - Normalizes content=None -> '' and input_text/output_text blocks -> text.
+    - Preserves reasoning_content / thinking.
+    """
+    out = normalize_qwen4_messages(messages)
+    for m in out:
+        if not isinstance(m, dict):
+            continue
+        role = (m.get("role") or "").lower()
+        if role == "developer":
+            m["role"] = "system"
     return out
 
 
@@ -333,6 +368,68 @@ def _parse_atem_tool_block(body, schemas, default_name=None):
     return results
 
 
+_DS41_TAG = r"(?:｜DSML｜\s*|\|DSML\|\s*|dsml:)"
+_DS41_INVOKE_RE = re.compile(
+    rf"<{_DS41_TAG}invoke\s+name=[\"']([^\"']+)[\"']\s*>(.*?)(?:</{_DS41_TAG}invoke>|$)",
+    re.DOTALL,
+)
+_DS41_PARAM_RE = re.compile(
+    rf"<{_DS41_TAG}parameter\s+name=[\"']([^\"']+)[\"'](?:\s+string=[\"']([^\"']+)[\"'])?\s*>(.*?)</{_DS41_TAG}parameter>",
+    re.DOTALL,
+)
+_DS41_CALLS_PAIRS = (
+    ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
+    ("<｜DSML｜ function_calls>", "</｜DSML｜ function_calls>"),
+    ("<|DSML| calls>", "</|DSML| calls>"),
+    ("<|DSML| function_calls>", "</|DSML| function_calls>"),
+    ("<dsml:calls>", "</dsml:calls>"),
+    ("<dsml:function_calls>", "</dsml:function_calls>"),
+)
+_DS41_CALLS_OPENS = tuple(p[0] for p in _DS41_CALLS_PAIRS)
+
+
+def _parse_ds41_tool_block(inner, schemas):
+    """Parse DeepSeek-V4.1 `<｜DSML｜ calls>...</｜DSML｜ calls>` body -> list of (name, args_json_str).
+    Preserves string parameter whitespace verbatim when string='true'."""
+    results = []
+    for im in _DS41_INVOKE_RE.finditer(inner):
+        name = _unescape_xml_attr(im.group(1)).strip()
+        ibody = im.group(2)
+        prop_map = schemas.get(name) or {}
+        args = {}
+        for pm in _DS41_PARAM_RE.finditer(ibody):
+            pname = _unescape_xml_attr(pm.group(1)).strip()
+            str_flag = (pm.group(2) or "").strip().lower()
+            pval_raw = pm.group(3)
+            if str_flag == "true":
+                args[pname] = pval_raw
+            elif str_flag == "false":
+                s = pval_raw.strip()
+                try:
+                    args[pname] = json.loads(s)
+                except ValueError:
+                    args[pname] = _coerce_param(pval_raw, prop_map.get(pname))
+            else:
+                args[pname] = _coerce_param(pval_raw, prop_map.get(pname))
+        if name:
+            results.append((name, json.dumps(args, ensure_ascii=False)))
+    if results:
+        return results
+    s = inner.strip()
+    if s.startswith("{") or s.startswith("["):
+        try:
+            obj = json.loads(s)
+            items = obj if isinstance(obj, list) else [obj]
+            for it in items:
+                if isinstance(it, dict) and it.get("name"):
+                    a = it.get("arguments", {})
+                    a_str = a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)
+                    results.append((str(it["name"]), a_str))
+        except ValueError:
+            pass
+    return results
+
+
 def _find_json_end(text, start):
     """Return index immediately after a balanced JSON value starting at `start` ('{' or '['), or -1 if incomplete."""
     if start >= len(text) or text[start] not in "{[":
@@ -406,6 +503,13 @@ class ChatStreamParser:
             self.think_close = ""
             self.tc_open = "<atem:function_calls>"
             self.tc_close = "</atem:function_calls>"
+        elif fmt == "ds41":
+            self.think_open = "<think>"
+            self.think_close = "</think>"
+            self.tc_open = "<｜DSML｜ calls>"
+            self.tc_close = "</｜DSML｜ calls>"
+            self._ds41_cur_open = self.tc_open
+            self._ds41_cur_close = self.tc_close
         else:
             self.think_open = "<think>"
             self.think_close = "</think>"
@@ -518,7 +622,18 @@ class ChatStreamParser:
 
                 # Check stop sequences AND tool_call open tag; whichever comes first wins
                 stop_i = self._earliest_stop(self.buf)
-                tc_i = self.buf.find(self.tc_open)
+                tc_i = -1
+                tc_open_match = self.tc_open
+                tc_close_match = self.tc_close
+                if self.fmt == "ds41":
+                    for op, cl in _DS41_CALLS_PAIRS:
+                        idx = self.buf.find(op)
+                        if idx >= 0 and (tc_i < 0 or idx < tc_i):
+                            tc_i = idx
+                            tc_open_match = op
+                            tc_close_match = cl
+                else:
+                    tc_i = self.buf.find(self.tc_open)
 
                 if stop_i >= 0 and (tc_i < 0 or stop_i <= tc_i):
                     if stop_i > 0:
@@ -533,7 +648,10 @@ class ChatStreamParser:
                         pre = self.buf[:tc_i]
                         if self.content_parts or pre.strip():
                             self._emit_content(pre, events)
-                    self.buf = self.buf[tc_i + len(self.tc_open):]
+                    self.buf = self.buf[tc_i + len(tc_open_match):]
+                    if self.fmt == "ds41":
+                        self._ds41_cur_open = tc_open_match
+                        self._ds41_cur_close = tc_close_match
                     self.state = "tool"
                     continue
 
@@ -547,7 +665,7 @@ class ChatStreamParser:
                             self.buf = ""
                     break
 
-                markers = (self.tc_open,) + self.stops
+                markers = (_DS41_CALLS_OPENS if self.fmt == "ds41" else (self.tc_open,)) + self.stops
                 hold = _partial_suffix_len(self.buf, markers)
                 emit_n = len(self.buf) - hold
                 if emit_n > 0:
@@ -563,6 +681,10 @@ class ChatStreamParser:
             if self.state == "tool":
                 if self.fmt == "m5":
                     progressed = self._drain_m5_tool(events, eof)
+                    if not progressed:
+                        break
+                elif self.fmt == "ds41":
+                    progressed = self._drain_ds41_tool(events, eof)
                     if not progressed:
                         break
                 else:
@@ -740,6 +862,33 @@ class ChatStreamParser:
                     events.append(self._make_tc(name, args_json))
             elif self.buf.strip():
                 self._emit_content(self.tc_open + self.buf, events)
+            self.buf = ""
+            self.state = "text"
+            return True
+        return False
+
+    def _drain_ds41_tool(self, events, eof):
+        cl = self._ds41_cur_close
+        idx = self.buf.find(cl)
+        if idx >= 0:
+            inner = self.buf[:idx]
+            self.buf = self.buf[idx + len(cl):]
+            parsed = _parse_ds41_tool_block(inner, self.schemas)
+            if parsed:
+                for name, args_json in parsed:
+                    events.append(self._make_tc(name, args_json))
+            else:
+                self._emit_content(self._ds41_cur_open + inner + cl, events)
+            self.state = "text"
+            self.leading_ws_after_think = True
+            return True
+        if eof:
+            parsed = _parse_ds41_tool_block(self.buf, self.schemas)
+            if parsed:
+                for name, args_json in parsed:
+                    events.append(self._make_tc(name, args_json))
+            elif self.buf.strip():
+                self._emit_content(self._ds41_cur_open + self.buf, events)
             self.buf = ""
             self.state = "text"
             return True

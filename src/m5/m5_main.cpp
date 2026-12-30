@@ -51,6 +51,7 @@ int main(int argc, char** argv) {
         else if (a == "--sweep-zc") { std::string s = next(); for (char* p = &s[0]; *p;) { sweep.push_back(strtol(p, &p, 10)); if (*p == ',') p++; } }
         else if (a == "--zc-blocks") o.zc_blocks = atoi(next().c_str());
         else if (a == "--ctx") o.max_ctx = atoi(next().c_str());
+        else if (a == "--slots") o.max_slots = std::max(1, std::min(64, atoi(next().c_str())));
         else if (a == "--dump") { dump = next(); o.dump = 1; }
         else if (a == "--checksum") cksum = next();
         else if (a == "--routes") { routes_fn = next(); o.routes = 1; }

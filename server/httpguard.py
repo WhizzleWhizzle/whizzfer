@@ -96,11 +96,12 @@ def extract_api_key(handler):
 
 
 def _refusal(handler, port, allowed_hosts):
+    allow_all = "*" in (allowed_hosts or ())
     host, hport = split_host(handler.headers.get("Host"))
-    if not ((host in LOOPBACK and hport == str(port)) or host in allowed_hosts):
+    if not allow_all and not ((host in LOOPBACK and hport == str(port)) or host in allowed_hosts):
         return "requests must address 127.0.0.1 or localhost (or a name in the allowed_hosts setting)"
     origin = handler.headers.get("Origin")
-    if origin:
+    if origin and not allow_all:
         u = urlsplit(origin.strip().lower())
         ohost, oport = split_host(u.netloc)
         if not ((u.scheme == "http" and ohost in ("127.0.0.1", "localhost") and oport == str(port)) or

@@ -62,6 +62,18 @@ static inline float row_dot768(const uint8_t* q, const uint8_t* sc, const float*
     return _mm_cvtss_f32(r);
 }
 
+// Bit-identical AVX2/AVX-VNNI helper: unsigned u8_a (in [0..24]) x signed s8_b (in [-64..64]) -> i32.
+// Max pair sum is 2 * 24 * 64 = 3072 << 32767, so _mm256_maddubs_epi16 never saturates -> 100% bit-exact.
+static inline __m256i dpbusd_epi32(__m256i acc, __m256i u8_a, __m256i s8_b) {
+#if defined(__AVXVNNI__) || defined(__AVX512VNNI__) || (defined(_MSC_VER) && !defined(M5_NO_AVXVNNI))
+    return _mm256_dpbusd_avx_epi32(acc, u8_a, s8_b);
+#else
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i p = _mm256_maddubs_epi16(u8_a, s8_b);
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(p, ones));
+#endif
+}
+
 // Exact integer up-projection of 4 rows (row0 % 4 == 0), quant mode: w = row0's 384 B, sg = the 4 rows' scales (s1 is
 // grouped by 4 rows: [block][row]). Per block pair: unsigned (2w + 12) x signed digits of x_int with vpdpbusd, digits and
 // offset combined into the exact integer sum of each lane's 8 products, then the 4 lanes of a block summed (hadd) and
@@ -82,12 +94,12 @@ static inline void up4_vnni(const uint8_t* w, const uint8_t* sg, const XQ& q, fl
             const __m256i v = _mm256_loadu_si256((const __m256i*)(w + r * (LAT / 2) + p * 32));
             const __m256i lo = _mm256_shuffle_epi8(LUT, _mm256_and_si256(v, m4));
             const __m256i hi = _mm256_shuffle_epi8(LUT, _mm256_and_si256(_mm256_srli_epi16(v, 4), m4));
-            __m256i a0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, E0);
-            __m256i a1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, E1);
-            __m256i a2 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, E2);
-            a0 = _mm256_dpbusd_avx_epi32(a0, hi, O0);
-            a1 = _mm256_dpbusd_avx_epi32(a1, hi, O1);
-            a2 = _mm256_dpbusd_avx_epi32(a2, hi, O2);
+            __m256i a0 = dpbusd_epi32(_mm256_setzero_si256(), lo, E0);
+            __m256i a1 = dpbusd_epi32(_mm256_setzero_si256(), lo, E1);
+            __m256i a2 = dpbusd_epi32(_mm256_setzero_si256(), lo, E2);
+            a0 = dpbusd_epi32(a0, hi, O0);
+            a1 = dpbusd_epi32(a1, hi, O1);
+            a2 = dpbusd_epi32(a2, hi, O2);
             __m256i t = _mm256_add_epi32(_mm256_slli_epi32(a2, 7), a1);
             t = _mm256_add_epi32(_mm256_slli_epi32(t, 7), a0);
             I[r] = _mm256_sub_epi32(t, C);
@@ -806,12 +818,12 @@ static inline void up4_vnni_batch(const uint8_t* w, const uint8_t* sg, const XQ*
             for (int r = 0; r < 4; r++) {
                 const __m256i lo = _mm256_load_si256((const __m256i*)dec_lo[p][r]);
                 const __m256i hi = _mm256_load_si256((const __m256i*)dec_hi[p][r]);
-                __m256i a0 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, E0);
-                __m256i a1 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, E1);
-                __m256i a2 = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), lo, E2);
-                a0 = _mm256_dpbusd_avx_epi32(a0, hi, O0);
-                a1 = _mm256_dpbusd_avx_epi32(a1, hi, O1);
-                a2 = _mm256_dpbusd_avx_epi32(a2, hi, O2);
+                __m256i a0 = dpbusd_epi32(_mm256_setzero_si256(), lo, E0);
+                __m256i a1 = dpbusd_epi32(_mm256_setzero_si256(), lo, E1);
+                __m256i a2 = dpbusd_epi32(_mm256_setzero_si256(), lo, E2);
+                a0 = dpbusd_epi32(a0, hi, O0);
+                a1 = dpbusd_epi32(a1, hi, O1);
+                a2 = dpbusd_epi32(a2, hi, O2);
                 __m256i t = _mm256_add_epi32(_mm256_slli_epi32(a2, 7), a1);
                 t = _mm256_add_epi32(_mm256_slli_epi32(t, 7), a0);
                 I[r] = _mm256_sub_epi32(t, C);

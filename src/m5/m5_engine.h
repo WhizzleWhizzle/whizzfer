@@ -10,6 +10,7 @@ struct Options {
     std::string model_dir;
     int quant = 1;            // the model's activation quantization recipe (MXFP8 / fp8 KV); 0 for exactness checks
     int max_ctx = 2048;       // positions (native DSA top-2048 indexer kicks in automatically above 2048)
+    int max_slots = 1;        // concurrent KV/GDP slots for continuous batching (1..64; 1 = legacy single-stream)
     int dense_attn = 0;       // 1 = disable DSA top-2048 selection and attend densely (diagnostics / A-B checks)
     int dev0_layers = -1;     // MoE layers with experts in the 5070 Ti's VRAM (-1: as many as fit)
     int dev1_layers = -1;     // ... in the 3070's VRAM (-1: as many as fit; 0: no second GPU)
@@ -74,7 +75,17 @@ public:
     void dump_routes(int t, int* out);   // [28][10] ascending ids per MoE layer
     void print_stats(int nsteps);  // and resets them
     void set_zc(int zc_experts, int zc_blocks);  // re-captures the step graph
-    void reset();                                 // start a new sequence at position 0
+    void reset();                                 // start a new sequence at position 0 (clears all slots)
+    void reset_slot(int slot);                    // clear a single slot's GDP state
+    int max_slots() const;
+    // Exact GPU-to-GPU shared-prefix fork (copies all 32 GDP S/conv + 8 MQA KV/IK [0..n_prefix) from src_slot to dst_slot).
+    void fork_slot(int src_slot, int dst_slot, int n_prefix);
+    // Prefill toks[0..n-1] into `slot` starting at `pos0`. If `compute_logits` is true, returns greedy next token (else 0).
+    // `next_tok_hint` (optional): token after toks[n-1] for MTP KV cache when slot == 0 && claim_mtp.
+    int prefill_slot(int slot, const int* toks, int n, int pos0, bool compute_logits = true,
+                     bool claim_mtp = true, int next_tok_hint = -1);
+    // Lockstep continuous-batching decode for B = 1..64 heterogeneous slots & positions!
+    void decode_batch(const int* slots, const int* toks, const int* positions, int B, int* out_toks);
     void materialize_rb(int rb_slot);             // apply deferred GDP shadow rollback (1..3) into S and conv
     size_t state_bytes(int pos) const;            // byte size of resident KV + recurrent state for [0, pos)
     void state_save(uint8_t* dst, int pos) const; // snapshot GPU state for [0, pos) into host buffer dst

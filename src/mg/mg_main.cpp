@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
         if (a == "--model") opt.model_dir = next();
         else if (a == "--draft") opt.draft_dir = next();
         else if (a == "--ctx") opt.max_ctx = std::stoi(next());
+        else if (a == "--slots") opt.max_slots = std::stoi(next());
         else if (a == "--kv-bf16") opt.kv_fp4 = 0;
         else if (a == "--no-dflash") { opt.use_dflash = 0; n_draft = 0; }
         else if (a == "--no-graphs") opt.use_graphs = 0;

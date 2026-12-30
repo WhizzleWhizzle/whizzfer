@@ -9,7 +9,8 @@ struct EngineConfig {
     std::string trunk_path;      // GGUF shard with the transformer weights
     std::string engram_path;     // GGUF with per_layer_token_embd (Q8_0 or IQ4_NL)
     int max_ctx = 32768;
-    int dev0 = 0, dev1 = 1;      // dev0: dense weights + state; dev1: routed experts of the last layers
+    int max_slots = 1;           // concurrent KV/recurrent slots for continuous batching (1..64; 1 = legacy single-stream)
+    int dev0 = 0, dev1 = 1;      // dev0: dense weights + state; dev1: routed experts of the last layers (-1 or single-GPU: all on dev0)
     int split_layer = -1;        // first layer whose routed experts live on dev1 (-1: auto, 40: none)
     bool use_graphs = true;
     int prefill_chunk = 1024;    // tokens per prefill chunk (max TMAX)
@@ -75,6 +76,24 @@ public:
     // Feed a prompt token by token; returns the next token after the last one.
     int prefill(const std::vector<int>& tokens);
     int position() const;
+
+    // ---- multi-slot continuous batching (version 11, max_slots 1..64)
+    int max_slots() const;
+    void slot_reset(int slot);
+    int slot_pos(int slot) const;
+    int slot_cur_tok(int slot) const;
+    int slot_history(int slot, int* out, int cap) const;
+    bool slot_has_spec(int slot) const;
+    void slot_set_sampling(int slot, float temperature, float top_p, int top_k, unsigned long long seed);
+    // Exact GPU-to-GPU shared-prefix fork (requires n_prefix == 0, n_prefix == slot_pos(src_slot), or a saved ckpt at n_prefix on slot 0).
+    int slot_fork(int src_slot, int dst_slot, int n_prefix);
+    // Prefill a chunk into `slot` at its current position (if pos0 == 0, resets slot first).
+    // Returns next token when compute_logits == true, else 0.
+    int slot_prefill_chunk(int slot, const int* toks, int n, int pos0, bool compute_logits = true, bool claim_spec = true);
+    // Auto B=1 speculative decode step on `slot` (uses MTP graph when slot == 0 && slot_has_spec(0), else 1-token batch step).
+    int slot_decode_spec(int slot, int* out_toks, int max_emit);
+    // Lockstep batched decode across B = 1..64 heterogeneous slots! Advances each slot by 1 token, writes next tokens to out_toks.
+    int decode_batch(const int* slot_ids, int B, int* out_toks);
 
     // ---- images (needs cfg.mmproj)
     bool has_vision() const;

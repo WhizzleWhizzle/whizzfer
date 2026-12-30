@@ -4,7 +4,8 @@
 # Options (environment variables):
 #   CUDA_PATH   CUDA toolkit root (auto-detected from nvcc in PATH, /usr/local/cuda, or $HOME/cuda)
 #   OUTDIR      output folder (default: build_m5)
-#   CUDA_ARCH   GPU architectures, e.g. "86 89 120" (default: "86 120")
+#   CUDA_ARCH   GPU architectures, e.g. "80 86 89 120" (default: "80 86 120")
+#   USE_AVXVNNI 1 to enable -mavxvnni (default: 0 for portable AVX2 across Xeon/EPYC A100 VMs)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -27,7 +28,8 @@ fi
 export PATH="$CUDA_PATH/bin:$PATH"
 
 OUTDIR="${OUTDIR:-build_m5}"
-CUDA_ARCH="${CUDA_ARCH:-86 120}"
+CUDA_ARCH="${CUDA_ARCH:-80 86 120}"
+USE_AVXVNNI="${USE_AVXVNNI:-0}"
 OBJ="$OUTDIR/obj_linux"
 mkdir -p "$OUTDIR" "$OBJ"
 
@@ -36,7 +38,11 @@ for a in $CUDA_ARCH; do
   ARCH="$ARCH -gencode arch=compute_${a},code=sm_${a}"
 done
 
-COMMON="-O3 -lineinfo -std=c++17 -Xcompiler -O3,-fPIC,-pthread,-mavx2,-mfma,-mbmi,-mbmi2,-mpopcnt,-mavxvnni $ARCH -Isrc/m5 -diag-suppress 550,177"
+CPU_FLAGS="-O3,-fPIC,-pthread,-mavx2,-mfma,-mbmi,-mbmi2,-mpopcnt"
+if [[ "$USE_AVXVNNI" == "1" ]]; then
+  CPU_FLAGS="${CPU_FLAGS},-mavxvnni"
+fi
+COMMON="-O3 -lineinfo -std=c++17 -Xcompiler ${CPU_FLAGS} $ARCH -Isrc/m5 -diag-suppress 550,177"
 
 echo "building m5 into $OUTDIR for sm $CUDA_ARCH (nvcc: $(command -v nvcc))"
 

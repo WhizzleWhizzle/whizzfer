@@ -131,6 +131,13 @@ SETTINGS = [
     S("mg_dll", "Muse Glimmer 1.5 library", "files", "path",
       "build_mg/mg.dll" if _WIN else "build_mg/libmg.so",
       "The Muse Glimmer 1.5 + DFlash-2 engine library (built by build_mg.bat / build_mg.sh).", apply=SERVER),
+    S("mg2_dll", "Muse Glimmer 1.5 EXL3 library", "files", "path",
+      "build_mg2/mg2.dll" if _WIN else "build_mg2/libmg2.so",
+      "The Muse Glimmer 1.5 EXL3 + DFlash-2 engine library (built by build_mg2.bat / build_mg2.sh).", apply=SERVER),
+    S("mg2_model", "Muse Glimmer 1.5 EXL3 folder", "files", "path", "",
+      "Folder containing EXL3 shards, tokenizer.json, and chat_template.jinja for the mg2 engine.", apply=SERVER),
+    S("mg2_draft", "Muse Glimmer 1.5 EXL3 DFlash-2 draft folder", "files", "path", "",
+      "Optional EXL3 DFlash-2 assistant folder for the mg2 engine.", apply=SERVER),
     S("m5_hot_file", "Mistral 5 hot-expert counts", "files", "path", "data/m5_hot_counts.bin",
       "Calibrated expert frequency table for 90% GPU hot-up coverage.", apply=SERVER, advanced=True),
     S("m5_draft_file", "Mistral 5 draft vocabulary", "files", "path", "data/m5_draft_vocab.bin",
@@ -159,6 +166,9 @@ SETTINGS = [
     S("m5_effort", "Mistral 5 reasoning effort", "m5", "choice", "low",
       "Reasoning effort sent to Mistral's tekken chat template.", apply=LIVE,
       choices=[("low", "Low"), ("high", "High"), ("max", "Max")]),
+    S("m5_max_slots", "Mistral 5 concurrent batch slots", "m5", "int", 1,
+      "Maximum concurrent continuous-batching request slots (1 = single-stream; 2..64 enables parallel batching).",
+      lo=1, hi=64, step=1),
 
     # ---- mg (Muse Glimmer 1.5)
     S("mg_ctx", "Muse Glimmer context length", "mg", "int", 131072,
@@ -187,6 +197,14 @@ SETTINGS = [
     S("mg_pf_chunk", "Prefill chunk size", "mg", "int", 256,
       "Tokens per batched prefill pass (256 balances scratch VRAM and Tensor Core utilization).",
       lo=64, hi=512, step=64, unit="tokens", advanced=True),
+    S("mg_max_slots", "Muse Glimmer concurrent batch slots", "mg", "int", 1,
+      "Maximum concurrent continuous-batching request slots (1 = single-stream; 2..64 enables parallel batching).",
+      lo=1, hi=64, step=1),
+    S("mg2_ctx", "Muse Glimmer EXL3 context length", "mg", "int", 98304,
+      "Context window for the mg2 EXL3 engine.", lo=2048, hi=524288, step=4096, unit="tokens"),
+    S("mg2_max_slots", "Muse Glimmer EXL3 concurrent batch slots", "mg", "int", 1,
+      "Maximum concurrent continuous-batching request slots for mg2 (1 = single-stream; 2..64 enables parallel batching).",
+      lo=1, hi=64, step=1),
 
     # ---- mlx (Apple Silicon local MLX via mlx-lm / mlx-vlm)
     S("mlx_model", "MLX model (HF repo ID or local folder)", "mlx", "text", "",
@@ -280,6 +298,9 @@ SETTINGS = [
     S("pool16", "FP16 pooled index keys", "context", "bool", False,
       "Stores the sparse-attention index's pooled keys in fp16 instead of fp32 (0.6 instead of 1.25 KB per token).",
       cli="--pool16", experimental=True),
+    S("max_slots", "Concurrent batch slots", "context", "int", 1,
+      "Maximum concurrent continuous-batching request slots (1 = single-stream; 2..64 enables parallel batching).",
+      lo=1, hi=64, step=1),
 
     # ---- drafting
     S("mtp", "Load the MTP draft head", "drafting", "bool", True,
@@ -322,8 +343,8 @@ SETTINGS = [
       "CUDA device for the dense weights, caches and the first layers' experts (the larger card).", cli="--gpu0",
       lo=0, hi=15, experimental=True,
       note="Needs an engine built after 2026-12-06; only the default order (0 main, 1 second) has been tested."),
-    S("gpu1", "Second GPU", "gpus", "int", 1, "CUDA device for the last layers' routed experts.", cli="--gpu1",
-      lo=0, hi=15, experimental=True, note="Needs an engine built after 2026-12-06."),
+    S("gpu1", "Second GPU", "gpus", "int", 1, "CUDA device for the last layers' routed experts (-1 = single-GPU mode).", cli="--gpu1",
+      lo=-1, hi=15, experimental=True, note="Needs an engine built after 2026-12-06."),
     S("graphs", "CUDA graphs", "gpus", "bool", True,
       "Decode and verify passes run as captured CUDA graphs. Off is much slower; for debugging.", cli="--no-graphs",
       advanced=True),
@@ -485,8 +506,8 @@ def validate(values, partial=False):
         full = dict(defaults(), **out)
         if full["drafts"] and not full["mtp"]:
             errs.append("drafts: drafting needs the MTP head (turn 'Load the MTP draft head' on, or set drafts to 0)")
-        if full["gpu0"] == full["gpu1"]:
-            errs.append("gpu1: the two GPUs must be different devices")
+        if full["gpu0"] == full["gpu1"] and full["split"] != 40:
+            errs.append("gpu1: the two GPUs must be different devices (or set split=40 / gpu1=-1 for single-GPU mode)")
         if full["hot_list"] and not full["hot_mb"]:
             errs.append("hot_mb: a hot expert list needs a budget")
     if "allowed_hosts" in out:
@@ -506,6 +527,10 @@ def allowed_hosts(values):
     out = []
     for h in (values.get("allowed_hosts") or "").replace(",", " ").split():
         raw, h = h, h.lower()
+        if raw == "*":
+            if "*" not in out:
+                out.append("*")
+            continue
         if "://" in h:
             h = urlsplit(h).netloc
         if h.count(":") >= 2 and not h.startswith("["):

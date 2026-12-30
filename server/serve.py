@@ -26,6 +26,8 @@ import jinja2
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import batch_http  # noqa: E402
+import batch_scheduler as bsched  # noqa: E402
 import settings as cfg  # noqa: E402
 import chat_parse as cparse  # noqa: E402
 import vision_prep  # noqa: E402
@@ -131,6 +133,10 @@ class Model:
                 L.mdl_version.restype = ctypes.c_int
                 if L.mdl_version() >= 7:
                     kv["draft_ids"] = cfg.abspath(v["draft_ids"])
+            if hasattr(L, "mdl_version"):
+                L.mdl_version.restype = ctypes.c_int
+                if L.mdl_version() >= 11:
+                    kv["max_slots"] = max(1, min(64, int(v.get("max_slots", 1))))
             if v.get("mmproj"):
                 mp = cfg.abspath(v["mmproj"])
                 if not os.path.exists(mp):
@@ -219,6 +225,17 @@ class Model:
         self.sess_table = {}         # session id -> dict (resident on GPU + parked in RAM)
         self.resident_id = None      # session id currently resident on GPU, or None
         self.resp_sessions = {}      # Responses API response_id -> session id
+        self.max_slots = int(L.mdl_max_slots(self.h)) if hasattr(L, "mdl_max_slots") else 1
+        self.adapter = None
+        self.scheduler = None
+        if self.max_slots > 1 and hasattr(L, "mdl_decode_batch"):
+            self.adapter = bsched.Qwen4BatchAdapter(
+                self.lib, self.h, max_ctx=self.ctx, eos_ids=EOS, lock=self.lock, spec_enabled=bool(self.spec)
+            )
+            self.scheduler = bsched.ContinuousBatchScheduler(
+                self.adapter, pf_chunk=int(v.get("prefill_chunk", 512)), max_batch=self.max_slots
+            )
+            self.scheduler.start()
 
     def _live_kv_bytes(self):
         if not self.seq:
@@ -435,6 +452,8 @@ class Model:
         if drafts and self.lib.mdl_spec_set(self.h, drafts, p_draft, p_verify) != 0:
             raise ValueError("the engine refused the drafting settings")
         self.spec, self.p_draft, self.p_verify = drafts, p_draft, p_verify
+        if self.adapter is not None:
+            self.adapter._spec_enabled = bool(drafts)
         self.v.update(drafts=drafts, p_draft=p_draft, p_verify=p_verify)
         self.mode = cfg.mode_of(self.v)
 
@@ -529,14 +548,18 @@ class Model:
             session = self._session_snapshot()
             sessions = self.sessions()
         return {"loaded": True, "mode": self.mode, "spec": self.spec, "drafts": self.spec, "p_draft": self.p_draft,
-                "p_verify": self.p_verify, "ctx": self.ctx, "mtp": self.mtp, "can_switch": self.mtp and self.has_v3,
+                "p_verify": self.p_verify, "ctx": self.ctx, "max_slots": self.max_slots,
+                "mtp": self.mtp, "can_switch": self.mtp and self.has_v3,
                 "position": len(self.seq), "checkpoints": len(self.ckpts),
                 "modes": {k: m["label"] for k, m in cfg.DRAFT_MODES.items()},
+                "batch": self.scheduler.stats() if self.scheduler is not None else None,
                 "last": last, "active": active, "session": session, "loaded_s": self.loaded_s,
                 "uptime_s": time.time() - self.started, "sessions": sessions,
                 "engine_features": {"switch_drafting": self.has_v3, "long_context_options": self.has_v4,
                                     "vision": self.vision, "prefix_rollback": self.has_ckpt,
-                                    "multi_session": self.has_sess}}
+                                    "multi_session": self.has_sess,
+                                    "continuous_batching": self.scheduler is not None,
+                                    "responses_api": True}}
 
     def record(self, rec, raw_spec=None):
         live_b = self._live_kv_bytes()
@@ -580,7 +603,9 @@ class Model:
                       if self.active is not None else None)
         return {"requests": reqs, "totals": session["totals"], "pass_hist": session["pass_hist"],
                 "drafting": session["drafting"], "active": active, "position": len(self.seq),
-                "ctx": self.ctx, "uptime_s": time.time() - self.started, "loaded_s": self.loaded_s}
+                "ctx": self.ctx, "max_slots": self.max_slots,
+                "batch": self.scheduler.stats() if self.scheduler is not None else None,
+                "uptime_s": time.time() - self.started, "loaded_s": self.loaded_s}
 
     def spec_step(self, nxt):
         """feeds nxt (+ the engine's drafts); returns the new tokens, the last of which is pending (not fed)"""
@@ -992,7 +1017,7 @@ class Chat:
                                    f"tokenizer.json and chat_template.jinja)")
         _tok = Tokenizer.from_file(tj)
         self.tok = _tok.compile() if hasattr(_tok, "compile") else _tok
-        added = [v.content for v in _tok.get_added_tokens_decoder().values() if getattr(v, "content", "")]
+        added = [v.content for v in self.tok.get_added_tokens_decoder().values() if getattr(v, "content", "")]
         if added:
             added.sort(key=len, reverse=True)
             self._spec_re = re.compile("|".join(re.escape(s) for s in added))
@@ -1383,6 +1408,30 @@ def make_handler(model, chat, port, defaults):
             # the prompt ends inside <think> when the model is to think first (the template closes it when off)
             thinking = chat.tok.decode(ids[-3:], skip_special_tokens=False).endswith("<think>")
             endpoint = "/v1/responses" if resp else "/v1/chat/completions"
+
+            if getattr(model, "scheduler", None) is not None and not images:
+                return batch_http.serve_batched_generation(
+                    self,
+                    model.scheduler,
+                    lambda toks: chat.tok.decode(list(toks), skip_special_tokens=False),
+                    ids,
+                    max_tokens,
+                    EOS,
+                    fmt="qwen4",
+                    model_id=MODEL_ID,
+                    stream=stream,
+                    body=body,
+                    want_spans=want_spans,
+                    resp=resp,
+                    rstore=rstore,
+                    thinking=thinking,
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=top_k,
+                    seed=seed,
+                    record_fn=model.record,
+                )
+
             sys_end = chat.sys_prefix_len(body, ids) if model.has_ckpt else 0
             stable_sys_end = chat.stable_sys_prefix_len(body, ids) if (model.has_ckpt and not images) else 0
             preview = _preview_of(body)
@@ -1678,10 +1727,7 @@ def make_handler(model, chat, port, defaults):
                         self._json(200, dict(r, timings=timings),
                                    extra_headers={"X-Session-Id": active_sid} if active_sid else None)
                     if resp.store:
-                        reply = {"role": "assistant", "content": rstream.raw_answer}
-                        if reasoning:
-                            reply["reasoning_content"] = reasoning
-                        rstore.put(resp.id, r, resp.messages + [reply])
+                        rstore.put(resp.id, r, resp.messages + [rstream.assistant_message()])
                         if active_sid:
                             model.resp_sessions[resp.id] = active_sid
                             if len(model.resp_sessions) > 500:
@@ -1714,7 +1760,10 @@ def parse_args(argv=None):
                     help="override a setting (repeatable); see python server/settings.py --markdown")
     ap.add_argument("--settings-json", default=None, help="settings as one JSON object (used by the UI)")
     ap.add_argument("--settings-file", default=None, help="settings as a JSON file {key: value} (used by the UI)")
+    ap.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=None, help="API port (setting engine_port, default 8092)")
+    ap.add_argument("--max-slots", type=int, default=None, help="Concurrent continuous-batching slots (1..64)")
+    ap.add_argument("--allowed-hosts", default=None, help="Extra allowed Host headers (comma-separated, or '*')")
     ap.add_argument("--mode", default=None, choices=list(cfg.DRAFT_MODES),
                     help="drafting preset at start (switchable while running); default from the settings (confidence)")
     # older flags, kept for scripts: each is the same as --set
@@ -1755,8 +1804,11 @@ def settings_from_args(a):
         over.update(drafts=m["drafts"], p_draft=m["p_draft"], p_verify=m["p_verify"])
     legacy = {"ctx": a.ctx, "split": a.split, "drafts": a.spec, "draft_vocab": a.draft_vocab, "p_draft": a.spec_p,
               "p_verify": a.spec_pv, "dedup": a.dedup, "hot_list": a.hot, "hot_mb": a.hot_mb, "engine_dll": a.dll,
-              "prefill_chunk": a.prefill_chunk, "engine_port": a.port}
+              "prefill_chunk": a.prefill_chunk, "engine_port": a.port, "max_slots": a.max_slots,
+              "allowed_hosts": a.allowed_hosts}
     over.update({k: val for k, val in legacy.items() if val is not None})
+    if a.allowed_hosts is None and getattr(a, "host", "127.0.0.1") not in ("127.0.0.1", "localhost", "::1"):
+        over.setdefault("allowed_hosts", "*")
     if a.spec is not None and a.spec_p is None and a.spec_pv is None and not a.mode:
         over.setdefault("p_draft", 0.0)  # --spec K alone: K drafts every step (the older meaning)
         over.setdefault("p_verify", 0.0)
@@ -1794,8 +1846,9 @@ def main():
         sys.exit(3)
     m.loaded_s = time.time() - t0
     port = v["engine_port"]
-    srv = Server(("127.0.0.1", port), make_handler(m, chat, port, v))
-    print(f"whizzfer serving on http://127.0.0.1:{port}/v1 (drafting: "
+    host = a.host
+    srv = Server((host, port), make_handler(m, chat, port, v))
+    print(f"whizzfer serving on http://{host}:{port}/v1 (slots: {m.max_slots}; drafting: "
           f"{m.mode or f'custom, up to {m.spec} drafts'}; context {m.ctx})", flush=True)
     srv.serve_forever()
 

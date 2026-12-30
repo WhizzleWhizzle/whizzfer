@@ -23,6 +23,7 @@
 #include "vision.h"
 #include "kernels_moe.cuh"
 #include "kernels_sample.cuh"
+#include "kernels_batch.cuh"
 
 #include <cuda_runtime.h>
 
@@ -207,6 +208,27 @@ struct Engine::Impl {
     cudaGraphExec_t graph1 = nullptr;
     unsigned int step_counter = 0;
     int n_remote = 0;
+    bool has_dev1 = false;
+    int max_slots = 1;
+    struct SlotState {
+        int pos = 0;
+        int cur_tok = -1;
+        std::vector<int> hist;
+        float temp = 0.f;
+        float top_p = 1.f;
+        int top_k = 0;
+        unsigned long long seed = 42ull;
+    };
+    std::vector<SlotState> slot_st;
+    bool mtp_slot0_synced = false;
+    int mtp_slot0_pos = 0;
+    Q4BatchParams* d_bp = nullptr;
+    Q4BatchParams* h_bp = nullptr;
+    float* batch_logits = nullptr;
+    unsigned long long* batch_best = nullptr;
+    unsigned long long* batch_best_host = nullptr;
+    SampPar* batch_samp_dev = nullptr;
+    int* batch_samp_pos = nullptr;
     size_t trk_dense = 0, trk_mtp_dense = 0, trk_mtp_exp = 0, trk_exp = 0;  // byte model of a pass (xstat_read)
     cudaStream_t s0 = nullptr, s1 = nullptr;
     cudaEvent_t ev_to1 = nullptr, ev_to0 = nullptr;
@@ -273,7 +295,7 @@ struct Engine::Impl {
     void tap(const char* name, const void* dptr, int n, bool is_int = false) {
         if (!dump || dbg_layer < 0) return;
         CK(cudaStreamSynchronize(s0));
-        CK(cudaStreamSynchronize(s1));
+        if (s1) CK(cudaStreamSynchronize(s1));
         std::vector<float> v(n);
         if (is_int) {
             std::vector<int> iv(n);
@@ -359,16 +381,35 @@ struct Engine::Impl {
     void alloc_prefill();
     // emb/emb_row (optional): token t's input embedding is emb[emb_row[t] * NE ..] when emb_row[t] >= 0 (images)
     int prefill_chunk(const int* toks, int T, const float* emb = nullptr, const int* emb_row = nullptr);
+    int prefill_chunk_slot(int slot, const int* toks, int T, bool compute_logits = true, bool claim_mtp = true,
+                           const float* emb = nullptr, const int* emb_row = nullptr);
+    int decode_batch_slots(const int* slot_ids, int B, int* out_toks);
     // ---- attention cache / indexer pool access and launches for either element type (cfg.kv8, cfg.pool16)
     struct KvL { void* k; void* v; __half* ks; __half* vs; };
-    KvL kv_at(int attn_idx) const {
-        const size_t e = (size_t)attn_idx * cfg.max_ctx * 512, sc = (size_t)attn_idx * cfg.max_ctx * 16;
+    KvL kv_at_slot(int slot, int attn_idx) const {
+        const size_t lay = (size_t)slot * n_attn + attn_idx;
+        const size_t e = lay * cfg.max_ctx * 512, sc = lay * cfg.max_ctx * 16;
         if (cfg.kv8) return {(int8_t*)kc + e, (int8_t*)vc + e, kcs + sc, vcs + sc};
         return {(__half*)kc + e, (__half*)vc + e, nullptr, nullptr};
     }
+    KvL kv_at(int attn_idx) const { return kv_at_slot(0, attn_idx); }
     KvL kv_mtp() const { return {kc_m, vc_m, kcs_m, vcs_m}; }
-    void* pool_at(int attn_idx) const {
-        return (uint8_t*)idx_pool + (size_t)attn_idx * (cfg.max_ctx / 4 + 1) * 128 * (cfg.pool16 ? 2 : 4);
+    void* pool_at_slot(int slot, int attn_idx) const {
+        const size_t lay = (size_t)slot * n_attn + attn_idx;
+        return (uint8_t*)idx_pool + lay * (cfg.max_ctx / 4 + 1) * 128 * (cfg.pool16 ? 2 : 4);
+    }
+    void* pool_at(int attn_idx) const { return pool_at_slot(0, attn_idx); }
+    __half* idx_raw_at(int slot, int attn_idx) const {
+        return idx_raw + ((size_t)slot * n_attn + attn_idx) * IDX_RAW_RING * 128;
+    }
+    float* gdn_S_at(int slot, int gdn_idx) const {
+        return gdn_S + ((size_t)slot * n_gdn + gdn_idx) * 32 * 128 * 128;
+    }
+    float* gdn_ring_at(int slot, int gdn_idx) const {
+        return gdn_ring + ((size_t)slot * n_gdn + gdn_idx) * 4 * 8192;
+    }
+    float* ple_ring_at(int slot) const {
+        return ple_ring + (size_t)slot * 16 * HCD;
     }
     void l_qk_prep(dim3 grid, const float* qg, const Layer& y, float* qout, const KvL& c, const int* pos_p);
     void l_attn_sel(dim3 grid, const float* q, const KvL& c, const int* pos_p, const int* sel, const int* nsel,
@@ -826,6 +867,14 @@ void tune_process_for_latency(bool verbose);
 void* read_file_region(const char* path, unsigned long long offset, size_t n, bool verbose);
 
 Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
+    max_slots = std::max(1, std::min(Q4_MAX_BATCH, cfg.max_slots));
+    slot_st.resize(max_slots);
+    int ndev = 0;
+    CK(cudaGetDeviceCount(&ndev));
+    if (ndev <= 0) throw std::runtime_error("no CUDA GPUs detected");
+    if (cfg.dev0 < 0 || cfg.dev0 >= ndev) throw std::runtime_error("invalid gpu0 device index");
+    has_dev1 = (ndev > 1 && cfg.dev1 >= 0 && cfg.dev1 != cfg.dev0 && cfg.dev1 < ndev && cfg.split_layer != 40);
+    if (!has_dev1) cfg.split_layer = 40;
     tune_process_for_latency(c.verbose);
     auto t0 = std::chrono::steady_clock::now();
     trunk = std::make_unique<GgufFile>(cfg.trunk_path);
@@ -871,8 +920,8 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
         else if (!ex) trk_dense += t.nbytes();
     }
     int split = cfg.split_layer;
-    size_t free0, tot0, free1 = 0, tot1 = 0;
-    CK(cudaSetDevice(cfg.dev1)); CK(cudaMemGetInfo(&free1, &tot1));
+    size_t free0 = 0, tot0 = 0, free1 = 0, tot1 = 0;
+    if (has_dev1) { CK(cudaSetDevice(cfg.dev1)); CK(cudaMemGetInfo(&free1, &tot1)); }
     CK(cudaSetDevice(cfg.dev0)); CK(cudaMemGetInfo(&free0, &tot0));
     {
         int ccm = 0;
@@ -946,12 +995,15 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
             g_bpf_blocks_v = std::min(64, std::max(1, b));
         }
         const char* tf = getenv("WHIZZFER_TOKFAST");
-        if (tf && tf[0] == '0')
-            for (int dv : {cfg.dev1, cfg.dev0}) {
+        if (tf && tf[0] == '0') {
+            std::vector<int> dvs = {cfg.dev0};
+            if (has_dev1) dvs.push_back(cfg.dev1);
+            for (int dv : dvs) {
                 const int z = 0;
                 CK(cudaSetDevice(dv));
                 CK(cudaMemcpyToSymbol(d_tok_fast, &z, sizeof(int)));
             }
+        }
         if (cfg.verbose && (e || h)) fprintf(stderr, "[whizzfer] hc prefetch %s, programmatic dependent launch %s\n",
                                              g_hcpf ? "on" : "off", g_pdl ? "on" : "off");
     }
@@ -964,17 +1016,17 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
             if (!mtp_t && t.name.find("_exps.") != std::string::npos) continue;
             dense += t.nbytes();
         }
-        size_t kv = (size_t)cfg.max_ctx * 20480 + (6ull << 20);
+        size_t kv = (size_t)max_slots * ((size_t)cfg.max_ctx * 20480 + (6ull << 20));
         if (cfg.mtp) kv += (size_t)(cfg.max_ctx + 8) * 2048 + (48ull << 20) + (size_t)(NTV - 4) * (5ull << 20);  // MTP KV + indexer caches, verify buffers (~4.3 MB a token)
         if (cfg.kv8 || cfg.pool16) {
             // per token: attention cache, pooled indexer keys, tiled prefill block scores (ring idx_raw is fixed ~5.5 MiB)
-            const size_t per_tok = (cfg.kv8 ? 10880 : 20480) + (cfg.pool16 ? 640 : 1280) +
-                                   (size_t)std::min(Impl::QSA_SCORE_TILE, std::max(1, std::min(TMAX, cfg.prefill_chunk)));
-            kv = (size_t)cfg.max_ctx * per_tok + (6ull << 20);
+            const size_t per_tok = (cfg.kv8 ? 10880 : 20480) + (cfg.pool16 ? 640 : 1280);
+            const size_t score_t = (size_t)std::min(Impl::QSA_SCORE_TILE, std::max(1, std::min(TMAX, cfg.prefill_chunk)));
+            kv = (size_t)max_slots * ((size_t)cfg.max_ctx * per_tok + (6ull << 20)) + (size_t)cfg.max_ctx * score_t;
             if (cfg.mtp) kv += (size_t)(cfg.max_ctx + 8) * ((cfg.kv8 ? 1088 : 2048) + (cfg.pool16 ? 64 : 128)) +
                                (48ull << 20) + (size_t)(NTV - 4) * (5ull << 20);
         }
-        const size_t state = 30ull * (2ull << 20) + (8ull << 20);
+        const size_t state = (size_t)max_slots * (30ull * (2ull << 20) + (8ull << 20));
         size_t reserve = 900ull << 20;
         if (cfg.kv8 || cfg.pool16) {
             // ~373 MiB of other buffers and headroom + the prefill buffers (~527 MiB at 1,024-token chunks, scaling
@@ -986,15 +1038,20 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
         int n0 = (int)std::min<size_t>(40, avail0 / exp_bytes);
         split = n0;
         const size_t need1 = (size_t)(40 - n0) * exp_bytes + (400ull << 20);
-        if (need1 > free1)
+        if (n0 < 40 && need1 > free1)
             throw std::runtime_error("model does not fit on the two GPUs at this context size (the main GPU would keep " +
                                      std::to_string(n0) + " layers' experts, the second GPU holds at most " +
                                      std::to_string((int)((free1 - std::min(free1, (size_t)(400ull << 20))) / exp_bytes)) +
                                      "; try kv8 + pool16, a smaller prefill chunk, no MTP head, or a smaller context)");
     }
-    if (cfg.verbose)
-        fprintf(stderr, "[whizzfer] free VRAM dev0 %.2f GiB dev1 %.2f GiB; experts per layer %.1f MiB; layers 0-%d experts on dev0, %d-39 on dev1\n",
-                free0 / 1073741824.0, free1 / 1073741824.0, exp_bytes / 1048576.0, split - 1, split);
+    if (cfg.verbose) {
+        if (has_dev1)
+            fprintf(stderr, "[whizzfer] free VRAM dev0 %.2f GiB dev1 %.2f GiB; experts per layer %.1f MiB; layers 0-%d experts on dev0, %d-39 on dev1; max_slots %d\n",
+                    free0 / 1073741824.0, free1 / 1073741824.0, exp_bytes / 1048576.0, split - 1, split, max_slots);
+        else
+            fprintf(stderr, "[whizzfer] single-GPU mode (dev0=%d, free VRAM %.2f GiB); all 40 layers on dev0; max_slots %d\n",
+                    cfg.dev0, free0 / 1073741824.0, max_slots);
+    }
 
     L.resize(n_layer);
     for (int il = 0; il < n_layer; ++il) {
@@ -1078,7 +1135,8 @@ Engine::Impl::Impl(const EngineConfig& c) : cfg(c) {
         // after everything else: the prefill buffers are allocated lazily on dev0, so the encoder goes to dev1 first
         // and to dev0 only with room to spare
         if (!pb_ready) alloc_prefill();
-        vis = std::make_unique<VisionEncoder>(cfg.mmproj, std::vector<int>{cfg.dev1, cfg.dev0}, 384, cfg.verbose);
+        std::vector<int> vdevs = has_dev1 ? std::vector<int>{cfg.dev1, cfg.dev0} : std::vector<int>{cfg.dev0};
+        vis = std::make_unique<VisionEncoder>(cfg.mmproj, vdevs, 384, cfg.verbose);
         CK(cudaSetDevice(cfg.dev0));
     }
     auto t1 = std::chrono::steady_clock::now();
@@ -1105,44 +1163,50 @@ void Engine::Impl::alloc_buffers() {
     part = (float*)dmalloc(8 * 260 * 4); lo_f = (float*)dmalloc(260 * 4);
     mixed_q = q8(NE); o_q = q8(4096); att_q = q8(4096); h_q = q8(9 * FFE);
     step_dev0 = (unsigned int*)dmalloc(16);
-    gdn_S = (float*)dmalloc((size_t)n_gdn * 32 * 128 * 128 * 4);
+    gdn_S = (float*)dmalloc((size_t)max_slots * n_gdn * 32 * 128 * 128 * 4);
     gdn_pend = (int*)dmalloc(4);
     gdn_pcnt = (int*)dmalloc(32 * 4);
-    gdn_ring = (float*)dmalloc((size_t)n_gdn * 4 * 8192 * 4);
-    ple_ring = (float*)dmalloc((size_t)16 * HCD * 4);
-    idx_raw = (__half*)dmalloc((size_t)n_attn * IDX_RAW_RING * 128 * 2);
-    idx_pool = dmalloc((size_t)n_attn * (cfg.max_ctx / 4 + 1) * 128 * (cfg.pool16 ? 2 : 4));
+    gdn_ring = (float*)dmalloc((size_t)max_slots * n_gdn * 4 * 8192 * 4);
+    ple_ring = (float*)dmalloc((size_t)max_slots * 16 * HCD * 4);
+    idx_raw = (__half*)dmalloc((size_t)max_slots * n_attn * IDX_RAW_RING * 128 * 2);
+    idx_pool = dmalloc((size_t)max_slots * n_attn * (cfg.max_ctx / 4 + 1) * 128 * (cfg.pool16 ? 2 : 4));
     qi_raw = (float*)dmalloc(512 * 4); ki_raw = (float*)dmalloc(128 * 4); qi = (float*)dmalloc(512 * 4);
     qsa_scores = (float*)dmalloc((size_t)(cfg.max_ctx / 4 + 1) * 4);
     qsa_sel = (int*)dmalloc(QSA_SEL * 4); qsa_nsel = (int*)dmalloc(16);
-    kc = dmalloc((size_t)n_attn * cfg.max_ctx * 512 * (cfg.kv8 ? 1 : 2));
-    vc = dmalloc((size_t)n_attn * cfg.max_ctx * 512 * (cfg.kv8 ? 1 : 2));
+    kc = dmalloc((size_t)max_slots * n_attn * cfg.max_ctx * 512 * (cfg.kv8 ? 1 : 2));
+    vc = dmalloc((size_t)max_slots * n_attn * cfg.max_ctx * 512 * (cfg.kv8 ? 1 : 2));
     if (cfg.kv8) {  // an fp16 scale per 32 values: 2 kv heads x 8 per position
-        kcs = (__half*)dmalloc((size_t)n_attn * cfg.max_ctx * 16 * 2);
-        vcs = (__half*)dmalloc((size_t)n_attn * cfg.max_ctx * 16 * 2);
+        kcs = (__half*)dmalloc((size_t)max_slots * n_attn * cfg.max_ctx * 16 * 2);
+        vcs = (__half*)dmalloc((size_t)max_slots * n_attn * cfg.max_ctx * 16 * 2);
     }
     CK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_to1, cudaEventDisableTiming));
     if (hg_on) { CK(cudaEventCreate(&hg_ev[0])); CK(cudaEventCreate(&hg_ev[1])); }
-    CK(cudaSetDevice(cfg.dev1));
-    xq1 = (int8_t*)dmalloc(NE); xd1 = (float*)dmalloc(64 * 4); xs1 = (float*)dmalloc(64 * 4);
-    h1 = (float*)dmalloc(9 * FFE * 4); part1 = (float*)dmalloc(NE * 4); route1 = (MoeRoute*)dmalloc(sizeof(MoeRoute));
-    x1_q = q8(NE); h1_q = q8(9 * FFE);
-    step_dev1 = (unsigned int*)dmalloc(16);
-    CK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
-    CK(cudaEventCreateWithFlags(&ev_to0, cudaEventDisableTiming));
+    if (has_dev1) {
+        CK(cudaSetDevice(cfg.dev1));
+        xq1 = (int8_t*)dmalloc(NE); xd1 = (float*)dmalloc(64 * 4); xs1 = (float*)dmalloc(64 * 4);
+        h1 = (float*)dmalloc(9 * FFE * 4); part1 = (float*)dmalloc(NE * 4); route1 = (MoeRoute*)dmalloc(sizeof(MoeRoute));
+        x1_q = q8(NE); h1_q = q8(9 * FFE);
+        step_dev1 = (unsigned int*)dmalloc(16);
+        CK(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ev_to0, cudaEventDisableTiming));
+    }
     // the dedup MoE kernels of a full verify pass need more than the default 48 KB of shared memory (down: ~49 KB at
-    // NTV = 8); opt in on both cards
-    for (int dev : {cfg.dev1, cfg.dev0}) {
-        CK(cudaSetDevice(dev));
-        CK(cudaFuncSetAttribute(k_moe_dn_d<T_Q4_K, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                NTV * MOE_DN_SMEM_PER_T));
-        CK(cudaFuncSetAttribute(k_moe_gu_d<T_IQ4_XS, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                NTV * MOE_GU_SMEM_PER_T));
-        CK(cudaFuncSetAttribute(k_moe_dn_dw<T_Q4_K, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                NTV * MOE_DN_SMEM_PER_T));
-        CK(cudaFuncSetAttribute(k_moe_gu_dw<T_IQ4_XS, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                NTV * MOE_GU_SMEM_PER_T));
+    // NTV = 8); opt in on active cards
+    {
+        std::vector<int> dvs = {cfg.dev0};
+        if (has_dev1) dvs.push_back(cfg.dev1);
+        for (int dev : dvs) {
+            CK(cudaSetDevice(dev));
+            CK(cudaFuncSetAttribute(k_moe_dn_d<T_Q4_K, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    NTV * MOE_DN_SMEM_PER_T));
+            CK(cudaFuncSetAttribute(k_moe_gu_d<T_IQ4_XS, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    NTV * MOE_GU_SMEM_PER_T));
+            CK(cudaFuncSetAttribute(k_moe_dn_dw<T_Q4_K, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    NTV * MOE_DN_SMEM_PER_T));
+            CK(cudaFuncSetAttribute(k_moe_gu_dw<T_IQ4_XS, T_Q8R_ID>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    NTV * MOE_GU_SMEM_PER_T));
+        }
     }
     CK(cudaSetDevice(cfg.dev0));
     CK(cudaHostAlloc(&in_host, 2 * NE * 4, cudaHostAllocPortable));
@@ -1159,7 +1223,7 @@ void Engine::Impl::alloc_buffers() {
         CK(cudaHostAlloc(&slots, sizeof(XchSlot) * n_remote, cudaHostAllocPortable | cudaHostAllocMapped));
         memset(slots, 0, sizeof(XchSlot) * n_remote);
     }
-    CK(cudaSetDevice(cfg.dev1)); CK(cudaDeviceSynchronize());
+    if (has_dev1) { CK(cudaSetDevice(cfg.dev1)); CK(cudaDeviceSynchronize()); }
     CK(cudaSetDevice(cfg.dev0)); CK(cudaDeviceSynchronize());
 }
 
@@ -1981,7 +2045,8 @@ void Engine::bench_kernels() { p_->bench_kernels(); }
 
 // ------------------------------------------------------------------ chunked prefill
 void Engine::Impl::alloc_prefill() {
-    const size_t T = (size_t)std::max(1, std::min(TMAX, cfg.prefill_chunk));  // smaller chunks: smaller buffers
+    size_t T = (size_t)std::max(1, std::min(TMAX, cfg.prefill_chunk));  // smaller chunks: smaller buffers
+    if (max_slots > 1 && T < (size_t)Q4_MAX_BATCH) T = (size_t)Q4_MAX_BATCH;
     pb_T = (int)T;
     CK(cudaSetDevice(cfg.dev0));
     auto f = [](size_t n) { return (float*)dmalloc(n * 4); };
@@ -2001,17 +2066,21 @@ void Engine::Impl::alloc_prefill() {
     pb.qib_raw = f(T * 512); pb.kib_raw = f(T * 128); pb.qib = f(T * 512);
     pb.scores = f(std::min<size_t>(T, QSA_SCORE_TILE) * (size_t)(cfg.max_ctx / 4 + 1)); pb.sel = (int*)dmalloc(T * QSA_SEL * 4); pb.nsel = (int*)dmalloc(T * 4);
     pb.mq = q8b(T, NE); pb.oq = q8b(T, 4096); pb.aq = q8b(T, 4096); pb.hq = q8b(T * 8, FFE); pb.hshq = q8b(T, FFE);
-    CK(cudaSetDevice(cfg.dev1));
-    pb.x1 = q8b(T, NE); pb.ids1 = (int*)dmalloc(T * 8 * 4); pb.counts1 = (int*)dmalloc(256 * 4);
-    pb.offs1 = (int*)dmalloc(256 * 4); pb.fill1 = (int*)dmalloc(256 * 4); pb.list1 = (int*)dmalloc(T * 8 * 4);
-    pb.gu1 = f(T * 8 * 1024);
-    pb.work1 = (int*)dmalloc((T * 8 / 32 + 256) * 4); pb.nwork1 = (int*)dmalloc(16);
-    pb.wts1 = f(T * 8); pb.hp1 = f(T * 8 * FFE); pb.yp1 = f(T * 8 * NE); pb.part1 = f(T * NE); pb.hq1 = q8b(T * 8, FFE);
+    if (has_dev1 && n_remote > 0) {
+        CK(cudaSetDevice(cfg.dev1));
+        pb.x1 = q8b(T, NE); pb.ids1 = (int*)dmalloc(T * 8 * 4); pb.counts1 = (int*)dmalloc(256 * 4);
+        pb.offs1 = (int*)dmalloc(256 * 4); pb.fill1 = (int*)dmalloc(256 * 4); pb.list1 = (int*)dmalloc(T * 8 * 4);
+        pb.gu1 = f(T * 8 * 1024);
+        pb.work1 = (int*)dmalloc((T * 8 / 32 + 256) * 4); pb.nwork1 = (int*)dmalloc(16);
+        pb.wts1 = f(T * 8); pb.hp1 = f(T * 8 * FFE); pb.yp1 = f(T * 8 * NE); pb.part1 = f(T * NE); pb.hq1 = q8b(T * 8, FFE);
+    }
     CK(cudaSetDevice(cfg.dev0));
     CK(cudaHostAlloc(&pb.in_host, T * 2 * NE * 4, cudaHostAllocPortable));
-    CK(cudaHostAlloc(&pb.xh, T * (NE + 128 * 4 + 64), cudaHostAllocPortable));
-    CK(cudaHostAlloc(&pb.parth, T * NE * 4, cudaHostAllocPortable));
-    CK(cudaSetDevice(cfg.dev1)); CK(cudaDeviceSynchronize());
+    if (has_dev1 && n_remote > 0) {
+        CK(cudaHostAlloc(&pb.xh, T * (NE + 128 * 4 + 64), cudaHostAllocPortable));
+        CK(cudaHostAlloc(&pb.parth, T * NE * 4, cudaHostAllocPortable));
+        CK(cudaSetDevice(cfg.dev1)); CK(cudaDeviceSynchronize());
+    }
     CK(cudaSetDevice(cfg.dev0)); CK(cudaDeviceSynchronize());
     pb_ready = true;
 }
@@ -2082,18 +2151,30 @@ void Engine::Impl::gdn_flush() {
 }
 
 int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const int* emb_row) {
+    return prefill_chunk_slot(0, toks, T, true, true, emb, emb_row);
+}
+
+int Engine::Impl::prefill_chunk_slot(int slot, const int* toks, int T, bool compute_logits, bool claim_mtp,
+                                     const float* emb, const int* emb_row) {
     if (!pb_ready) alloc_prefill();
     if (T > pb_T) throw std::runtime_error("prefill chunk larger than the prefill buffers");
+    slot = std::max(0, std::min(max_slots - 1, slot));
     CK(cudaSetDevice(cfg.dev0));
-    gdn_flush();
+    if (slot == 0) gdn_flush();
     if (dump) dumpbuf.clear();
-    const int pos0 = pos;
-    // host inputs: embeddings and n-gram rows
+    SlotState& st = slot_st[slot];
+    if (slot == 0) {
+        // Keep slot_st[0] aligned with legacy single-stream pos / hist
+        st.pos = pos;
+        st.hist = hist;
+    }
+    const int pos0 = st.pos;
+    // host inputs: embeddings and n-gram rows using this slot's history
     for (int t = 0; t < T; ++t) {
-        prepare_inputs(toks[t]);  // writes in_host (embed | ple) and appends to hist
-        memcpy(pb.in_host + (size_t)t * 2 * NE, in_host, 2 * NE * 4);
-        // an image token: its embedding from the vision encoder (the n-gram rows hash the image token id, as the
-        // reference does)
+        const size_t hn = st.hist.size();
+        prepare_row(toks[t], hn >= 1 ? st.hist[hn - 1] : -1, hn >= 2 ? st.hist[hn - 2] : -1,
+                    pb.in_host + (size_t)t * 2 * NE);
+        st.hist.push_back(toks[t]);
         if (emb_row && emb_row[t] >= 0) memcpy(pb.in_host + (size_t)t * 2 * NE, emb + (size_t)emb_row[t] * NE, NE * 4);
     }
     CK(cudaMemcpy2DAsync(pb.emb, NE * 4, pb.in_host, 2 * NE * 4, NE * 4, T, cudaMemcpyHostToDevice, s0));
@@ -2107,7 +2188,7 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
             k_gemm_bf16_b<<<dim3((T + 3) / 4, HCD / 8), 256, 0, s0>>>((const __nv_bfloat16*)y.ple_key.d, HCD, pb.ple, T, pb.pkey);
             k_gemm_bf16_b<<<dim3((T + 3) / 4, NE / 8), 256, 0, s0>>>((const __nv_bfloat16*)y.ple_val.d, NE, pb.ple, T, pb.pval);
             k_ple_stats_b<<<T, 256, 0, s0>>>(pb.pkey, pb.pval, pb.res, y.ple_nk.f(), y.ple_nq.f(), eps, pb.pst);
-            k_ple_apply_b<<<HCD / 256, 256, 0, s0>>>(pb.pval, pb.pst, y.ple_nc.f(), y.ple_conv.f(), ple_ring, pb.nrm, pb.res, pos0, T, eps);
+            k_ple_apply_b<<<HCD / 256, 256, 0, s0>>>(pb.pval, pb.pst, y.ple_nc.f(), y.ple_conv.f(), ple_ring_at(slot), pb.nrm, pb.res, pos0, T, eps);
             mark("p_ple");
         }
         mark("p_misc");
@@ -2120,8 +2201,8 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
             if (use_mmq) mmq<NE, 64, T_Q5_K, T_Q8R_ID>(s0, sg, T, pb.mq, OutStoreB{pb.qkvz, 12352});
             else gemmq<NE, 16, T_Q5_K, T_Q8R_ID>(s0, sg, T, pb.mq, OutStoreB{pb.qkvz, 12352});
             mark("p_gdn_in");
-            float* S = gdn_S + (size_t)y.gdn_idx * 32 * 128 * 128;
-            float* ring = gdn_ring + (size_t)y.gdn_idx * 4 * 8192;
+            float* S = gdn_S_at(slot, y.gdn_idx);
+            float* ring = gdn_ring_at(slot, y.gdn_idx);
             k_gdn_conv_b<<<8192 / 256, 256, 0, s0>>>(pb.qkvz, y.conv.f(), ring, pos0, T, pb.conv);
             k_gdn_prep_b<<<T, 256, 0, s0>>>(pb.conv, pb.qkvz, y.dt.f(), y.a.f(), eps, pb.qn, pb.kn, pb.gb);
             mark("p_gdn_conv");
@@ -2140,11 +2221,11 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
             if (use_mmq) mmq<NE, 64, T_Q8R_ID>(s0, sg, T, pb.mq, OutStoreB{pb.qkv, 9216});
             else gemmq<NE, 16, T_Q8R_ID>(s0, sg, T, pb.mq, OutStoreB{pb.qkv, 9216});
             mark("p_attn_in");
-            const KvL kvl = kv_at(y.attn_idx);
+            const KvL kvl = kv_at_slot(slot, y.attn_idx);
             l_qk_prep_b(T, pb.qkv, y, pb.qatt, kvl, pos0);
             {
-                __half* rawl = idx_raw + (size_t)y.attn_idx * IDX_RAW_RING * 128;
-                void* pooll = pool_at(y.attn_idx);
+                __half* rawl = idx_raw_at(slot, y.attn_idx);
+                void* pooll = pool_at_slot(slot, y.attn_idx);
                 const int ld = cfg.max_ctx / 4 + 1;
                 const bool any_sel = qsa_on && (pos0 + T) / 4 > QSA_TOPB;
                 k_gemm_bf16_b<<<dim3((T + 3) / 4, 128 / 8), 256, 0, s0>>>((const __nv_bfloat16*)y.ik.d, 128, pb.mixed, T, pb.kib_raw);
@@ -2273,9 +2354,8 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
             CK(cudaMemcpy(dumpbuf.data() + off, pb.res + (size_t)(T - 1) * HCD, HCD * 4, cudaMemcpyDeviceToHost));
         }
     }
-    if (mtp_on) {
-        // MTP cache entries of the chunk's positions: (final residual of the previous position, token). Only K/V and
-        // the indexer keys are needed (no attention, MoE or head). pb.yp and pb.pkey are free at this point.
+    if (mtp_on && slot == 0 && claim_mtp && (pos0 == 0 || (mtp_slot0_synced && mtp_slot0_pos == pos0))) {
+        // MTP cache entries of the chunk's positions on slot 0: (final residual of the previous position, token).
         Layer& y = M;
         Q8B mx;
         mx.q = (int8_t*)pb.yp;
@@ -2297,8 +2377,12 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
         CK(cudaMemcpyAsync(mtp_hprev, pb.res + (size_t)(T - 1) * HCD, HCD * 4, cudaMemcpyDeviceToDevice, s0));
         mark("p_mtp");
         spec_need0 = true;
+        mtp_slot0_synced = true;
+        mtp_slot0_pos = pos0 + T;
+    } else if (slot == 0) {
+        mtp_slot0_synced = false;
     }
-    if (all_logits) {  // debug: logits for every position of the chunk
+    if (all_logits && slot == 0) {  // debug: logits for every position of the chunk
         hc_mix_b<T_Q8R_ID, T_Q8R_ID>(s0, out_hc_norm, out_hc_down, out_hc_up, pb.res, eps, T, pb);
         float* lg_all = (float*)dmalloc((size_t)T * n_vocab * 4);
         CK(cudaDeviceSynchronize());  // dmalloc's memset runs on the legacy stream
@@ -2308,23 +2392,270 @@ int Engine::Impl::prefill_chunk(const int* toks, int T, const float* emb, const 
         CK(cudaMemcpy(all_logits_buf.data() + off, lg_all, (size_t)T * n_vocab * 4, cudaMemcpyDeviceToHost));
         CK(cudaFree(lg_all));
     }
+    st.pos = pos0 + T;
+    if (slot == 0) { pos = st.pos; hist = st.hist; }
+    if (!compute_logits) {
+        CK(cudaStreamSynchronize(s0));
+        if (prof) prof_collect();
+        return 0;
+    }
     // head on the last token, through the decode kernels
     CK(cudaMemcpyAsync(res, pb.res + (size_t)(T - 1) * HCD, HCD * 4, cudaMemcpyDeviceToDevice, s0));
     hc_mix<T_Q8R_ID, T_Q8R_ID>(s0, out_hc_norm, out_hc_down, out_hc_up, res, eps, part, rstd, lo_f, mixed, mixed_q);
     gemvq<NE, T_Q6_K>(s0, seg1(output), mixed_q, OutStore{logits, 1.f});
     CK(cudaMemsetAsync(best, 0, 8, s0));
     k_argmax<<<128, 256, 0, s0>>>(logits, n_vocab, best);
-    if (samp_on) {
+    const bool do_samp = (slot == 0) ? samp_on : (st.temp > 0.f);
+    if (do_samp) {
+        if (!samp_dev) alloc_samp();
         const int pl = pos0 + T - 1;  // the sampled token goes to pos0 + T
-        CK(cudaMemcpyAsync(samp_pos, &pl, 4, cudaMemcpyHostToDevice, s0));
-        sample_rows(logits, n_vocab, best, 1, samp_pos, 1, 0, nullptr);
+        if (slot == 0) {
+            CK(cudaMemcpyAsync(samp_pos, &pl, 4, cudaMemcpyHostToDevice, s0));
+            sample_rows(logits, n_vocab, best, 1, samp_pos, 1, 0, nullptr);
+        } else {
+            if (!batch_samp_dev) { batch_samp_dev = (SampPar*)dmalloc(sizeof(SampPar)); batch_samp_pos = (int*)dmalloc(16); }
+            SampPar sp{1.f / st.temp, st.top_p, st.top_k, 0, st.seed};
+            CK(cudaMemcpyAsync(batch_samp_dev, &sp, sizeof(SampPar), cudaMemcpyHostToDevice, s0));
+            CK(cudaMemcpyAsync(batch_samp_pos, &pl, 4, cudaMemcpyHostToDevice, s0));
+            k_samp_scan<<<dim3(96, 1), 256, 0, s0>>>(logits, n_vocab, best, batch_samp_dev, samp_cand, n_vocab, samp_cnt, samp_z);
+            k_samp_pick<<<1, 1024, 0, s0>>>(logits, n_vocab, best, batch_samp_dev, batch_samp_pos, 0, 1, 0, samp_cand,
+                                            n_vocab, samp_cnt, samp_z, nullptr, nullptr);
+        }
     }
     CK(cudaMemcpyAsync(best_host, best, 8, cudaMemcpyDeviceToHost, s0));
     CK(cudaStreamSynchronize(s0));
     if (prof) prof_collect();
-    pos = pos0 + T;
     unsigned long long k = *best_host;
-    return (int)(0xFFFFFFFFu - (unsigned)(k & 0xFFFFFFFFu));
+    const int nxt = (int)(0xFFFFFFFFu - (unsigned)(k & 0xFFFFFFFFu));
+    st.cur_tok = nxt;
+    return nxt;
+}
+
+int Engine::Impl::decode_batch_slots(const int* slot_ids, int B, int* out_toks) {
+    if (!slot_ids || B <= 0 || !out_toks) return 0;
+    if (!pb_ready) alloc_prefill();
+    CK(cudaSetDevice(cfg.dev0));
+    if (!d_bp) {
+        d_bp = (Q4BatchParams*)dmalloc(sizeof(Q4BatchParams));
+        CK(cudaHostAlloc(&h_bp, sizeof(Q4BatchParams), cudaHostAllocPortable));
+        batch_best = (unsigned long long*)dmalloc(NTV * 8);
+        CK(cudaHostAlloc(&batch_best_host, NTV * 8, cudaHostAllocPortable));
+        batch_samp_dev = (SampPar*)dmalloc(sizeof(SampPar));
+        batch_samp_pos = (int*)dmalloc(16);
+        if (!mtp_on) batch_logits = (float*)dmalloc((size_t)NTV * n_vocab * 4);
+    }
+
+    int act_slots[Q4_MAX_BATCH], act_toks[Q4_MAX_BATCH], act_pos[Q4_MAX_BATCH], act_idx[Q4_MAX_BATCH];
+    int n_act = 0;
+    const int nB = std::min(B, Q4_MAX_BATCH);
+    bool touches_slot0 = false;
+    for (int i = 0; i < nB; ++i) {
+        out_toks[i] = -1;
+        const int s = slot_ids[i];
+        if (s < 0 || s >= max_slots) continue;
+        SlotState& st = slot_st[s];
+        if (s == 0 && pos != st.pos) { st.pos = pos; st.hist = hist; }
+        if (st.cur_tok < 0 || st.pos >= cfg.max_ctx) continue;
+        act_slots[n_act] = s;
+        act_toks[n_act]  = st.cur_tok;
+        act_pos[n_act]   = st.pos;
+        act_idx[n_act]   = i;
+        if (s == 0) touches_slot0 = true;
+        n_act++;
+    }
+    if (n_act == 0) return 0;
+
+    if (touches_slot0) {
+        gdn_flush();
+        mtp_slot0_synced = false;
+    }
+
+    h_bp->B = n_act;
+    int max_pos = 0;
+    for (int b = 0; b < n_act; ++b) {
+        const int s = act_slots[b];
+        const SlotState& st = slot_st[s];
+        h_bp->slots[b] = s;
+        h_bp->positions[b] = act_pos[b];
+        max_pos = std::max(max_pos, act_pos[b]);
+        const size_t hn = st.hist.size();
+        prepare_row(act_toks[b], hn >= 1 ? st.hist[hn - 1] : -1, hn >= 2 ? st.hist[hn - 2] : -1,
+                    pb.in_host + (size_t)b * 2 * NE);
+    }
+    CK(cudaMemcpyAsync(d_bp, h_bp, sizeof(Q4BatchParams), cudaMemcpyHostToDevice, s0));
+    CK(cudaMemcpy2DAsync(pb.emb, NE * 4, pb.in_host, 2 * NE * 4, NE * 4, n_act, cudaMemcpyHostToDevice, s0));
+    CK(cudaMemcpy2DAsync(pb.ple, NE * 4, pb.in_host + NE, 2 * NE * 4, NE * 4, n_act, cudaMemcpyHostToDevice, s0));
+
+    k_embed_b<<<dim3(NE / 256, n_act), 256, 0, s0>>>(pb.emb, n_act, pb.res);
+    k_iota<<<(n_act + 255) / 256, 256, 0, s0>>>(pb.ilist, pb.icount, pb.ioffs, n_act);
+
+    const int pool_stride = cfg.max_ctx / 4 + 1;
+    const bool any_sel = qsa_on && (max_pos + 1) / 4 > QSA_TOPB;
+
+    for (int il = 0; il < n_layer; ++il) {
+        Layer& y = L[il];
+        if (il == ple_layer) {
+            k_gemm_bf16_b<<<dim3((n_act + 3) / 4, HCD / 8), 256, 0, s0>>>((const __nv_bfloat16*)y.ple_key.d, HCD, pb.ple, n_act, pb.pkey);
+            k_gemm_bf16_b<<<dim3((n_act + 3) / 4, NE / 8), 256, 0, s0>>>((const __nv_bfloat16*)y.ple_val.d, NE, pb.ple, n_act, pb.pval);
+            k_ple_stats_b<<<n_act, 256, 0, s0>>>(pb.pkey, pb.pval, pb.res, y.ple_nk.f(), y.ple_nq.f(), eps, pb.pst);
+            k_ple_apply_batch<<<dim3(HCD / 256, n_act), 256, 0, s0>>>(pb.pval, pb.pst, y.ple_nc.f(), y.ple_conv.f(),
+                                                                      ple_ring, pb.res, eps, d_bp);
+        }
+        hc_mix_b<T_Q8R_ID, T_Q6_K>(s0, y.hc_an, y.hc_adi, y.hc_aup, pb.res, eps, n_act, pb);
+        if (y.recur) {
+            Segs sg; sg.n = 2;
+            sg.s[0] = {y.qkvz.d, (int)y.qkvz.ne[1], y.qkvz.row_bytes, 0};
+            sg.s[1] = {y.ba.d, (int)y.ba.ne[1], y.ba.row_bytes, 12288};
+            if (use_mmq) mmq<NE, 64, T_Q5_K, T_Q8R_ID>(s0, sg, n_act, pb.mq, OutStoreB{pb.qkvz, 12352});
+            else gemmq<NE, 16, T_Q5_K, T_Q8R_ID>(s0, sg, n_act, pb.mq, OutStoreB{pb.qkvz, 12352});
+            k_gdn_conv_batch<<<dim3(8192 / 256, n_act), 256, 0, s0>>>(pb.qkvz, y.conv.f(), gdn_ring, n_gdn, y.gdn_idx, pb.conv, d_bp);
+            k_gdn_prep_b<<<n_act, 256, 0, s0>>>(pb.conv, pb.qkvz, y.dt.f(), y.a.f(), eps, pb.qn, pb.kn, pb.gb);
+            k_gdn_step_batch<<<dim3(32, 4, n_act), 128, 0, s0>>>(pb.qn, pb.kn, pb.conv, pb.gb, gdn_S, n_gdn, y.gdn_idx, pb.o, d_bp);
+            k_gdn_post_b<<<dim3(n_act, 32), 128, 0, s0>>>(pb.o, pb.qkvz, y.ssm_norm.f(), eps, pb.oq);
+            if (use_mmq) mmq<4096, 64, T_Q8R_ID>(s0, seg1(y.ssm_out), n_act, pb.oq, OutCombineB{pb.res, pb.lo});
+            else gemmq<4096, 8, T_Q8R_ID>(s0, seg1(y.ssm_out), n_act, pb.oq, OutCombineB{pb.res, pb.lo});
+        } else {
+            Segs sg; sg.n = 3;
+            sg.s[0] = {y.wq.d, (int)y.wq.ne[1], y.wq.row_bytes, 0};
+            sg.s[1] = {y.wk.d, (int)y.wk.ne[1], y.wk.row_bytes, 8192};
+            sg.s[2] = {y.wv.d, (int)y.wv.ne[1], y.wv.row_bytes, 8704};
+            if (use_mmq) mmq<NE, 64, T_Q8R_ID>(s0, sg, n_act, pb.mq, OutStoreB{pb.qkv, 9216});
+            else gemmq<NE, 16, T_Q8R_ID>(s0, sg, n_act, pb.mq, OutStoreB{pb.qkv, 9216});
+            if (cfg.kv8)
+                k_qk_prep_batch<int8_t><<<dim3(n_act, 18), 256, 0, s0>>>(pb.qkv, y.qn.f(), y.kn.f(), pb.qatt,
+                    (int8_t*)kc, (int8_t*)vc, kcs, vcs, n_attn, y.attn_idx, cfg.max_ctx, eps, rope_base, n_rot, d_bp);
+            else
+                k_qk_prep_batch<__half><<<dim3(n_act, 18), 256, 0, s0>>>(pb.qkv, y.qn.f(), y.kn.f(), pb.qatt,
+                    (__half*)kc, (__half*)vc, nullptr, nullptr, n_attn, y.attn_idx, cfg.max_ctx, eps, rope_base, n_rot, d_bp);
+
+            k_gemm_bf16_b<<<dim3((n_act + 3) / 4, 128 / 8), 256, 0, s0>>>((const __nv_bfloat16*)y.ik.d, 128, pb.mixed, n_act, pb.kib_raw);
+            if (any_sel) k_gemm_bf16_b<<<dim3((n_act + 3) / 4, 512 / 8), 256, 0, s0>>>((const __nv_bfloat16*)y.iq.d, 512, pb.mixed, n_act, pb.qib_raw);
+
+            if (cfg.pool16)
+                k_idx_prep_batch<__half><<<dim3(n_act, 5), 128, 0, s0>>>(pb.qib_raw, pb.kib_raw, y.iqn.f(), y.ikn.f(),
+                    rope_base, n_rot, idx_raw, (__half*)idx_pool, n_attn, y.attn_idx, pool_stride, pb.qib, d_bp);
+            else
+                k_idx_prep_batch<float><<<dim3(n_act, 5), 128, 0, s0>>>(pb.qib_raw, pb.kib_raw, y.iqn.f(), y.ikn.f(),
+                    rope_base, n_rot, idx_raw, (float*)idx_pool, n_attn, y.attn_idx, pool_stride, pb.qib, d_bp);
+
+            if (any_sel) {
+                const int max_nv = (max_pos + 1) / 4;
+                if (cfg.pool16)
+                    k_qsa_score_batch<__half><<<dim3((max_nv + 127) / 128, n_act), 128, 0, s0>>>(
+                        pb.qib, (const __half*)idx_pool, n_attn, y.attn_idx, pool_stride, pool_stride, pb.scores, d_bp);
+                else
+                    k_qsa_score_batch<float><<<dim3((max_nv + 127) / 128, n_act), 128, 0, s0>>>(
+                        pb.qib, (const float*)idx_pool, n_attn, y.attn_idx, pool_stride, pool_stride, pb.scores, d_bp);
+                k_qsa_topk_batch<<<n_act, 1024, 0, s0>>>(pb.scores, pool_stride, pb.sel, pb.nsel, d_bp);
+            }
+
+            if (cfg.kv8)
+                k_attn_batch<int8_t><<<dim3(n_act, 2), 256, 0, s0>>>(pb.qatt, (const int8_t*)kc, (const int8_t*)vc,
+                    kcs, vcs, n_attn, y.attn_idx, cfg.max_ctx, pb.qkv, 1.f / 16.f, pb.sel, any_sel ? pb.nsel : nullptr, pb.att, d_bp);
+            else
+                k_attn_batch<__half><<<dim3(n_act, 2), 256, 0, s0>>>(pb.qatt, (const __half*)kc, (const __half*)vc,
+                    nullptr, nullptr, n_attn, y.attn_idx, cfg.max_ctx, pb.qkv, 1.f / 16.f, pb.sel, any_sel ? pb.nsel : nullptr, pb.att, d_bp);
+
+            k_quant_rows<<<dim3(4096 / 32 / 8, n_act), 256, 0, s0>>>(pb.att, 4096, pb.aq);
+            if (use_mmq) mmq<4096, 64, T_Q8R_ID>(s0, seg1(y.wo), n_act, pb.aq, OutCombineB{pb.res, pb.lo});
+            else gemmq<4096, 8, T_Q8R_ID>(s0, seg1(y.wo), n_act, pb.aq, OutCombineB{pb.res, pb.lo});
+        }
+        // ---- MoE (reuses exact batched MoE path across dev0 + optional dev1!)
+        hc_mix_b<T_Q8R_ID, T_Q6_K>(s0, y.hc_fn, y.hc_fdi, y.hc_fup, pb.res, eps, n_act, pb);
+        router_pre(dim3((n_act + 3) / 4, (NEXP + 1 + 3) / 4), s0, y.router, y.sg, pb.mixed, n_act, pb.rlog);
+        const bool local = y.moe_dev == 0;
+        if (local) CK(cudaMemsetAsync(pb.counts, 0, 256 * 4, s0));
+        k_topk_b<<<(n_act + 7) / 8, 256, 0, s0>>>(pb.rlog, n_act, pb.ids, pb.wts, pb.sg, local ? pb.counts : nullptr);
+        if (!local) {
+            const size_t xb = (size_t)n_act * NE, sb = (size_t)n_act * 64 * 4;
+            CK(cudaMemcpyAsync(pb.xh, pb.mq.q, xb, cudaMemcpyDeviceToHost, s0));
+            CK(cudaMemcpyAsync(pb.xh + xb, pb.mq.d, sb, cudaMemcpyDeviceToHost, s0));
+            CK(cudaMemcpyAsync(pb.xh + xb + sb, pb.mq.s, sb, cudaMemcpyDeviceToHost, s0));
+            CK(cudaMemcpyAsync(pb.xh + xb + 2 * sb, pb.ids, n_act * 8 * 4, cudaMemcpyDeviceToHost, s0));
+            CK(cudaMemcpyAsync(pb.xh + xb + 2 * sb + n_act * 32, pb.wts, n_act * 8 * 4, cudaMemcpyDeviceToHost, s0));
+            CK(cudaEventRecord(ev_to1, s0));
+            CK(cudaStreamWaitEvent(s1, ev_to1, 0));
+            CK(cudaSetDevice(cfg.dev1));
+            CK(cudaMemcpyAsync(pb.x1.q, pb.xh, xb, cudaMemcpyHostToDevice, s1));
+            CK(cudaMemcpyAsync(pb.x1.d, pb.xh + xb, sb, cudaMemcpyHostToDevice, s1));
+            CK(cudaMemcpyAsync(pb.x1.s, pb.xh + xb + sb, sb, cudaMemcpyHostToDevice, s1));
+            CK(cudaMemcpyAsync(pb.ids1, pb.xh + xb + 2 * sb, n_act * 8 * 4, cudaMemcpyHostToDevice, s1));
+            CK(cudaMemcpyAsync(pb.wts1, pb.xh + xb + 2 * sb + n_act * 32, n_act * 8 * 4, cudaMemcpyHostToDevice, s1));
+            CK(cudaMemsetAsync(pb.counts1, 0, 256 * 4, s1));
+            k_count_b<<<(n_act * 8 + 255) / 256, 256, 0, s1>>>(pb.ids1, n_act * 8, pb.counts1);
+            k_scan_work<<<1, 256, 0, s1>>>(pb.counts1, pb.offs1, pb.fill1, pb.work1, pb.nwork1, 32);
+            k_scatter_b<<<(n_act * 8 + 255) / 256, 256, 0, s1>>>(pb.ids1, n_act, pb.offs1, pb.fill1, pb.list1);
+            const int mi = n_act * 8 / 32 + NEXP;
+            mmq_g<NE, 32, T_IQ4_XS>(s1, seg2(y.gate_e, y.up_e), n_act, NEXP, pb.x1, pb.counts1, pb.offs1, pb.list1, 3, y.gate_e.estride, pb.gu1, 1024, pb.work1, pb.nwork1, mi);
+            k_moe_act<<<dim3(2, n_act * 8), 256, 0, s1>>>(pb.gu1, pb.hq1);
+            mmq_g<FFE, 32, T_Q4_K>(s1, seg1(y.down_e), n_act, NEXP, pb.hq1, pb.counts1, pb.offs1, pb.list1, 0, y.down_e.estride, pb.yp1, NE, pb.work1, pb.nwork1, mi);
+            k_moe_combine_b<<<dim3(n_act, NE / 256), 256, 0, s1>>>(pb.yp1, pb.wts1, nullptr, nullptr, nullptr, nullptr, nullptr, pb.part1);
+            CK(cudaMemcpyAsync(pb.parth, pb.part1, (size_t)n_act * NE * 4, cudaMemcpyDeviceToHost, s1));
+            CK(cudaEventRecord(ev_to0, s1));
+            CK(cudaSetDevice(cfg.dev0));
+        } else {
+            k_scan_work<<<1, 256, 0, s0>>>(pb.counts, pb.offs, pb.fill, pb.work, pb.nwork, 32);
+            k_scatter_b<<<(n_act * 8 + 255) / 256, 256, 0, s0>>>(pb.ids, n_act, pb.offs, pb.fill, pb.list);
+            const int mi = n_act * 8 / 32 + NEXP;
+            mmq_g<NE, 32, T_IQ4_XS>(s0, seg2(y.gate_e, y.up_e), n_act, NEXP, pb.mq, pb.counts, pb.offs, pb.list, 3, y.gate_e.estride, pb.gu, 1024, pb.work, pb.nwork, mi);
+            k_moe_act<<<dim3(2, n_act * 8), 256, 0, s0>>>(pb.gu, pb.hq);
+            mmq_g<FFE, 32, T_Q4_K>(s0, seg1(y.down_e), n_act, NEXP, pb.hq, pb.counts, pb.offs, pb.list, 0, y.down_e.estride, pb.yp, NE, pb.work, pb.nwork, mi);
+        }
+        mmq_g<NE, 64, T_Q8R_ID>(s0, seg2(y.gate_s, y.up_s), n_act, 1, pb.mq, pb.icount, pb.ioffs, pb.ilist, 0, 0, pb.gush, 1024);
+        k_moe_act<<<dim3(2, n_act), 256, 0, s0>>>(pb.gush, pb.hshq);
+        mmq_g<FFE, 64, T_Q8R_ID>(s0, seg1(y.down_s), n_act, 1, pb.hshq, pb.icount, pb.ioffs, pb.ilist, 0, 0, pb.ysh, NE);
+        if (local) {
+            k_moe_combine_b<<<dim3(n_act, NE / 256), 256, 0, s0>>>(pb.yp, pb.wts, pb.sg, pb.ysh, nullptr, pb.lo, pb.res, nullptr);
+        } else {
+            CK(cudaStreamWaitEvent(s0, ev_to0, 0));
+            CK(cudaMemcpyAsync(pb.ext, pb.parth, (size_t)n_act * NE * 4, cudaMemcpyHostToDevice, s0));
+            k_moe_combine_b<<<dim3(n_act, NE / 256), 256, 0, s0>>>(nullptr, nullptr, pb.sg, pb.ysh, pb.ext, pb.lo, pb.res, nullptr);
+        }
+    }
+
+    // Final HC mix + chunked LM head + per-slot argmax/sampling
+    hc_mix_b<T_Q8R_ID, T_Q8R_ID>(s0, out_hc_norm, out_hc_down, out_hc_up, pb.res, eps, n_act, pb);
+    float* blg = mtp_on ? logits_v : batch_logits;
+    for (int off = 0; off < n_act; off += NTV) {
+        const int cn = std::min(NTV, n_act - off);
+        Q8B sub_mq;
+        sub_mq.q = pb.mq.q + (size_t)off * NE;
+        sub_mq.d = pb.mq.d + (size_t)off * 64;
+        sub_mq.s = pb.mq.s + (size_t)off * 64;
+        mmq<NE, 64, T_Q6_K>(s0, seg1(output), cn, sub_mq, OutStoreB{blg, n_vocab});
+        CK(cudaMemsetAsync(batch_best, 0, (size_t)cn * 8, s0));
+        for (int r = 0; r < cn; ++r) {
+            k_argmax<<<128, 256, 0, s0>>>(blg + (size_t)r * n_vocab, n_vocab, batch_best + r);
+        }
+        for (int r = 0; r < cn; ++r) {
+            const SlotState& st = slot_st[act_slots[off + r]];
+            if (st.temp > 0.f) {
+                if (!samp_dev) alloc_samp();
+                SampPar sp{1.f / st.temp, st.top_p, st.top_k, 0, st.seed};
+                const int pp = act_pos[off + r];
+                CK(cudaMemcpyAsync(batch_samp_dev, &sp, sizeof(SampPar), cudaMemcpyHostToDevice, s0));
+                CK(cudaMemcpyAsync(batch_samp_pos, &pp, 4, cudaMemcpyHostToDevice, s0));
+                k_samp_scan<<<dim3(96, 1), 256, 0, s0>>>(blg + (size_t)r * n_vocab, n_vocab, batch_best + r,
+                                                         batch_samp_dev, samp_cand, n_vocab, samp_cnt, samp_z);
+                k_samp_pick<<<1, 1024, 0, s0>>>(blg + (size_t)r * n_vocab, n_vocab, batch_best + r, batch_samp_dev,
+                                                batch_samp_pos, 0, 1, 0, samp_cand, n_vocab, samp_cnt, samp_z,
+                                                nullptr, nullptr);
+            }
+        }
+        CK(cudaMemcpyAsync(batch_best_host, batch_best, (size_t)cn * 8, cudaMemcpyDeviceToHost, s0));
+        CK(cudaStreamSynchronize(s0));
+        for (int r = 0; r < cn; ++r) {
+            const int nxt = (int)(0xFFFFFFFFu - (unsigned)(batch_best_host[r] & 0xFFFFFFFFu));
+            const int s = act_slots[off + r];
+            SlotState& st = slot_st[s];
+            st.hist.push_back(act_toks[off + r]);
+            st.pos = act_pos[off + r] + 1;
+            st.cur_tok = nxt;
+            if (s == 0) { pos = st.pos; hist = st.hist; }
+            out_toks[act_idx[off + r]] = nxt;
+        }
+    }
+    return n_act;
 }
 
 
@@ -3276,8 +3607,10 @@ void Engine::Impl::alloc_spec() {
     ticket_v = (unsigned int*)dmalloc(N * 4); route_v = (MoeRoute*)dmalloc(N * sizeof(MoeRoute));
     best_v = (unsigned long long*)dmalloc(N * 8);
     mixed_qv = q8(N * NE); o_qv = q8(N * 4096); att_qv = q8(N * 4096); h_qv = q8(N * 9 * FFE);
-    CK(cudaSetDevice(cfg.dev1));
-    x1v = q8(N * NE); h1v = q8(N * 9 * FFE); route1v = (MoeRoute*)dmalloc(N * sizeof(MoeRoute)); part1v = f(N * NE);
+    if (has_dev1 && n_remote > 0) {
+        CK(cudaSetDevice(cfg.dev1));
+        x1v = q8(N * NE); h1v = q8(N * 9 * FFE); route1v = (MoeRoute*)dmalloc(N * sizeof(MoeRoute)); part1v = f(N * NE);
+    }
     CK(cudaSetDevice(cfg.dev0));
     CK(cudaHostAlloc(&in_host_v, N * 2 * NE * 4, cudaHostAllocPortable));
     CK(cudaHostAlloc(&toks_host, 64, cudaHostAllocPortable));
@@ -3294,7 +3627,7 @@ void Engine::Impl::alloc_spec() {
     void* dp = nullptr;
     CK(cudaHostGetDevicePointer(&dp, (void*)tok_data, 0));
     tok_map = (const uint8_t*)dp;
-    CK(cudaSetDevice(cfg.dev1)); CK(cudaDeviceSynchronize());
+    if (has_dev1 && n_remote > 0) { CK(cudaSetDevice(cfg.dev1)); CK(cudaDeviceSynchronize()); }
     CK(cudaSetDevice(cfg.dev0)); CK(cudaDeviceSynchronize());
 }
 
@@ -3981,15 +4314,18 @@ void Engine::reset() {
     auto& p = *p_;
     CK(cudaSetDevice(p.cfg.dev0));
     CK(cudaDeviceSynchronize());
-    CK(cudaMemset(p.gdn_S, 0, (size_t)p.n_gdn * 32 * 128 * 128 * 4));
+    CK(cudaMemset(p.gdn_S, 0, (size_t)p.max_slots * p.n_gdn * 32 * 128 * 128 * 4));
     if (p.gdn_pend) CK(cudaMemset(p.gdn_pend, 0, 4));
     p.gdn_pend_host = 0;
-    CK(cudaMemset(p.gdn_ring, 0, (size_t)p.n_gdn * 4 * 8192 * 4));
-    CK(cudaMemset(p.ple_ring, 0, (size_t)16 * HCD * 4));
+    CK(cudaMemset(p.gdn_ring, 0, (size_t)p.max_slots * p.n_gdn * 4 * 8192 * 4));
+    CK(cudaMemset(p.ple_ring, 0, (size_t)p.max_slots * 16 * HCD * 4));
     if (p.mtp_on) CK(cudaMemset(p.mtp_hprev, 0, HCD * 4));  // h of "position -1" is zero
     p.pos = 0;
     p.hist.clear();
     p.ckpts.clear();
+    for (auto& st : p.slot_st) { st.pos = 0; st.cur_tok = -1; st.hist.clear(); }
+    p.mtp_slot0_synced = false;
+    p.mtp_slot0_pos = 0;
     p.rope_off = 0;
     if (p.mrope_dev) {
         const int cap = p.cfg.max_ctx + Impl::MROPE_PAD;
@@ -4000,6 +4336,206 @@ void Engine::reset() {
     p.spec_need0 = true;
     p.spec_drafts.clear();
     p.spec_next = -1;
+}
+
+int Engine::max_slots() const { return p_->max_slots; }
+
+void Engine::slot_reset(int slot) {
+    auto& p = *p_;
+    if (slot < 0 || slot >= p.max_slots) return;
+    CK(cudaSetDevice(p.cfg.dev0));
+    if (slot == 0) {
+        p.gdn_flush();
+        CK(cudaStreamSynchronize(p.s0));
+        if (p.mtp_on) CK(cudaMemset(p.mtp_hprev, 0, HCD * 4));
+        p.pos = 0;
+        p.hist.clear();
+        p.ckpts.clear();
+        p.mtp_slot0_synced = false;
+        p.mtp_slot0_pos = 0;
+        p.spec_need0 = true;
+        p.spec_drafts.clear();
+        p.spec_next = -1;
+    } else {
+        CK(cudaStreamSynchronize(p.s0));
+    }
+    CK(cudaMemset(p.gdn_S_at(slot, 0), 0, (size_t)p.n_gdn * 32 * 128 * 128 * 4));
+    CK(cudaMemset(p.gdn_ring_at(slot, 0), 0, (size_t)p.n_gdn * 4 * 8192 * 4));
+    CK(cudaMemset(p.ple_ring_at(slot), 0, (size_t)16 * HCD * 4));
+    auto& st = p.slot_st[slot];
+    st.pos = 0;
+    st.cur_tok = -1;
+    st.hist.clear();
+}
+
+int Engine::slot_pos(int slot) const {
+    const auto& p = *p_;
+    if (slot < 0 || slot >= p.max_slots) return 0;
+    return (slot == 0) ? p.pos : p.slot_st[slot].pos;
+}
+
+int Engine::slot_cur_tok(int slot) const {
+    const auto& p = *p_;
+    if (slot < 0 || slot >= p.max_slots) return -1;
+    return p.slot_st[slot].cur_tok;
+}
+
+int Engine::slot_history(int slot, int* out, int cap) const {
+    const auto& p = *p_;
+    if (slot < 0 || slot >= p.max_slots) return 0;
+    const auto& hv = (slot == 0) ? p.hist : p.slot_st[slot].hist;
+    const int n = (int)hv.size();
+    if (out && cap > 0 && n > 0) memcpy(out, hv.data(), (size_t)std::min(n, cap) * sizeof(int));
+    return n;
+}
+
+bool Engine::slot_has_spec(int slot) const {
+    const auto& p = *p_;
+    return p.mtp_on && slot == 0 && p.mtp_slot0_synced && p.mtp_slot0_pos == p.pos;
+}
+
+void Engine::slot_set_sampling(int slot, float temperature, float top_p, int top_k, unsigned long long seed) {
+    auto& p = *p_;
+    if (slot < 0 || slot >= p.max_slots) return;
+    if (temperature > 0.f && !(top_p > 0.f && top_p <= 1.f)) throw std::runtime_error("top_p must be in (0, 1]");
+    if (temperature > 0.f && top_k < 0) throw std::runtime_error("top_k must be >= 0");
+    auto& st = p.slot_st[slot];
+    st.temp = temperature;
+    st.top_p = top_p;
+    st.top_k = top_k;
+    st.seed = seed;
+    if (slot == 0) set_sampling(temperature, top_p, top_k, seed);
+}
+
+int Engine::slot_fork(int src_slot, int dst_slot, int n_prefix) {
+    auto& p = *p_;
+    if (src_slot < 0 || src_slot >= p.max_slots || dst_slot < 0 || dst_slot >= p.max_slots) return -1;
+    if (n_prefix < 0) return -1;
+    if (n_prefix == 0) { slot_reset(dst_slot); return 0; }
+    const int src_pos = (src_slot == 0) ? p.pos : p.slot_st[src_slot].pos;
+    if (n_prefix > src_pos) return -1;
+
+    // Because GDN/PLE have recurrent state, fork requires either n_prefix == src_pos (exact GPU D2D clone)
+    // OR a saved checkpoint at n_prefix on slot 0!
+    const Impl::Ckpt* ck = nullptr;
+    if (n_prefix < src_pos) {
+        if (src_slot == 0) {
+            for (const auto& c : p.ckpts) if (c.pos == n_prefix) { ck = &c; break; }
+        }
+        if (!ck) return -1;
+    }
+
+    CK(cudaSetDevice(p.cfg.dev0));
+    if (src_slot == 0 || dst_slot == 0) p.gdn_flush();
+    CK(cudaStreamSynchronize(p.s0));
+
+    const size_t sz_s = (size_t)p.n_gdn * 32 * 128 * 128 * 4;
+    const size_t sz_r = (size_t)p.n_gdn * 4 * 8192 * 4;
+    const size_t sz_p = (size_t)16 * HCD * 4;
+    const size_t e_kv = p.cfg.kv8 ? 1 : 2;
+    const size_t e_pool = p.cfg.pool16 ? 2 : 4;
+    const size_t n_pool = (size_t)(n_prefix + 3) / 4;
+    const size_t w_kv = (size_t)n_prefix * 512 * e_kv;
+    const size_t p_kv = (size_t)p.cfg.max_ctx * 512 * e_kv;
+    const size_t w_sc = p.cfg.kv8 ? (size_t)n_prefix * 16 * 2 : 0;
+    const size_t p_sc = (size_t)p.cfg.max_ctx * 16 * 2;
+    const size_t w_ip = n_pool * 128 * e_pool;
+    const size_t p_ip = (size_t)(p.cfg.max_ctx / 4 + 1) * 128 * e_pool;
+    const size_t w_ir_tail = (size_t)4 * 128 * 2;
+    const size_t p_ir = (size_t)IDX_RAW_RING * 128 * 2;
+    const int ir_slot0 = ((n_prefix - 1) & ~3) & IDX_RAW_MASK;
+
+    if (ck) {
+        const uint8_t* ptr = ck->buf.data();
+        CK(cudaMemcpyAsync(p.gdn_S_at(dst_slot, 0), ptr, sz_s, cudaMemcpyHostToDevice, p.s0)); ptr += sz_s;
+        CK(cudaMemcpyAsync(p.gdn_ring_at(dst_slot, 0), ptr, sz_r, cudaMemcpyHostToDevice, p.s0)); ptr += sz_r;
+        CK(cudaMemcpyAsync(p.ple_ring_at(dst_slot), ptr, sz_p, cudaMemcpyHostToDevice, p.s0)); ptr += sz_p;
+        if (p.mtp_on) ptr += (size_t)HCD * 4;
+        if (p.n_attn) {
+            CK(cudaMemcpy2DAsync((uint8_t*)p.idx_raw_at(dst_slot, 0) + (size_t)ir_slot0 * 128 * 2, p_ir,
+                                 ptr, w_ir_tail, w_ir_tail, (size_t)p.n_attn, cudaMemcpyHostToDevice, p.s0));
+        }
+    } else if (src_slot != dst_slot) {
+        CK(cudaMemcpyAsync(p.gdn_S_at(dst_slot, 0), p.gdn_S_at(src_slot, 0), sz_s, cudaMemcpyDeviceToDevice, p.s0));
+        CK(cudaMemcpyAsync(p.gdn_ring_at(dst_slot, 0), p.gdn_ring_at(src_slot, 0), sz_r, cudaMemcpyDeviceToDevice, p.s0));
+        CK(cudaMemcpyAsync(p.ple_ring_at(dst_slot), p.ple_ring_at(src_slot), sz_p, cudaMemcpyDeviceToDevice, p.s0));
+        if (p.n_attn) {
+            CK(cudaMemcpy2DAsync((uint8_t*)p.idx_raw_at(dst_slot, 0) + (size_t)ir_slot0 * 128 * 2, p_ir,
+                                 (const uint8_t*)p.idx_raw_at(src_slot, 0) + (size_t)ir_slot0 * 128 * 2, p_ir,
+                                 w_ir_tail, (size_t)p.n_attn, cudaMemcpyDeviceToDevice, p.s0));
+        }
+    }
+    if (src_slot != dst_slot && p.n_attn) {
+        const auto s_kv = p.kv_at_slot(src_slot, 0);
+        const auto d_kv = p.kv_at_slot(dst_slot, 0);
+        CK(cudaMemcpy2DAsync(d_kv.k, p_kv, s_kv.k, p_kv, w_kv, (size_t)p.n_attn, cudaMemcpyDeviceToDevice, p.s0));
+        CK(cudaMemcpy2DAsync(d_kv.v, p_kv, s_kv.v, p_kv, w_kv, (size_t)p.n_attn, cudaMemcpyDeviceToDevice, p.s0));
+        if (p.cfg.kv8) {
+            CK(cudaMemcpy2DAsync(d_kv.ks, p_sc, s_kv.ks, p_sc, w_sc, (size_t)p.n_attn, cudaMemcpyDeviceToDevice, p.s0));
+            CK(cudaMemcpy2DAsync(d_kv.vs, p_sc, s_kv.vs, p_sc, w_sc, (size_t)p.n_attn, cudaMemcpyDeviceToDevice, p.s0));
+        }
+        CK(cudaMemcpy2DAsync(p.pool_at_slot(dst_slot, 0), p_ip, p.pool_at_slot(src_slot, 0), p_ip, w_ip,
+                             (size_t)p.n_attn, cudaMemcpyDeviceToDevice, p.s0));
+    }
+    CK(cudaStreamSynchronize(p.s0));
+
+    const auto& shist = (src_slot == 0) ? p.hist : p.slot_st[src_slot].hist;
+    auto& dst = p.slot_st[dst_slot];
+    dst.hist.assign(shist.begin(), shist.begin() + n_prefix);
+    dst.pos = n_prefix;
+    dst.cur_tok = (n_prefix == src_pos) ? p.slot_st[src_slot].cur_tok : -1;
+    if (dst_slot == 0) {
+        p.pos = dst.pos;
+        p.hist = dst.hist;
+        p.ckpts.clear();
+        p.mtp_slot0_synced = false;
+        p.spec_need0 = true;
+        p.spec_drafts.clear();
+        p.spec_next = -1;
+    }
+    return n_prefix;
+}
+
+int Engine::slot_prefill_chunk(int slot, const int* toks, int n, int pos0, bool compute_logits, bool claim_spec) {
+    auto& p = *p_;
+    if (slot < 0 || slot >= p.max_slots || !toks || n <= 0) return -1;
+    if (pos0 < 0 || pos0 + n > p.cfg.max_ctx) throw std::runtime_error("context full");
+    if (pos0 == 0) slot_reset(slot);
+    int nxt = 0;
+    const int ch = std::max(1, std::min(TMAX, p.cfg.prefill_chunk));
+    for (int i = 0; i < n; i += ch) {
+        const int m = std::min(ch, n - i);
+        const bool is_last = (i + m == n);
+        nxt = p.prefill_chunk_slot(slot, toks + i, m, compute_logits && is_last, claim_spec);
+    }
+    return nxt;
+}
+
+int Engine::slot_decode_spec(int slot, int* out_toks, int max_emit) {
+    auto& p = *p_;
+    if (slot < 0 || slot >= p.max_slots || !out_toks || max_emit <= 0) return 0;
+    auto& st = p.slot_st[slot];
+    if (slot == 0 && p.pos != st.pos) { st.pos = p.pos; st.hist = p.hist; }
+    if (st.cur_tok < 0 || st.pos >= p.cfg.max_ctx) return 0;
+
+    if (slot == 0 && p.mtp_on && p.mtp_slot0_synced && p.mtp_slot0_pos == p.pos && max_emit >= p.cfg.spec_k + 1) {
+        if (p.spec_next != st.cur_tok) spec_begin(st.cur_tok);
+        const int n = spec_step(out_toks);
+        st.pos = p.pos;
+        st.hist = p.hist;
+        st.cur_tok = p.spec_next;
+        p.mtp_slot0_pos = p.pos;
+        return n;
+    }
+    int tok = -1;
+    const int got = decode_batch(&slot, 1, &tok);
+    if (got <= 0 || tok < 0) return 0;
+    out_toks[0] = tok;
+    return 1;
+}
+
+int Engine::decode_batch(const int* slot_ids, int B, int* out_toks) {
+    return p_->decode_batch_slots(slot_ids, B, out_toks);
 }
 
 int Engine::ckpt_save() {
@@ -4384,7 +4920,14 @@ int Engine::step_wait(float* logits_out) {
     if (logits_out) CK(cudaMemcpy(logits_out, p.logits, (size_t)p.n_vocab * 4, cudaMemcpyDeviceToHost));
     p.pos++;
     unsigned long long k = *p.best_host;
-    return (int)(0xFFFFFFFFu - (unsigned)(k & 0xFFFFFFFFu));
+    const int nxt = (int)(0xFFFFFFFFu - (unsigned)(k & 0xFFFFFFFFu));
+    if (!p.slot_st.empty()) {
+        p.slot_st[0].pos = p.pos;
+        p.slot_st[0].hist = p.hist;
+        p.slot_st[0].cur_tok = nxt;
+    }
+    if (p.mtp_on && p.mtp_slot0_synced && p.mtp_slot0_pos + 1 == p.pos) p.mtp_slot0_pos = p.pos;
+    return nxt;
 }
 
 int Engine::step(int token, float* logits_out) {
@@ -4565,7 +5108,13 @@ void Engine::set_sampling(float temperature, float top_p, int top_k, unsigned lo
     if (on && !(temperature >= 1e-3f && temperature <= 100.f)) throw std::runtime_error("temperature must be in [0.001, 100] (0: greedy)");
     CK(cudaSetDevice(p.cfg.dev0));
     if (on && !p.samp_dev) p.alloc_samp();
-    if (on != p.samp_on) { p.swap_graphs(); p.samp_on = on; }  // each mode keeps its own captured graphs
+    if (p.samp_on != on) { p.swap_graphs(); p.samp_on = on; }  // each mode keeps its own captured graphs
+    if (!p.slot_st.empty()) {
+        p.slot_st[0].temp = temperature;
+        p.slot_st[0].top_p = top_p;
+        p.slot_st[0].top_k = top_k;
+        p.slot_st[0].seed = seed;
+    }
     {  // the LM head split gives the second card's rows only as their top LMS_K: greedy and 0 < top_k <= LMS_K
         const bool lms = p.lms_r0 > 0 && (!on || (top_k > 0 && top_k <= LMS_K));
         if (lms != p.lms_now) { p.drop_graphs(); p.lms_now = lms; }
