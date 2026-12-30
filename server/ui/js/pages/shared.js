@@ -6,7 +6,7 @@ import { depHref, href } from "../router.js";
 
 // ---------------------------------------------------------------- client-side tok/s history per deployment + rolling live chart
 const hist = {};
-const TOTAL_HIST_LEN = 40;
+const TOTAL_HIST_LEN = 60;
 const totalHist = [];
 const liveDepHist = {};
 

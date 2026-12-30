@@ -14,7 +14,9 @@ function interval(ov) {
   if (!ov) return 3000;
   const deps = ov.deployments || [];
   const busy = deps.some((d) => d.status && (d.status.state === "starting" || d.status.state === "stopping" || d.status.activity === "generating" || d.status.activity === "prefill"));
-  if (busy || Date.now() < boost) return 1000;
+  if (busy || Date.now() < boost) return 200;
+  const serving = deps.some((d) => d.status && d.status.state === "ready");
+  if (serving) return 400;
   return 4000;
 }
 

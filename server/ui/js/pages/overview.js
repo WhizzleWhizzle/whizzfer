@@ -117,8 +117,75 @@ export function mount(root) {
   bindDepRows($("#ovDeps", root), () => poke());
 
   let sess = null, sessT = 0;
+  const NUMERIC_RE = /^-?[\d,]+(\.\d+)?$/;
+  const tweens = new Map();
+  let tweenRaf = 0;
+
+  function stepTweens() {
+    tweenRaf = 0;
+    const now = performance.now();
+    let active = false;
+    for (const [key, st] of tweens) {
+      const el = liveEl.querySelector(`[data-tween="${key}"]`);
+      if (!el || !el.isConnected) { st.anim = null; continue; }
+      if (!st.anim) continue;
+      const t = Math.min(1, (now - st.anim.start) / 180);
+      if (t >= 1) {
+        st.shown = st.target;
+        st.anim = null;
+        el.textContent = st.shown;
+      } else {
+        const eased = 1 - Math.pow(1 - t, 3);
+        const val = st.anim.from + (st.anim.to - st.anim.from) * eased;
+        st.shown = val.toLocaleString("en-US", {
+          minimumFractionDigits: st.anim.decimals,
+          maximumFractionDigits: st.anim.decimals,
+        });
+        el.textContent = st.shown;
+        active = true;
+      }
+    }
+    if (active) tweenRaf = requestAnimationFrame(stepTweens);
+  }
+
+  function tweenText(key, next) {
+    const str = String(next);
+    let st = tweens.get(key);
+    if (!st) {
+      st = { target: str, shown: str, anim: null };
+      tweens.set(key, st);
+      return str;
+    }
+    if (str !== st.target) {
+      const prev = st.shown;
+      st.target = str;
+      if (NUMERIC_RE.test(str) && NUMERIC_RE.test(prev)) {
+        st.anim = {
+          from: Number(prev.replace(/,/g, "")),
+          to: Number(str.replace(/,/g, "")),
+          start: performance.now(),
+          decimals: (str.split(".")[1] || "").length,
+        };
+      } else {
+        st.anim = null;
+        st.shown = str;
+      }
+    }
+    return st.shown;
+  }
+
+  function flushTweens() {
+    let any = false;
+    for (const [key, st] of tweens) {
+      const el = liveEl.querySelector(`[data-tween="${key}"]`);
+      if (el) el.textContent = st.shown;
+      if (st.anim) any = true;
+    }
+    if (any && !tweenRaf) tweenRaf = requestAnimationFrame(stepTweens);
+  }
+
   async function loadSessions() {
-    if (Date.now() - sessT < 5000) return;
+    if (Date.now() - sessT < 600) return;
     sessT = Date.now();
     try { sess = await get("/api/sessions"); } catch (e) { sess = null; }
     update(state.overview);
@@ -236,6 +303,19 @@ export function mount(root) {
       ? ((scopeDeps[0] && (scopeDeps[0].model_label || scopeDeps[0].model)) || "")
       : ([genCount ? `${genCount} generating` : "", idleCount ? `${idleCount} idle` : "", startCount ? `${startCount} starting` : ""].filter(Boolean).join(" · ") || `of ${deps.length} deployment${deps.length === 1 ? "" : "s"}`);
 
+    const liveTpsStr = fmt(scopeGen > 0 ? scopeTps : 0, 0);
+    const liveTpsDisp = tweenText("liveTps", liveTpsStr);
+    const avgTpsDisp = tweenText("avgTps", avgTps);
+    const ttftDisp = tweenText("ttft", ttftVal);
+    const servingStr = scope ? liveLabel : fmt(names.length);
+    const servingDisp = tweenText("serving", servingStr);
+    const prefillStr = prefillTps != null ? fmt(prefillTps, 0) : "—";
+    const prefillDisp = tweenText("prefill", prefillStr);
+    const sessStr = fmt(scopeSess);
+    const sessDisp = tweenText("sessions", sessStr);
+    const reqsStr = fmt(scopeReqs);
+    const reqsDisp = tweenText("requests", reqsStr);
+
     patchHtml(liveEl, `
       <div class="live-head">
         <h3>Live</h3>
@@ -249,19 +329,19 @@ export function mount(root) {
       <div class="live-hero">
         <div class="live-stat first">
           <div class="lbl">Decode speed now</div>
-          <div class="big"><span class="n num${scopeGen > 0 ? "" : " nil"}">${fmt(scopeGen > 0 ? scopeTps : 0, 0)}</span><span class="u">tok/s</span></div>
+          <div class="big"><span class="n num${scopeGen > 0 ? "" : " nil"}" data-tween="liveTps" data-target="${esc(liveTpsStr)}">${esc(liveTpsDisp)}</span><span class="u">tok/s</span></div>
           <div class="foot">${esc(liveFoot)}</div>
         </div>
         <div class="live-vrule"></div>
         <div class="live-stat">
           <div class="lbl">Avg decode speed</div>
-          <div class="big"><span class="n num${avgTps === "—" ? " nil" : ""}">${esc(avgTps)}</span>${avgTps !== "—" ? `<span class="u">tok/s</span>` : ""}</div>
+          <div class="big"><span class="n num${avgTps === "—" ? " nil" : ""}" data-tween="avgTps" data-target="${esc(avgTps)}">${esc(avgTpsDisp)}</span>${avgTps !== "—" ? `<span class="u">tok/s</span>` : ""}</div>
           <div class="foot">While generating · last ${winMin} min</div>
         </div>
         <div class="live-vrule"></div>
         <div class="live-stat">
           <div class="lbl">Avg time to first token</div>
-          <div class="big"><span class="n num${ttftMs == null ? " nil" : ""}">${esc(ttftVal)}</span>${ttftUnit ? `<span class="u">${esc(ttftUnit)}</span>` : ""}</div>
+          <div class="big"><span class="n num${ttftMs == null ? " nil" : ""}" data-tween="ttft" data-target="${esc(ttftVal)}">${esc(ttftDisp)}</span>${ttftUnit ? `<span class="u">${esc(ttftUnit)}</span>` : ""}</div>
           <div class="foot">${rsReqs > 0 ? `${fmt(rsReqs)} request${rsReqs === 1 ? "" : "s"} · last ${winMin} min` : "No requests yet"}</div>
         </div>
         <div class="live-chart">
@@ -272,25 +352,26 @@ export function mount(root) {
       <div class="live-metrics">
         <div class="live-cell">
           <div class="lbl">${scope ? "Status" : "Serving"}</div>
-          <div class="big"><span class="n num${!liveDot ? " nil" : ""}">${scope ? esc(liveLabel) : fmt(names.length)}</span></div>
+          <div class="big"><span class="n num${!liveDot ? " nil" : ""}" data-tween="serving" data-target="${esc(servingStr)}">${esc(servingDisp)}</span></div>
           <div class="foot">${esc(servingFoot)}</div>
         </div>
         <div class="live-cell">
           <div class="lbl">Prompt reading</div>
-          <div class="big"><span class="n num${prefillTps == null ? " nil" : ""}">${prefillTps != null ? fmt(prefillTps, 0) : "—"}</span>${prefillTps != null ? `<span class="u">tok/s</span>` : ""}</div>
+          <div class="big"><span class="n num${prefillTps == null ? " nil" : ""}" data-tween="prefill" data-target="${esc(prefillStr)}">${esc(prefillDisp)}</span>${prefillTps != null ? `<span class="u">tok/s</span>` : ""}</div>
           <div class="foot">${prefillTps != null ? "Last prompt" : "No prompt yet"}</div>
         </div>
         <div class="live-cell">
           <div class="lbl">Sessions</div>
-          <div class="big"><span class="n num${scopeSess === 0 ? " nil" : ""}">${fmt(scopeSess)}</span>${!scope && kvBytes ? `<span class="u num">${bytes(kvBytes)} cached</span>` : ""}</div>
+          <div class="big"><span class="n num${scopeSess === 0 ? " nil" : ""}" data-tween="sessions" data-target="${esc(sessStr)}">${esc(sessDisp)}</span>${!scope && kvBytes ? `<span class="u num">${bytes(kvBytes)} cached</span>` : ""}</div>
           <div class="foot">${esc(sessFoot)}</div>
         </div>
         <div class="live-cell">
           <div class="lbl">Requests</div>
-          <div class="big"><span class="n num${scopeReqs === 0 ? " nil" : ""}">${fmt(scopeReqs)}</span><span class="u">since start</span></div>
+          <div class="big"><span class="n num${scopeReqs === 0 ? " nil" : ""}" data-tween="requests" data-target="${esc(reqsStr)}">${esc(reqsDisp)}</span><span class="u">since start</span></div>
           <div class="foot">${compact(scopeTokOut)} tokens out</div>
         </div>
       </div>`);
+    flushTweens();
 
     // Deployments panel
     $("#ovDepSub", root).textContent = deps.length > 0 ? `${names.length} of ${deps.length} running` : "";
