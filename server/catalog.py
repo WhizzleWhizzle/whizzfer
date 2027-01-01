@@ -9,6 +9,7 @@ SCRIPTS = {
     "qwen4": "serve.py",
     "m5": "serve_m5.py",
     "mg": "serve_mg.py",
+    "q35": "serve_q35.py",
     "mlx": "serve_mlx.py",
     "mlx-cluster": "serve_mlx_cluster.py",
 }  # engine registry (llamacpp: reserved, not implemented)

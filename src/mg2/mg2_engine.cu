@@ -176,9 +176,12 @@ struct Engine::Impl {
     float*    s_lora_d3    = nullptr;
 
     // Lazy CUDA Graphs (capture ONLY what is actually used -> saves ~550 MiB VRAM!)
-    static constexpr int N_MODES = 4;  // 0:M=1, 1:M=16, 2:M=24, 3:M=32
+    static constexpr int N_MODES = 4;        // 0:M=1, 1:M=16, 2:M=24, 3:M=32
+    static constexpr int N_BATCH_MODES = 4;  // 0:M=8, 1:M=16, 2:M=24, 3:M=32
     cudaGraphExec_t g_ver_greedy[N_MODES] = {};
     cudaGraphExec_t g_ver_logits[N_MODES] = {};
+    cudaGraphExec_t g_batch_greedy[N_BATCH_MODES] = {};
+    cudaGraphExec_t g_batch_logits[N_BATCH_MODES] = {};
     cudaGraphExec_t g_df_draft = nullptr;
     cudaGraphExec_t g_df_inj   = nullptr;
 
@@ -186,10 +189,81 @@ struct Engine::Impl {
     std::vector<std::mt19937> slot_rng;
     StepProfile prof{};
 
-    static void get_splits(int M, int& sp1, int& sp2, int& sp3g, int& sp3u, int& sp4) {
-        if (M <= 16)      { sp1 = 4; sp2 = 4; sp3g = 3; sp3u = 4; sp4 = 5; }
-        else if (M <= 24) { sp1 = 3; sp2 = 4; sp3g = 2; sp3u = 3; sp4 = 4; }
-        else              { sp1 = 4; sp2 = 4; sp3g = 2; sp3u = 2; sp4 = 6; }
+    // SM-aware base splits (tuned across 46-SM RTX 3070, 70-SM RTX 5070 Ti, and 108-SM A100!)
+    void get_base_splits(int M, int& sp1, int& sp2, int& sp4) const {
+        if (sm_count <= 56) {
+            if (M <= 16)      { sp1 = 4; sp2 = 5; sp4 = 5; }
+            else              { sp1 = 3; sp2 = 4; sp4 = 4; }
+        } else if (sm_count <= 84) {
+            if (M <= 16)      { sp1 = 4; sp2 = 4; sp4 = 5; }
+            else if (M <= 24) { sp1 = 3; sp2 = 4; sp4 = 4; }
+            else              { sp1 = 4; sp2 = 4; sp4 = 6; }
+        } else {
+            if (M <= 16)      { sp1 = 6; sp2 = 6; sp4 = 8; }
+            else              { sp1 = 5; sp2 = 6; sp4 = 6; }
+        }
+    }
+
+    // Per-layer MLP gate/up splits: symmetric layers use balanced homogeneous splits (enabling zero-sW 4.0 bpw kernel!)
+    void get_b3_splits(int M, int w16_g, int w16_u, int& sp3g, int& sp3u) const {
+        if (sm_count <= 56) {
+            if (w16_g == w16_u) { sp3g = 1; sp3u = 1; }
+            else if (w16_u > w16_g) { sp3g = 1; sp3u = (M <= 16) ? 2 : 1; }
+            else                    { sp3g = (M <= 16) ? 2 : 1; sp3u = 1; }
+        } else if (sm_count <= 84) {
+            if (w16_g == w16_u) { sp3g = (M <= 16) ? 2 : 1; sp3u = sp3g; }
+            else if (w16_u > w16_g) { sp3g = (M <= 16) ? 2 : 1; sp3u = (M <= 16) ? 3 : 2; }
+            else                    { sp3g = (M <= 16) ? 3 : 2; sp3u = (M <= 16) ? 2 : 1; }
+        } else {
+            if (w16_g == w16_u) { sp3g = 2; sp3u = 2; }
+            else if (w16_u > w16_g) { sp3g = 2; sp3u = 3; }
+            else                    { sp3g = 3; sp3u = 2; }
+        }
+    }
+
+    static void add_b1_ordered(Exl3CtaBatch& b1, const TargetLayer& L,
+                               half* xr0, half* xr1, half* xr2, half* xr3,
+                               float* pq, float* pk, float* pv, float* pg, int sp1) {
+        // Launch heavy 6.0-bpw k/v FIRST so they never form a tail straggler, then heavier of q/gate!
+        b1.add(L.k, xr1, pk, sp1);
+        b1.add(L.v, xr2, pv, sp1);
+        if (L.q.w16 >= L.gate.w16) {
+            b1.add(L.q, xr0, pq, sp1);
+            b1.add(L.gate, xr3, pg, sp1);
+        } else {
+            b1.add(L.gate, xr3, pg, sp1);
+            b1.add(L.q, xr0, pq, sp1);
+        }
+    }
+
+    static void add_b3_ordered(Exl3CtaBatch& b3, const TargetLayer& L,
+                               half* xr0, half* xr1, float* pmg, float* pmu, int sp3g, int sp3u) {
+        if (L.mlp_up.w16 >= L.mlp_gate.w16) {
+            b3.add(L.mlp_up, xr1, pmu, sp3u);
+            b3.add(L.mlp_gate, xr0, pmg, sp3g);
+        } else {
+            b3.add(L.mlp_gate, xr0, pmg, sp3g);
+            b3.add(L.mlp_up, xr1, pmu, sp3u);
+        }
+    }
+
+    template <int M_BKT>
+    void launch_lm_head_fused(cudaStream_t s, const half* xrot, float* logits_out,
+                              int apply_softcap, const int32_t* d_n_live, const StepParams* d_sp_fb) {
+        if (!run_exl3_lm_head_f16(s, M_BKT, lm_head, xrot, logits_out, s_blk_max_v, s_blk_max_i,
+                                  VOCAB, OUT_MULT, LOGIT_CAP, apply_softcap, d_n_live)) {
+            Exl3CtaBatch blm; blm.add(lm_head, xrot, s_part, 1);
+            dispatch_exl3_cta_f16<M_BKT>(s, blm);
+            k_mg2_lm_rot_softcap<<<dim3(LM_NBLKS, M_BKT), 32, 0, s>>>(
+                s_part, lm_head.svh, logits_out, s_blk_max_v, s_blk_max_i, M_BKT, apply_softcap, d_sp_fb);
+        }
+    }
+
+    int df_union_blocks(int R) const {
+        if (R > 18) return std::min(192, R * 4);
+        int u = std::max(1, sm_count);
+        while (u < 70) u += std::max(1, sm_count);
+        return std::min(192, u);
     }
 
     int tap_slot_for_after_layer(int l) const {
@@ -399,7 +473,7 @@ struct Engine::Impl {
         if (!lora_arena.init(per_l * (size_t)(lora_end - lora_start) + 4096, st)) {
             if (err) *err = "VRAM OOM allocating LoRA arena"; return false;
         }
-        std::vector<uint8_t> hbuf;
+        std::vector<uint8_t> hbuf, hbuf_t;
         for (int l = lora_start; l < lora_end; ++l) {
             LoraLayer& LL = lora[l];
             LL.active = true; LL.rank = hdr.rank; LL.base_scale = base_scale;
@@ -409,13 +483,23 @@ struct Engine::Impl {
                 const size_t nbA = (size_t)hdr.rank * dims[p][0] * 2;
                 const size_t nbB = (size_t)dims[p][1] * hdr.rank * 2;
                 if (hbuf.size() < std::max(nbA, nbB)) hbuf.resize(std::max(nbA, nbB));
+                if (hbuf_t.size() < nbB) hbuf_t.resize(nbB);
                 f.read((char*)hbuf.data(), nbA);
                 void* dA = lora_arena.alloc(nbA, 256);
                 if (!f || !dA || cudaMemcpyAsync(dA, hbuf.data(), nbA, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
                 f.read((char*)hbuf.data(), nbB);
+                // Transpose B from [out_f, r] -> Bt [r, out_f] for 100% coalesced 128B warp reads!
+                const uint16_t* srcB = reinterpret_cast<const uint16_t*>(hbuf.data());
+                uint16_t*       dstB = reinterpret_cast<uint16_t*>(hbuf_t.data());
+                const int out_f = dims[p][1], r = hdr.rank;
+                for (int o = 0; o < out_f; ++o) {
+                    for (int ri = 0; ri < r; ++ri) {
+                        dstB[(size_t)ri * out_f + o] = srcB[(size_t)o * r + ri];
+                    }
+                }
                 void* dB = lora_arena.alloc(nbB, 256);
-                if (!f || !dB || cudaMemcpyAsync(dB, hbuf.data(), nbB, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
-                projs[p]->A = (const half*)dA; projs[p]->B = (const half*)dB;
+                if (!f || !dB || cudaMemcpyAsync(dB, hbuf_t.data(), nbB, cudaMemcpyHostToDevice, st) != cudaSuccess) return false;
+                projs[p]->A = (const half*)dA; projs[p]->Bt = (const half*)dB;
             }
         }
         lora_loaded = true;
@@ -432,9 +516,9 @@ struct Engine::Impl {
         // User-space spin sync cuts Windows WDDM kernel-mode wakeup latency (~200 us/sync -> ~2 us/sync)!
         (void)cudaSetDeviceFlags(cudaDeviceScheduleSpin);
         (void)cudaGetLastError();
-        CK(cudaSetDevice(0));
+        CK(cudaSetDevice(opt.gpu));
         cudaDeviceProp prop{};
-        CK(cudaGetDeviceProperties(&prop, 0));
+        CK(cudaGetDeviceProperties(&prop, opt.gpu));
         sm_count = prop.multiProcessorCount;
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
 
@@ -467,7 +551,8 @@ struct Engine::Impl {
             "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.gate_proj",
             "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"
         };
-        for (int l = 0; l < NLAY; ++l) {
+        const int n_unique_layers = (opt.alias_layers > 0 && opt.alias_layers < NLAY) ? opt.alias_layers : NLAY;
+        for (int l = 0; l < n_unique_layers; ++l) {
             std::string pre = "model.language_model.layers." + std::to_string(l) + ".";
             add_sz(pre + "input_layernorm.weight");
             add_sz(pre + "post_attention_layernorm.weight");
@@ -488,19 +573,29 @@ struct Engine::Impl {
         for (int l = 0; l < NLAY; ++l) {
             TargetLayer& L = layers[l];
             L.is_swa = ((l % 4) != 3);
-            std::string pre = "model.language_model.layers." + std::to_string(l) + ".";
-            if (!load_raw_tensor(stf, pre + "input_layernorm.weight",            weight_arena, (void**)&L.in_norm,        DIM * 2, htmp, err)) return false;
-            if (!load_raw_tensor(stf, pre + "post_attention_layernorm.weight",   weight_arena, (void**)&L.post_attn_norm, DIM * 2, htmp, err)) return false;
-            if (!load_raw_tensor(stf, pre + "pre_feedforward_layernorm.weight",  weight_arena, (void**)&L.pre_ffn_norm,   DIM * 2, htmp, err)) return false;
-            if (!load_raw_tensor(stf, pre + "post_feedforward_layernorm.weight", weight_arena, (void**)&L.post_ffn_norm,  DIM * 2, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "self_attn.q_proj",    weight_arena, &L.q, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "self_attn.k_proj",    weight_arena, &L.k, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "self_attn.v_proj",    weight_arena, &L.v, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "self_attn.gate_proj", weight_arena, &L.gate, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "self_attn.o_proj",    weight_arena, &L.o, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "mlp.gate_proj",       weight_arena, &L.mlp_gate, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "mlp.up_proj",         weight_arena, &L.mlp_up, htmp, err)) return false;
-            if (!load_exl3_mat(stf, pre + "mlp.down_proj",       weight_arena, &L.mlp_down, htmp, err)) return false;
+            if (l < n_unique_layers) {
+                std::string pre = "model.language_model.layers." + std::to_string(l) + ".";
+                if (!load_raw_tensor(stf, pre + "input_layernorm.weight",            weight_arena, (void**)&L.in_norm,        DIM * 2, htmp, err)) return false;
+                if (!load_raw_tensor(stf, pre + "post_attention_layernorm.weight",   weight_arena, (void**)&L.post_attn_norm, DIM * 2, htmp, err)) return false;
+                if (!load_raw_tensor(stf, pre + "pre_feedforward_layernorm.weight",  weight_arena, (void**)&L.pre_ffn_norm,   DIM * 2, htmp, err)) return false;
+                if (!load_raw_tensor(stf, pre + "post_feedforward_layernorm.weight", weight_arena, (void**)&L.post_ffn_norm,  DIM * 2, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "self_attn.q_proj",    weight_arena, &L.q, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "self_attn.k_proj",    weight_arena, &L.k, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "self_attn.v_proj",    weight_arena, &L.v, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "self_attn.gate_proj", weight_arena, &L.gate, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "self_attn.o_proj",    weight_arena, &L.o, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "mlp.gate_proj",       weight_arena, &L.mlp_gate, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "mlp.up_proj",         weight_arena, &L.mlp_up, htmp, err)) return false;
+                if (!load_exl3_mat(stf, pre + "mlp.down_proj",       weight_arena, &L.mlp_down, htmp, err)) return false;
+            } else {
+                const TargetLayer& src = layers[l % n_unique_layers];
+                L.in_norm        = src.in_norm;
+                L.post_attn_norm = src.post_attn_norm;
+                L.pre_ffn_norm   = src.pre_ffn_norm;
+                L.post_ffn_norm  = src.post_ffn_norm;
+                L.q = src.q; L.k = src.k; L.v = src.v; L.gate = src.gate;
+                L.o = src.o; L.mlp_gate = src.mlp_gate; L.mlp_up = src.mlp_up; L.mlp_down = src.mlp_down;
+            }
         }
 
         // 3. Allocate Hybrid KV Cache (max_slots x [39 SWA FP16 or Q8_0 + 13 Global TQ3/Q4/FP16])
@@ -683,8 +778,8 @@ struct Engine::Impl {
     // ---- Record 52-Layer Target Verify Forward Pass (M in {1, 16, 24, 32})
     template <int M>
     void record_target_verify(bool write_logits, cudaStream_t s) {
-        int sp1, sp2, sp3g, sp3u, sp4;
-        get_splits(M, sp1, sp2, sp3g, sp3u, sp4);
+        int sp1, sp2, sp4;
+        get_base_splits(M, sp1, sp2, sp4);
 
         const size_t xrot_stride = (size_t)M * DIM;
         half* xr0 = s_xrot_f16;
@@ -717,6 +812,11 @@ struct Engine::Impl {
                         s_res, s_norm_ss1, pre_w, pre_centered, x_norm_out,
                         suh0, oxr0, suh1, oxr1, suh2, oxr2, suh3, oxr3, M, n_rot, d_sp);
                 }
+            } else if constexpr (M <= 4) {
+                k_mg2_post_res_pre_rot_1024<<<M, 1024, 0, s>>>(
+                    part_sub, svh_sub, lora_sub, s_res, post_w, tap_bf16, tap_slot,
+                    pre_w, pre_centered, x_norm_out,
+                    suh0, oxr0, suh1, oxr1, suh2, oxr2, suh3, oxr3, M, split, n_rot, d_sp);
             } else {
                 k_mg2_post_res_pre_rot<<<M, 256, 0, s>>>(
                     part_sub, svh_sub, lora_sub, s_res, post_w, tap_bf16, tap_slot,
@@ -735,8 +835,7 @@ struct Engine::Impl {
             float* pv = pk + (size_t)sp1 * M * KV_DIM;
             float* pg = pv + (size_t)sp1 * M * KV_DIM;
             Exl3CtaBatch b1;
-            b1.add(L.q, xr0, pq, sp1); b1.add(L.k, xr1, pk, sp1);
-            b1.add(L.v, xr2, pv, sp1); b1.add(L.gate, xr3, pg, sp1);
+            add_b1_ordered(b1, L, xr0, xr1, xr2, xr3, pq, pk, pv, pg, sp1);
             dispatch_exl3_cta_f16<M>(s, b1);
 
             float *lq = nullptr, *lk = nullptr, *lv = nullptr, *lg = nullptr;
@@ -754,15 +853,10 @@ struct Engine::Impl {
 
             const int nch = L.is_swa ? SWA_SPLITS : ATTN_SPLITS;
             dim3 ga(nch, NKVH, (M + 3) / 4);
-            if (L.is_swa) {
-                k_mg2_attn_tc<1, 0, 1><<<ga, 128, 0, s>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree, &d_sp->slot_id);
-            } else if (kv_type_tpl == 2) {
-                k_mg2_attn_tc<0, 2, 1><<<ga, 128, 0, s>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree, &d_sp->slot_id);
-            } else if (kv_type_tpl == 1) {
-                k_mg2_attn_tc<0, 1, 1><<<ga, 128, 0, s>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree, &d_sp->slot_id);
-            } else {
-                k_mg2_attn_tc<0, 0, 1><<<ga, 128, 0, s>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree, &d_sp->slot_id);
-            }
+            if (L.is_swa)              launch_verify_attn_tc<1, 0>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree, &d_sp->slot_id);
+            else if (kv_type_tpl == 2) launch_verify_attn_tc<0, 2>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree, &d_sp->slot_id);
+            else if (kv_type_tpl == 1) launch_verify_attn_tc<0, 1>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree, &d_sp->slot_id);
+            else                       launch_verify_attn_tc<0, 0>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree, &d_sp->slot_id);
 
             const int inv_had_v = (!L.is_swa && opt.kv_mode == KV_TQ3) ? 1 : 0;
             k_mg2_attn_merge_gate_rot<<<dim3(NQH, M), 32, 0, s>>>(
@@ -782,10 +876,12 @@ struct Engine::Impl {
                              L.mlp_gate.suh, xr0, L.mlp_up.suh, xr1, nullptr, nullptr, nullptr, nullptr,
                              sp2, 2);
 
+            int sp3g, sp3u;
+            get_b3_splits(M, L.mlp_gate.w16, L.mlp_up.w16, sp3g, sp3u);
             float* pmg = s_part;
             float* pmu = pmg + (size_t)sp3g * M * FF;
-            // Launch heavy 5.0bpw mlp_up FIRST (sp3u) and lighter 3.5bpw mlp_gate SECOND (sp3g) for balanced waves!
-            Exl3CtaBatch b3; b3.add(L.mlp_up, xr1, pmu, sp3u); b3.add(L.mlp_gate, xr0, pmg, sp3g);
+            Exl3CtaBatch b3;
+            add_b3_ordered(b3, L, xr0, xr1, pmg, pmu, sp3g, sp3u);
             dispatch_exl3_cta_f16<M>(s, b3);
             float *lmg = nullptr, *lmu = nullptr;
             if (use_lora) {
@@ -824,12 +920,7 @@ struct Engine::Impl {
             }
         }
 
-        Exl3CtaBatch blm; blm.add(lm_head, s_q_f16, s_part, 1);
-        dispatch_exl3_cta_f16<M>(s, blm);
-
-        k_mg2_lm_rot_softcap<<<dim3(LM_NBLKS, M), 32, 0, s>>>(
-            s_part, lm_head.svh, write_logits ? s_logits : nullptr,
-            s_blk_max_v, s_blk_max_i, M, 1, d_sp);
+        launch_lm_head_fused<M>(s, s_q_f16, write_logits ? s_logits : nullptr, 1, &d_sp->n_nodes, d_sp);
         k_mg2_argmax_reduce<<<M, 256, 0, s>>>(s_blk_max_v, s_blk_max_i, d_amax, M, d_sp);
     }
 
@@ -851,11 +942,11 @@ struct Engine::Impl {
 
             // Attention block: RMSNorm writes BOTH df_hn (f32) and xr0 (pre-permuted MMA f16 for TC conv_proj!)
             k_df_rmsnorm<<<DF_BLOCK, 256, 0, s>>>(df_x, DL.in_norm, df_hn, DF_BLOCK, xr0);
-            k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 256, 0, s>>>(xr0, DL.attn_conv_proj, df_dyn);
+            k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 128, 0, s>>>(xr0, DL.attn_conv_proj, df_dyn);
             k_df_conv_pre_rot<<<dim3(DIM / 128, DF_BLOCK), 32, 0, s>>>(
                 df_hn, df_dyn, DL.attn_conv_base, DL.q.suh, xr0, DL.k.suh, xr1, DL.v.suh, xr2, 3);
 
-            // Heavy 5.0bpw k,v FIRST (sp_kv=8 -> 64+64 CTAs), lighter 3.0bpw q SECOND (sp_q=4 -> 128 CTAs) = 256 CTAs (1 wave!)
+            // Heavy 5.0bpw k,v FIRST (sp_kv=8 -> 64+64 CTAs), lighter 3.0bpw q SECOND (sp_q=4 -> 128 CTAs) = 256 CTAs!
             const int sp_q = 4, sp_kv = 8;
             float* pq = s_part;
             float* pk = pq + (size_t)sp_q  * DF_BLOCK * Q_DIM;
@@ -868,8 +959,7 @@ struct Engine::Impl {
                 pq, DL.q.svh, pk, DL.k.svh, pv, DL.v.svh, DL.q_norm, DL.k_norm,
                 s_q_f16, df_bk, df_bv, sp_q, sp_kv, d_df_dp);
 
-            k_df_attn_tc_split<<<dim3(DF_ATTN_SPL, DF_NKVH), 128, 0, s>>>(
-                s_q_f16, DL.kv, df_bk, df_bv, s_part_m, s_part_l, s_part_o, d_df_dp);
+            launch_df_attn_tc_split(s, s_q_f16, DL.kv, df_bk, df_bv, s_part_m, s_part_l, s_part_o, d_df_dp);
             k_df_attn_merge_rot<<<dim3(DF_NQH, DF_BLOCK), 32, 0, s>>>(
                 s_part_m, s_part_l, s_part_o, DL.o.suh, xr0);
 
@@ -880,11 +970,11 @@ struct Engine::Impl {
 
             // MLP block
             k_df_rmsnorm<<<DF_BLOCK, 256, 0, s>>>(df_x, DL.post_attn_norm, df_hn, DF_BLOCK, xr0);
-            k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 256, 0, s>>>(xr0, DL.mlp_conv_proj, df_dyn);
+            k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 128, 0, s>>>(xr0, DL.mlp_conv_proj, df_dyn);
             k_df_conv_pre_rot<<<dim3(DIM / 128, DF_BLOCK), 32, 0, s>>>(
                 df_hn, df_dyn, DL.mlp_conv_base, DL.gate.suh, xr0, DL.up.suh, xr1, nullptr, nullptr, 2);
 
-            const int sp_gu = 2;
+            const int sp_gu = (sm_count <= 56) ? 1 : 2;
             float* pmg = s_part;
             float* pmu = pmg + (size_t)sp_gu * DF_BLOCK * FF;
             Exl3CtaBatch bgu; bgu.add(DL.gate, xr0, pmg, sp_gu); bgu.add(DL.up, xr1, pmu, sp_gu);
@@ -900,14 +990,15 @@ struct Engine::Impl {
             k_df_rot_out_conv_add<<<dim3(DIM / 128, 4), 32, 0, s>>>(s_part, DL.down.svh, df_dyn, DL.mlp_conv_base, df_x, sp_dn);
         }
 
-        // Final norm + CandidateSelector gate projection
-        k_df_rmsnorm<<<DF_BLOCK, 256, 0, s>>>(df_x, df_final_norm, df_hn, DF_BLOCK);
-        k_df_sel_proj_f16<<<DF_SEL_RANK / 4, 128, 0, s>>>(df_hn, df_sel_hidden, d_df_gate);
+        // Final norm (also emits pre-permuted MMA FP16 xr0) + Tensor Core CandidateSelector gate projection!
+        k_df_rmsnorm<<<DF_BLOCK, 256, 0, s>>>(df_x, df_final_norm, df_hn, DF_BLOCK, xr0);
+        CKV(cudaMemsetAsync(d_df_gate, 0, (size_t)DF_BLOCK * DF_SEL_RANK * sizeof(float), s));
+        k_df_sel_proj_tc<<<dim3(DF_SEL_RANK / 16, 4), 128, 0, s>>>(xr0, df_sel_hidden, d_df_gate);
 
         // Draft lm_head on rows 1..15 (INT8-TC 1-bit block-screen + DEDUPLICATED UNION exact 6b rescore!)
         if (opt.use_1b_head && lm1b.ready) {
             const int R = std::max(8, std::min(DF_MAX_R, opt.screen_blocks));
-            const int U = (R <= 18) ? 70 : std::min(192, R * 4);  // 70 = 1 exact wave on 70 SMs (8,960 exact tokens/slot!)
+            const int U = df_union_blocks(R);
             uint8_t* sp_base    = reinterpret_cast<uint8_t*>(s_part);
             int8_t*  x_s8       = reinterpret_cast<int8_t*>(sp_base);
             float*   x_sum_q    = reinterpret_cast<float*>(sp_base + 128 * 1024);
@@ -926,35 +1017,41 @@ struct Engine::Impl {
         } else {
             // Exact full 6.0-bpw lm_head fallback (uses s_q_f16 for xr0 so s_logits has ZERO overlap!)
             k_exl3_rot_in_f16<<<dim3(DIM / 128, DF_BLOCK), 32, 0, s>>>(df_hn, lm_head.suh, s_q_f16, DIM);
-            Exl3CtaBatch blm; blm.add(lm_head, s_q_f16, s_part, 1);
-            dispatch_exl3_cta_f16<DF_BLOCK>(s, blm);
-            k_mg2_lm_rot_softcap<<<dim3(LM_NBLKS, DF_BLOCK), 32, 0, s>>>(s_part, lm_head.svh, s_logits, s_blk_max_v, s_blk_max_i, DF_BLOCK, /*apply_softcap=*/0, nullptr);
+            launch_lm_head_fused<DF_BLOCK>(s, s_q_f16, s_logits, /*apply_softcap=*/0, nullptr, nullptr);
             k_mg2_topk64<<<DF_SLOTS, 512, 0, s>>>(s_logits + VOCAB, s_blk_max_v + LM_NBLKS, d_df_cids, d_df_cvals, DF_SEL_TOPK, DF_SLOTS, nullptr);
         }
     }
 
-    // ---- Record Graph-Capturable M=16 DFlash-2 Context Injection (always sp_fc=8, sp_kv=4, dynamic n_live via d_df_ip!)
+    // ---- Record Graph-Capturable M=16 DFlash-2 Context Injection (3 full-wave batched kernels across ALL 5 layers!)
     void record_df_inj_16(cudaStream_t s) {
         constexpr int mb = 16;
-        constexpr int sp_fc = 5, sp_kv = 8;
+        const int sp_fc = (sm_count >= 85) ? 8 : 5;
+        const int sp_kv = (sm_count >= 85) ? 5 : 4;  // 10 jobs * 8 blks * 4 = 320 CTAs homogeneous 5.0 bpw!
         k_df_taps_to_xrot_f16<<<dim3((DF_TAPS * DIM) / 128, mb), 32, 0, s>>>(s_taps_bf16, df_fc.suh, s_xrot_f16, mb, d_df_ip);
         Exl3CtaBatch bfc; bfc.add(df_fc, s_xrot_f16, s_part, sp_fc);
         dispatch_exl3_cta_f16<mb>(s, bfc);
         k_exl3_rot_out_f32<<<dim3(DIM / 128, mb), 32, 0, s>>>(s_part, df_fc.svh, s_res, mb, DIM, sp_fc);
         k_df_rmsnorm<<<mb, 256, 0, s>>>(s_res, df_hidden_norm, s_xnorm, mb, nullptr, d_df_ip);
 
-        half* xr0 = s_xrot_f16;
-        half* xr1 = xr0 + (size_t)mb * DIM;
+        DfSu10 su10{};
+        DfInj5 inj5{};
+        Exl3CtaBatch bkv;
+        const size_t xr_str  = (size_t)mb * DIM;
+        const size_t job_str = (size_t)sp_kv * mb * DF_KV_DIM;
         for (int il = 0; il < DF_NLAY; ++il) {
             const DfLayer& DL = df_layers[il];
-            k_df_rot_in_pair_f16<<<dim3(DIM / 128, mb), 32, 0, s>>>(s_xnorm, DL.k.suh, xr0, DL.v.suh, xr1, mb, d_df_ip);
-            float* pk = s_part;
-            float* pv = pk + (size_t)sp_kv * mb * DF_KV_DIM;
-            Exl3CtaBatch bkv; bkv.add(DL.k, xr0, pk, sp_kv); bkv.add(DL.v, xr1, pv, sp_kv);
-            dispatch_exl3_cta_f16<mb>(s, bkv);
-            k_df_inject_kv_q8<<<dim3(DF_NKVH, mb), 32, 0, s>>>(
-                pk, DL.k.svh, pv, DL.v.svh, DL.k_norm, DL.kv, 0, mb, mb, sp_kv, d_df_ip);
+            su10.suh[il * 2 + 0] = DL.k.suh;
+            su10.suh[il * 2 + 1] = DL.v.suh;
+            inj5.svh_k[il] = DL.k.svh;
+            inj5.svh_v[il] = DL.v.svh;
+            inj5.kn_w[il]  = DL.k_norm;
+            inj5.kv[il]    = DL.kv;
+            bkv.add(DL.k, s_xrot_f16 + (size_t)(il * 2 + 0) * xr_str, s_part + (size_t)(il * 2 + 0) * job_str, sp_kv);
+            bkv.add(DL.v, s_xrot_f16 + (size_t)(il * 2 + 1) * xr_str, s_part + (size_t)(il * 2 + 1) * job_str, sp_kv);
         }
+        k_df_rot_in_10_f16<<<dim3(DIM / 128, mb), 32, 0, s>>>(s_xnorm, su10, s_xrot_f16, mb, mb, d_df_ip);
+        dispatch_exl3_cta_f16<mb>(s, bkv);
+        k_df_inject_kv_q8_all5<<<dim3(DF_NLAY * DF_NKVH, mb), 32, 0, s>>>(s_part, inj5, 0, mb, mb, sp_kv, d_df_ip);
     }
 
     cudaGraphExec_t ensure_df_inj_graph() {
@@ -972,7 +1069,6 @@ struct Engine::Impl {
     }
 
     // ---- Inject `n` consecutive tapped tokens from s_taps_bf16[src_off .. src_off+n-1] into DFlash-2 Q8_0 KV ring!
-    // ALWAYS uses sp_fc=8, sp_kv=4 (full SM occupancy!) AND uses CUDA Graph on the hot decode path (src_off==0, n<=16)!
     void dflash_inject_clean(int src_off, int n, int pos0) {
         if (!df_loaded || n <= 0) return;
         if (src_off == 0 && n <= 16 && opt.use_graphs) {
@@ -986,11 +1082,11 @@ struct Engine::Impl {
             }
         }
         int off = 0;
+        const int sp_fc = (sm_count >= 85) ? 8 : 5;
+        const int sp_kv = (sm_count >= 85) ? 5 : 4;
         while (off < n) {
             const int cur = std::min(MAX_VER, n - off);
             const int mb  = (cur <= 1) ? 1 : ((cur <= 16) ? 16 : ((cur <= 24) ? 24 : 32));
-            const int sp_fc = 5;
-            const int sp_kv = 8;
             const uint16_t* tptr = s_taps_bf16 + (size_t)(src_off + off) * (DF_TAPS * DIM);
 
             k_df_taps_to_xrot_f16<<<dim3((DF_TAPS * DIM) / 128, cur), 32, 0, st>>>(tptr, df_fc.suh, s_xrot_f16, cur);
@@ -1003,21 +1099,28 @@ struct Engine::Impl {
             k_exl3_rot_out_f32<<<dim3(DIM / 128, cur), 32, 0, st>>>(s_part, df_fc.svh, s_res, mb, DIM, sp_fc);
             k_df_rmsnorm<<<cur, 256, 0, st>>>(s_res, df_hidden_norm, s_xnorm, cur);
 
-            half* xr0 = s_xrot_f16;
-            half* xr1 = xr0 + (size_t)mb * DIM;
+            DfSu10 su10{};
+            DfInj5 inj5{};
+            Exl3CtaBatch bkv;
+            const size_t xr_str  = (size_t)mb * DIM;
+            const size_t job_str = (size_t)sp_kv * mb * DF_KV_DIM;
             for (int il = 0; il < DF_NLAY; ++il) {
                 const DfLayer& DL = df_layers[il];
-                k_df_rot_in_pair_f16<<<dim3(DIM / 128, cur), 32, 0, st>>>(s_xnorm, DL.k.suh, xr0, DL.v.suh, xr1, cur);
-                float* pk = s_part;
-                float* pv = pk + (size_t)sp_kv * mb * DF_KV_DIM;
-                Exl3CtaBatch bkv; bkv.add(DL.k, xr0, pk, sp_kv); bkv.add(DL.v, xr1, pv, sp_kv);
-                if (mb == 1)       dispatch_exl3_cta_f16<1> (st, bkv);
-                else if (mb == 16) dispatch_exl3_cta_f16<16>(st, bkv);
-                else if (mb == 24) dispatch_exl3_cta_f16<24>(st, bkv);
-                else               dispatch_exl3_cta_f16<32>(st, bkv);
-                k_df_inject_kv_q8<<<dim3(DF_NKVH, cur), 32, 0, st>>>(
-                    pk, DL.k.svh, pv, DL.v.svh, DL.k_norm, DL.kv, pos0 + off, cur, mb, sp_kv);
+                su10.suh[il * 2 + 0] = DL.k.suh;
+                su10.suh[il * 2 + 1] = DL.v.suh;
+                inj5.svh_k[il] = DL.k.svh;
+                inj5.svh_v[il] = DL.v.svh;
+                inj5.kn_w[il]  = DL.k_norm;
+                inj5.kv[il]    = DL.kv;
+                bkv.add(DL.k, s_xrot_f16 + (size_t)(il * 2 + 0) * xr_str, s_part + (size_t)(il * 2 + 0) * job_str, sp_kv);
+                bkv.add(DL.v, s_xrot_f16 + (size_t)(il * 2 + 1) * xr_str, s_part + (size_t)(il * 2 + 1) * job_str, sp_kv);
             }
+            k_df_rot_in_10_f16<<<dim3(DIM / 128, cur), 32, 0, st>>>(s_xnorm, su10, s_xrot_f16, cur, mb);
+            if (mb == 1)       dispatch_exl3_cta_f16<1> (st, bkv);
+            else if (mb == 16) dispatch_exl3_cta_f16<16>(st, bkv);
+            else if (mb == 24) dispatch_exl3_cta_f16<24>(st, bkv);
+            else               dispatch_exl3_cta_f16<32>(st, bkv);
+            k_df_inject_kv_q8_all5<<<dim3(DF_NLAY * DF_NKVH, cur), 32, 0, st>>>(s_part, inj5, pos0 + off, cur, mb, sp_kv);
             off += cur;
         }
     }
@@ -1060,10 +1163,36 @@ struct Engine::Impl {
         return g_df_draft;
     }
 
+    cudaGraphExec_t ensure_batch_graph(int bmode, bool need_logits) {
+        if (!opt.use_graphs) return nullptr;
+        cudaGraphExec_t& slot = need_logits ? g_batch_logits[bmode] : g_batch_greedy[bmode];
+        if (slot) return slot;
+
+        StepParams dummy_sp{}; dummy_sp.pos0 = 0; dummy_sp.n_nodes = 1;
+        BatchParams dummy_bp{}; dummy_bp.B = 1;
+        CKV(cudaMemcpyAsync(d_sp, &dummy_sp, sizeof(StepParams),  cudaMemcpyHostToDevice, st));
+        CKV(cudaMemcpyAsync(d_bp, &dummy_bp, sizeof(BatchParams), cudaMemcpyHostToDevice, st));
+
+        cudaGraph_t g = nullptr;
+        CKV(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+        if (bmode == 0)      run_batch_f16<8> (need_logits, st);
+        else if (bmode == 1) run_batch_f16<16>(need_logits, st);
+        else if (bmode == 2) run_batch_f16<24>(need_logits, st);
+        else                 run_batch_f16<32>(need_logits, st);
+        CKV(cudaStreamEndCapture(st, &g));
+        CKV(cudaGraphInstantiate(&slot, g, nullptr, nullptr, 0));
+        CKV(cudaGraphDestroy(g));
+        return slot;
+    }
+
     void destroy_graphs() {
         for (int i = 0; i < N_MODES; ++i) {
             if (g_ver_greedy[i]) { cudaGraphExecDestroy(g_ver_greedy[i]); g_ver_greedy[i] = nullptr; }
             if (g_ver_logits[i]) { cudaGraphExecDestroy(g_ver_logits[i]); g_ver_logits[i] = nullptr; }
+        }
+        for (int i = 0; i < N_BATCH_MODES; ++i) {
+            if (g_batch_greedy[i]) { cudaGraphExecDestroy(g_batch_greedy[i]); g_batch_greedy[i] = nullptr; }
+            if (g_batch_logits[i]) { cudaGraphExecDestroy(g_batch_logits[i]); g_batch_logits[i] = nullptr; }
         }
         if (g_df_draft) { cudaGraphExecDestroy(g_df_draft); g_df_draft = nullptr; }
         if (g_df_inj)   { cudaGraphExecDestroy(g_df_inj);   g_df_inj   = nullptr; }
@@ -1168,16 +1297,16 @@ struct Engine::Impl {
             }
 
             const int inv_had_v = (!L.is_swa && opt.kv_mode == KV_TQ3) ? 1 : 0;
-            // Fused Attention Combine + Inv-Hadamard + Gate + Per-Split INT8 o_proj Rotate (FP16 gate partials!)
-            k_mg2_pf_attn_gate_rot_s8<<<dim3(sp2, n), 256, 0, st>>>(
+            // Fused Attention Combine + Inv-Hadamard + Gate + Per-Split INT8 o_proj Rotate (FP16 gate partials, 0 stack spill!)
+            k_mg2_pf_attn_gate_rot_s8<2><<<dim3(sp2, n), 256, 0, st>>>(
                 s_part_o, s_part_m, s_part_l, s_part_o, pg, L.gate.svh, lg,
-                L.o.suh, x8_0, sc0, use_lora ? s_unrot_tmp : nullptr, n, pf_nch, sp1, sp2, inv_had_v);
+                L.o.suh, x8_0, sc0, use_lora ? s_unrot_tmp : nullptr, n, pf_nch, sp1, inv_had_v);
 
             WideBatch wb2; wb2.rows = n; wb2.add(L.o, x8_0, sc0, s_part_h, sp2);
             run_exl3_wide_batch(st, wb2);
             float* lo = nullptr;
             if (use_lora) {
-                // Place lo strictly after x_unrot [0..n*Q_DIM) inside s_unrot_tmp so it NEVER aliases s_xrot_s8 (x8_0/x8_1)!
+                // Place lo strictly after x_unrot [0..n*Q_DIM) inside s_unrot_tmp (4.0 + 6.5 = 10.5 MiB <= 19.5 MiB @ n=256!)
                 lo = s_unrot_tmp + (size_t)n * Q_DIM;
                 launch_lora_proj(st, LL.o, LL.rank, LL.base_scale, s_unrot_tmp, s_lora_z, lo, n, d_lora_mult, nullptr);
             }
@@ -1191,32 +1320,34 @@ struct Engine::Impl {
 
             half* pmg = s_part_h;
             half* pmu = pmg + (size_t)sp3 * n * FF;
-            // Launch heavy 5.0bpw mlp_up FIRST and lighter 3.5bpw mlp_gate SECOND -> wave-5 tail is 1.43x faster!
-            WideBatch wb3; wb3.rows = n; wb3.add(L.mlp_up, x8_1, sc1, pmu, sp3); wb3.add(L.mlp_gate, x8_0, sc0, pmg, sp3);
+            // Launch heavier of mlp_up/mlp_gate FIRST!
+            WideBatch wb3; wb3.rows = n;
+            if (L.mlp_up.w16 >= L.mlp_gate.w16) { wb3.add(L.mlp_up, x8_1, sc1, pmu, sp3); wb3.add(L.mlp_gate, x8_0, sc0, pmg, sp3); }
+            else                                { wb3.add(L.mlp_gate, x8_0, sc0, pmg, sp3); wb3.add(L.mlp_up, x8_1, sc1, pmu, sp3); }
             run_exl3_wide_batch(st, wb3);
 
-            float *lmg = nullptr, *lmu = nullptr;
+            // Place FP16 lmg_h/lmu_h in the FREE upper 19.5 MiB of s_part -> enables FULL WIDE_M=256 prefill with LoRA!
+            half *lmg_h = nullptr, *lmu_h = nullptr;
             if (use_lora) {
-                // At n <= 64, 3 * n * FF <= 192 * FF < 256 * FF (14.625 MiB <= 19.5 MiB): x_unrot=[0..n*FF), lmg=[n*FF..2*n*FF), lmu=[2*n*FF..3*n*FF) — 100% disjoint!
-                lmg = s_unrot_tmp + (size_t)n * FF;
-                lmu = lmg + (size_t)n * FF;
-                LoraMultiBatch lb3; lb3.r = LL.rank; lb3.base_scale = LL.base_scale;
-                lb3.add(LL.gate, lmg); lb3.add(LL.up, lmu);
+                lmg_h = reinterpret_cast<half*>(s_part + (size_t)WIDE_M * FF);
+                lmu_h = lmg_h + (size_t)n * FF;
+                LoraMultiBatchF16 lb3; lb3.r = LL.rank; lb3.base_scale = LL.base_scale;
+                lb3.add(LL.gate, lmg_h); lb3.add(LL.up, lmu_h);
                 launch_lora_multi(st, lb3, s_xnorm, s_lora_z, n, d_lora_mult, nullptr);
             }
 
-            // Fused SwiGLU (FP16 partials -> 2x less DRAM!) + Per-Split INT8 mlp_down Rotate (x8_dn = x8_0 is 100% disjoint from s_unrot_tmp!)
+            // Fused SwiGLU (FP16 partials + FP16 LoRA deltas!) + Per-Split INT8 mlp_down Rotate!
             int8_t* x8_dn = x8_0;
-            k_mg2_pf_swiglu_rot_s8<4><<<dim3(sp4, n), 256, 0, st>>>(
-                pmg, L.mlp_gate.svh, lmg, pmu, L.mlp_up.svh, lmu,
+            k_mg2_pf_swiglu_rot_s8<4, half><<<dim3(sp4, n), 256, 0, st>>>(
+                pmg, L.mlp_gate.svh, lmg_h, pmu, L.mlp_up.svh, lmu_h,
                 L.mlp_down.suh, x8_dn, sc0, use_lora ? s_unrot_tmp : nullptr, n, sp3, sp3);
 
             WideBatch wb4; wb4.rows = n; wb4.add(L.mlp_down, x8_dn, sc0, s_part_h, sp4);
             run_exl3_wide_batch(st, wb4);
             float* ld = nullptr;
             if (use_lora) {
-                // Place ld strictly after x_unrot [0..n*FF) inside s_unrot_tmp so it NEVER aliases s_xrot_s8 (x8_0..x8_3)!
-                ld = s_unrot_tmp + (size_t)n * FF;
+                // Place ld (<=6.5 MiB) in upper half of s_part ([19.5..26.0 MiB)) — 100% disjoint from part_down ([0..13.0 MiB)) & s_unrot_tmp!
+                ld = s_part + (size_t)WIDE_M * FF;
                 launch_lora_proj(st, LL.down, LL.rank, LL.base_scale, s_unrot_tmp, s_lora_z, ld, n, d_lora_mult, nullptr);
             }
 
@@ -1243,10 +1374,8 @@ struct Engine::Impl {
         int out_tok = -1;
         if (compute_logits) {
             k_exl3_rot_in_f16<<<dim3(DIM / 128, 1), 32, 0, st>>>(s_xnorm + (size_t)(n - 1) * DIM, lm_head.suh, s_q_f16, DIM);
-            Exl3CtaBatch blm; blm.add(lm_head, s_q_f16, s_part, 1);
-            dispatch_exl3_cta_f16<1>(st, blm);
             const bool need_log = (sp.temperature > 0.0f);
-            k_mg2_lm_rot_softcap<<<dim3(LM_NBLKS, 1), 32, 0, st>>>(s_part, lm_head.svh, need_log ? s_logits : nullptr, s_blk_max_v, s_blk_max_i, 1, 1, nullptr);
+            launch_lm_head_fused<1>(st, s_q_f16, need_log ? s_logits : nullptr, 1, nullptr, nullptr);
             k_mg2_argmax_reduce<<<1, 256, 0, st>>>(s_blk_max_v, s_blk_max_i, d_amax, 1, nullptr);
             out_tok = finish_sample_slot(0, sp, slot_id);
         }
@@ -1294,11 +1423,11 @@ struct Engine::Impl {
         return sample_from_topk(h_topk_ids, h_topk_vals, eff_k, sp, gen);
     }
 
-    // ---- True Lockstep Continuous-Batching Forward Pass for B <= 32 (Exact FP16 EXL3 Tensor Cores + Fused LoRA!)
+    // ---- True Lockstep Continuous-Batching Forward Pass for B <= 32 (100% CUDA-Graph Capturable!)
     template <int M>
-    void run_batch_f16(int B, bool need_logits) {
-        int sp1, sp2, sp3g, sp3u, sp4;
-        get_splits(M, sp1, sp2, sp3g, sp3u, sp4);
+    void run_batch_f16(bool need_logits, cudaStream_t s) {
+        int sp1, sp2, sp4;
+        get_base_splits(M, sp1, sp2, sp4);
 
         const size_t xrot_stride = (size_t)M * DIM;
         half* xr0 = s_xrot_f16;
@@ -1307,11 +1436,11 @@ struct Engine::Impl {
         half* xr3 = xr2 + xrot_stride;
 
         const bool l0_lora = lora_loaded && lora[0].active;
-        k_mg2_embed_norm_rot<<<B, 256, 0, st>>>(
-            d_emb_bf16, d_bp->toks, nullptr, s_res, layers[0].in_norm,
+        k_mg2_embed_norm_rot<<<M, 256, 0, s>>>(
+            d_emb_bf16, nullptr, d_sp, s_res, layers[0].in_norm,
             l0_lora ? s_xnorm : nullptr,
             layers[0].q.suh, xr0, layers[0].k.suh, xr1, layers[0].v.suh, xr2, layers[0].gate.suh, xr3,
-            B, 4);
+            M, 4);
 
         const int kv_type_tpl = (opt.kv_mode == KV_TQ3) ? 2 : (opt.kv_mode == KV_Q4 ? 1 : 0);
         const bool use_fast_norm = (opt.fast_norm != 0);
@@ -1321,16 +1450,16 @@ struct Engine::Impl {
                                     const half* suh2, half* oxr2, const half* suh3, half* oxr3,
                                     int split, int n_rot) {
             if (use_fast_norm) {
-                dim3 gn(NORM_CHUNKS, B);
-                k_mg2_post_red_ss<<<gn, 128, 0, st>>>(part_sub, svh_sub, lora_sub, s_unrot_tmp, s_norm_ss0, M, split, d_sp);
-                k_mg2_post_norm_res_ss<<<gn, 128, 0, st>>>(s_unrot_tmp, s_norm_ss0, s_res, post_w, nullptr, -1, s_norm_ss1, M, d_sp);
+                dim3 gn(NORM_CHUNKS, M);
+                k_mg2_post_red_ss<<<gn, 128, 0, s>>>(part_sub, svh_sub, lora_sub, s_unrot_tmp, s_norm_ss0, M, split, d_sp);
+                k_mg2_post_norm_res_ss<<<gn, 128, 0, s>>>(s_unrot_tmp, s_norm_ss0, s_res, post_w, nullptr, -1, s_norm_ss1, M, d_sp);
                 if (pre_w || x_norm_out || n_rot > 0) {
-                    k_mg2_pre_norm_rot<<<gn, 128, 0, st>>>(
+                    k_mg2_pre_norm_rot<<<gn, 128, 0, s>>>(
                         s_res, s_norm_ss1, pre_w, pre_centered, x_norm_out,
                         suh0, oxr0, suh1, oxr1, suh2, oxr2, suh3, oxr3, M, n_rot, d_sp);
                 }
             } else {
-                k_mg2_post_res_pre_rot<<<B, 256, 0, st>>>(
+                k_mg2_post_res_pre_rot<<<M, 256, 0, s>>>(
                     part_sub, svh_sub, lora_sub, s_res, post_w, nullptr, -1,
                     pre_w, pre_centered, x_norm_out,
                     suh0, oxr0, suh1, oxr1, suh2, oxr2, suh3, oxr3, M, split, n_rot, d_sp);
@@ -1347,68 +1476,70 @@ struct Engine::Impl {
             float* pv = pk + (size_t)sp1 * M * KV_DIM;
             float* pg = pv + (size_t)sp1 * M * KV_DIM;
             Exl3CtaBatch b1;
-            b1.add(L.q, xr0, pq, sp1); b1.add(L.k, xr1, pk, sp1);
-            b1.add(L.v, xr2, pv, sp1); b1.add(L.gate, xr3, pg, sp1);
-            dispatch_exl3_cta_f16<M>(st, b1);
+            add_b1_ordered(b1, L, xr0, xr1, xr2, xr3, pq, pk, pv, pg, sp1);
+            dispatch_exl3_cta_f16<M>(s, b1);
 
             float *lq = nullptr, *lk = nullptr, *lv = nullptr, *lg = nullptr;
             if (use_lora) {
                 lq = s_lora_d0; lk = s_lora_d1; lv = s_lora_d2; lg = s_lora_d3;
                 LoraMultiBatch lb1; lb1.r = LL.rank; lb1.base_scale = LL.base_scale;
                 lb1.add(LL.q, lq); lb1.add(LL.k, lk); lb1.add(LL.v, lv); lb1.add(LL.g, lg);
-                launch_lora_multi(st, lb1, s_xnorm, s_lora_z, B, d_lora_mult, nullptr);
+                launch_lora_multi(s, lb1, s_xnorm, s_lora_z, M, d_lora_mult, nullptr, &d_bp->B);
             }
 
-            k_mg2_qkv_prep_batch<float><<<dim3(NQH + NKVH, B), 32, 0, st>>>(
+            k_mg2_qkv_prep_batch<float><<<dim3(NQH + NKVH, M), 32, 0, s>>>(
                 pq, L.q.svh, pk, L.k.svh, pv, L.v.svh, lq, lk, lv,
                 s_q_f16, L.swa_kv, L.glb_kv, L.is_swa ? 1 : 0, opt.kv_mode, M, sp1, d_bp);
 
             const int nch = L.is_swa ? SWA_SPLITS : ATTN_SPLITS;
-            dim3 ga(nch, NKVH, B);
-            if (L.is_swa)              k_mg2_attn_batch_tc<1, 0><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
-            else if (kv_type_tpl == 2) k_mg2_attn_batch_tc<0, 2><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
-            else if (kv_type_tpl == 1) k_mg2_attn_batch_tc<0, 1><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
-            else                       k_mg2_attn_batch_tc<0, 0><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            dim3 ga(nch, NKVH, M);
+            if (L.is_swa)              launch_batch_attn_tc<1, 0>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            else if (kv_type_tpl == 2) launch_batch_attn_tc<0, 2>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            else if (kv_type_tpl == 1) launch_batch_attn_tc<0, 1>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            else                       launch_batch_attn_tc<0, 0>(s, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
 
             const int inv_had_v = (!L.is_swa && opt.kv_mode == KV_TQ3) ? 1 : 0;
-            k_mg2_attn_merge_gate_rot<<<dim3(NQH, B), 32, 0, st>>>(
+            k_mg2_attn_merge_gate_rot<<<dim3(NQH, M), 32, 0, s>>>(
                 s_part_m, s_part_l, s_part_o, pg, L.gate.svh, lg,
-                L.o.suh, xr0, use_lora ? s_unrot_tmp : nullptr, nch, sp1, M, inv_had_v, nullptr);
+                L.o.suh, xr0, use_lora ? s_unrot_tmp : nullptr, nch, sp1, M, inv_had_v, nullptr, &d_bp->B);
 
             Exl3CtaBatch b2; b2.add(L.o, xr0, s_part, sp2);
-            dispatch_exl3_cta_f16<M>(st, b2);
+            dispatch_exl3_cta_f16<M>(s, b2);
             float* lo = nullptr;
             if (use_lora) {
                 lo = s_lora_d0;
-                launch_lora_proj(st, LL.o, LL.rank, LL.base_scale, s_unrot_tmp, s_lora_z, lo, B, d_lora_mult, nullptr);
+                launch_lora_proj(s, LL.o, LL.rank, LL.base_scale, s_unrot_tmp, s_lora_z, lo, M, d_lora_mult, nullptr, false, &d_bp->B);
             }
 
             run_post_res_pre(s_part, L.o.svh, lo, L.post_attn_norm, L.pre_ffn_norm, 1,
                              use_lora ? s_xnorm : nullptr,
                              L.mlp_gate.suh, xr0, L.mlp_up.suh, xr1, nullptr, nullptr, nullptr, nullptr, sp2, 2);
 
+            int sp3g, sp3u;
+            get_b3_splits(M, L.mlp_gate.w16, L.mlp_up.w16, sp3g, sp3u);
             float* pmg = s_part;
             float* pmu = pmg + (size_t)sp3g * M * FF;
-            Exl3CtaBatch b3; b3.add(L.mlp_up, xr1, pmu, sp3u); b3.add(L.mlp_gate, xr0, pmg, sp3g);
-            dispatch_exl3_cta_f16<M>(st, b3);
+            Exl3CtaBatch b3;
+            add_b3_ordered(b3, L, xr0, xr1, pmg, pmu, sp3g, sp3u);
+            dispatch_exl3_cta_f16<M>(s, b3);
             float *lmg = nullptr, *lmu = nullptr;
             if (use_lora) {
                 lmg = s_lora_d0; lmu = s_lora_d1;
                 LoraMultiBatch lb3; lb3.r = LL.rank; lb3.base_scale = LL.base_scale;
                 lb3.add(LL.gate, lmg); lb3.add(LL.up, lmu);
-                launch_lora_multi(st, lb3, s_xnorm, s_lora_z, B, d_lora_mult, nullptr);
+                launch_lora_multi(s, lb3, s_xnorm, s_lora_z, M, d_lora_mult, nullptr, &d_bp->B);
             }
 
-            k_mg2_swiglu_rot_f16<<<dim3(FF / 128, B), 32, 0, st>>>(
+            k_mg2_swiglu_rot_f16<<<dim3(FF / 128, M), 32, 0, s>>>(
                 pmg, L.mlp_gate.svh, lmg, pmu, L.mlp_up.svh, lmu,
                 L.mlp_down.suh, xr0, use_lora ? s_unrot_tmp : nullptr, M, sp3g, sp3u, d_sp);
 
             Exl3CtaBatch b4; b4.add(L.mlp_down, xr0, s_part, sp4);
-            dispatch_exl3_cta_f16<M>(st, b4);
+            dispatch_exl3_cta_f16<M>(s, b4);
             float* ld = nullptr;
             if (use_lora) {
                 ld = s_lora_d0;
-                launch_lora_proj(st, LL.down, LL.rank, LL.base_scale, s_unrot_tmp, s_lora_z, ld, B, d_lora_mult, nullptr);
+                launch_lora_proj(s, LL.down, LL.rank, LL.base_scale, s_unrot_tmp, s_lora_z, ld, M, d_lora_mult, nullptr, false, &d_bp->B);
             }
 
             if (l + 1 < NLAY) {
@@ -1423,12 +1554,8 @@ struct Engine::Impl {
             }
         }
 
-        Exl3CtaBatch blm; blm.add(lm_head, s_q_f16, s_part, 1);
-        dispatch_exl3_cta_f16<M>(st, blm);
-        k_mg2_lm_rot_softcap<<<dim3(LM_NBLKS, B), 32, 0, st>>>(
-            s_part, lm_head.svh, need_logits ? s_logits : nullptr,
-            s_blk_max_v, s_blk_max_i, M, 1, d_sp);
-        k_mg2_argmax_reduce<<<B, 256, 0, st>>>(s_blk_max_v, s_blk_max_i, d_amax, M, d_sp);
+        launch_lm_head_fused<M>(s, s_q_f16, need_logits ? s_logits : nullptr, 1, &d_sp->n_nodes, d_sp);
+        k_mg2_argmax_reduce<<<M, 256, 0, s>>>(s_blk_max_v, s_blk_max_i, d_amax, M, d_sp);
     }
 
     // ---- Wide Continuous-Batching Forward Pass for 33 <= B <= 64 (INT8 Tensor Core 624 TOPS on A100!)
@@ -1485,15 +1612,15 @@ struct Engine::Impl {
             // nch <= 16 guarantees 64 * 2 * 16 = 2048 <= 32 * 2 * 32 -> fits inside existing 16.8 MiB s_part_o!
             const int nch = L.is_swa ? SWA_SPLITS : 16;
             dim3 ga(nch, NKVH, B);
-            if (L.is_swa)              k_mg2_attn_batch_tc<1, 0><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
-            else if (kv_type_tpl == 2) k_mg2_attn_batch_tc<0, 2><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
-            else if (kv_type_tpl == 1) k_mg2_attn_batch_tc<0, 1><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
-            else                       k_mg2_attn_batch_tc<0, 0><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            if (L.is_swa)              launch_batch_attn_tc<1, 0>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            else if (kv_type_tpl == 2) launch_batch_attn_tc<0, 2>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            else if (kv_type_tpl == 1) launch_batch_attn_tc<0, 1>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
+            else                       launch_batch_attn_tc<0, 0>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, d_bp);
 
             const int inv_had_v = (!L.is_swa && opt.kv_mode == KV_TQ3) ? 1 : 0;
-            k_mg2_pf_attn_gate_rot_s8<<<dim3(sp2, B), 256, 0, st>>>(
+            k_mg2_pf_attn_gate_rot_s8<2><<<dim3(sp2, B), 256, 0, st>>>(
                 s_part_o, s_part_m, s_part_l, s_part_o, pg, L.gate.svh, lg,
-                L.o.suh, x8_0, sc0, use_lora ? s_unrot_tmp : nullptr, B, nch, sp1, sp2, inv_had_v);
+                L.o.suh, x8_0, sc0, use_lora ? s_unrot_tmp : nullptr, B, nch, sp1, inv_had_v);
 
             WideBatch wb2; wb2.rows = B; wb2.add(L.o, x8_0, sc0, s_part_h, sp2);
             run_exl3_wide_batch(st, wb2);
@@ -1511,27 +1638,29 @@ struct Engine::Impl {
 
             half* pmg = s_part_h;
             half* pmu = pmg + (size_t)sp3 * B * FF;
-            WideBatch wb3; wb3.rows = B; wb3.add(L.mlp_up, x8_1, sc1, pmu, sp3); wb3.add(L.mlp_gate, x8_0, sc0, pmg, sp3);
+            WideBatch wb3; wb3.rows = B;
+            if (L.mlp_up.w16 >= L.mlp_gate.w16) { wb3.add(L.mlp_up, x8_1, sc1, pmu, sp3); wb3.add(L.mlp_gate, x8_0, sc0, pmg, sp3); }
+            else                                { wb3.add(L.mlp_gate, x8_0, sc0, pmg, sp3); wb3.add(L.mlp_up, x8_1, sc1, pmu, sp3); }
             run_exl3_wide_batch(st, wb3);
 
-            float *lmg = nullptr, *lmu = nullptr;
+            half *lmg_h = nullptr, *lmu_h = nullptr;
             if (use_lora) {
-                lmg = s_unrot_tmp + (size_t)B * FF;
-                lmu = lmg + (size_t)B * FF;
-                LoraMultiBatch lb3; lb3.r = LL.rank; lb3.base_scale = LL.base_scale;
-                lb3.add(LL.gate, lmg); lb3.add(LL.up, lmu);
+                lmg_h = reinterpret_cast<half*>(s_part + (size_t)WIDE_M * FF);
+                lmu_h = lmg_h + (size_t)B * FF;
+                LoraMultiBatchF16 lb3; lb3.r = LL.rank; lb3.base_scale = LL.base_scale;
+                lb3.add(LL.gate, lmg_h); lb3.add(LL.up, lmu_h);
                 launch_lora_multi(st, lb3, s_xnorm, s_lora_z, B, d_lora_mult, nullptr);
             }
 
-            k_mg2_pf_swiglu_rot_s8<4><<<dim3(sp4, B), 256, 0, st>>>(
-                pmg, L.mlp_gate.svh, lmg, pmu, L.mlp_up.svh, lmu,
+            k_mg2_pf_swiglu_rot_s8<4, half><<<dim3(sp4, B), 256, 0, st>>>(
+                pmg, L.mlp_gate.svh, lmg_h, pmu, L.mlp_up.svh, lmu_h,
                 L.mlp_down.suh, x8_0, sc0, use_lora ? s_unrot_tmp : nullptr, B, sp3, sp3);
 
             WideBatch wb4; wb4.rows = B; wb4.add(L.mlp_down, x8_0, sc0, s_part_h, sp4);
             run_exl3_wide_batch(st, wb4);
             float* ld = nullptr;
             if (use_lora) {
-                ld = s_unrot_tmp + (size_t)B * FF;
+                ld = s_part + (size_t)WIDE_M * FF;
                 launch_lora_proj(st, LL.down, LL.rank, LL.base_scale, s_unrot_tmp, s_lora_z, ld, B, d_lora_mult, nullptr);
             }
 
@@ -1578,19 +1707,25 @@ struct Engine::Impl {
             h_bp->positions[i] = positions[i];
             if (sps[i].temperature > 0.0f) any_stoch = true;
         }
-        CKV(cudaMemcpyAsync(d_bp, h_bp, sizeof(BatchParams), cudaMemcpyHostToDevice, st));
-
         if (B <= 32) {
+            const int bmode = (B <= 8) ? 0 : ((B <= 16) ? 1 : ((B <= 24) ? 2 : 3));
+            cudaGraphExec_t gr = ensure_batch_graph(bmode, any_stoch);
+
             h_sp->pos0    = 0;
             h_sp->n_nodes = B;
             h_sp->slot_id = 0;
             for (int i = 0; i < B; ++i) h_sp->toks[i] = toks[i];
+            CKV(cudaMemcpyAsync(d_bp, h_bp, sizeof(BatchParams), cudaMemcpyHostToDevice, st));
             CKV(cudaMemcpyAsync(d_sp, h_sp, sizeof(StepParams), cudaMemcpyHostToDevice, st));
 
-            if (B <= 8)       run_batch_f16<8> (B, any_stoch);
-            else if (B <= 16) run_batch_f16<16>(B, any_stoch);
-            else if (B <= 24) run_batch_f16<24>(B, any_stoch);
-            else              run_batch_f16<32>(B, any_stoch);
+            if (gr) {
+                CKV(cudaGraphLaunch(gr, st));
+            } else {
+                if (bmode == 0)      run_batch_f16<8> (any_stoch, st);
+                else if (bmode == 1) run_batch_f16<16>(any_stoch, st);
+                else if (bmode == 2) run_batch_f16<24>(any_stoch, st);
+                else                 run_batch_f16<32>(any_stoch, st);
+            }
 
             if (!any_stoch) {
                 CKV(cudaMemcpyAsync(h_amax, d_amax, (size_t)B * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
@@ -1608,8 +1743,9 @@ struct Engine::Impl {
                 }
             }
         } else {
+            CKV(cudaMemcpyAsync(d_bp, h_bp, sizeof(BatchParams), cudaMemcpyHostToDevice, st));
             run_batch_wide_trunk(B);
-            // Score lm_head in chunks of <= 32 tokens using exact FP16 EXL3 so s_part / s_logits fit cleanly!
+            // Score lm_head in chunks of <= 32 tokens using fused FP16 EXL3!
             for (int off = 0; off < B; off += 32) {
                 const int cur = std::min(32, B - off);
                 bool chunk_stoch = false;
@@ -1617,17 +1753,12 @@ struct Engine::Impl {
 
                 k_exl3_rot_in_f16<<<dim3(DIM / 128, cur), 32, 0, st>>>(
                     s_xnorm + (size_t)off * DIM, lm_head.suh, s_q_f16, DIM);
-                Exl3CtaBatch blm; blm.add(lm_head, s_q_f16, s_part, 1);
-                if (cur <= 8)       dispatch_exl3_cta_f16<8> (st, blm);
-                else if (cur <= 16) dispatch_exl3_cta_f16<16>(st, blm);
-                else if (cur <= 24) dispatch_exl3_cta_f16<24>(st, blm);
-                else                dispatch_exl3_cta_f16<32>(st, blm);
-
                 h_sp->n_nodes = cur;
                 CKV(cudaMemcpyAsync(d_sp, h_sp, sizeof(StepParams), cudaMemcpyHostToDevice, st));
-                k_mg2_lm_rot_softcap<<<dim3(LM_NBLKS, cur), 32, 0, st>>>(
-                    s_part, lm_head.svh, chunk_stoch ? s_logits : nullptr,
-                    s_blk_max_v, s_blk_max_i, cur, 1, d_sp);
+                if (cur <= 8)       launch_lm_head_fused<8> (st, s_q_f16, chunk_stoch ? s_logits : nullptr, 1, &d_sp->n_nodes, d_sp);
+                else if (cur <= 16) launch_lm_head_fused<16>(st, s_q_f16, chunk_stoch ? s_logits : nullptr, 1, &d_sp->n_nodes, d_sp);
+                else if (cur <= 24) launch_lm_head_fused<24>(st, s_q_f16, chunk_stoch ? s_logits : nullptr, 1, &d_sp->n_nodes, d_sp);
+                else                launch_lm_head_fused<32>(st, s_q_f16, chunk_stoch ? s_logits : nullptr, 1, &d_sp->n_nodes, d_sp);
                 k_mg2_argmax_reduce<<<cur, 256, 0, st>>>(s_blk_max_v, s_blk_max_i, d_amax, cur, d_sp);
 
                 if (!chunk_stoch) {
@@ -2033,8 +2164,8 @@ struct Engine::Impl {
         // 1. Target Verify M=16 breakdown (at pos0=1024, KV populated via prefill)
         {
             const int M = 16;
-            int sp1, sp2, sp3g, sp3u, sp4;
-            get_splits(M, sp1, sp2, sp3g, sp3u, sp4);
+            int sp1, sp2, sp4;
+            get_base_splits(M, sp1, sp2, sp4);
             h_sp->pos0 = 1024; h_sp->n_nodes = M;
             for (int i = 0; i < M; ++i) h_sp->toks[i] = 1000 + i;
             h_tree->set_linear(M);
@@ -2054,12 +2185,16 @@ struct Engine::Impl {
                 k_mg2_embed_norm_rot<<<M, 256, 0, st>>>(d_emb_bf16, nullptr, d_sp, s_res, layers[0].in_norm, nullptr,
                     layers[0].q.suh, xr0, layers[0].k.suh, xr1, layers[0].v.suh, xr2, layers[0].gate.suh, xr3, M, 4);
             });
+            int sp3g_l0 = 1, sp3u_l0 = 1;
             for (int l = 0; l < NLAY; ++l) {
                 const TargetLayer& L = layers[l];
+                int sp3g, sp3u;
+                get_b3_splits(M, L.mlp_gate.w16, L.mlp_up.w16, sp3g, sp3u);
+                if (l == 0) { sp3g_l0 = sp3g; sp3u_l0 = sp3u; }
                 float* pq = s_part; float* pk = pq + (size_t)sp1 * M * Q_DIM;
                 float* pv = pk + (size_t)sp1 * M * KV_DIM; float* pg = pv + (size_t)sp1 * M * KV_DIM;
                 t_b1 += time_fn([&](){
-                    Exl3CtaBatch b1; b1.add(L.q, xr0, pq, sp1); b1.add(L.k, xr1, pk, sp1); b1.add(L.v, xr2, pv, sp1); b1.add(L.gate, xr3, pg, sp1);
+                    Exl3CtaBatch b1; add_b1_ordered(b1, L, xr0, xr1, xr2, xr3, pq, pk, pv, pg, sp1);
                     dispatch_exl3_cta_f16<16>(st, b1);
                 });
                 t_qkv += time_fn([&](){
@@ -2069,10 +2204,10 @@ struct Engine::Impl {
                 const int nch = L.is_swa ? SWA_SPLITS : ATTN_SPLITS;
                 dim3 ga(nch, NKVH, (M + 3) / 4);
                 double ta = time_fn([&](){
-                    if (L.is_swa) k_mg2_attn_tc<1, 0, 1><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree);
-                    else if (kv_type_tpl == 2) k_mg2_attn_tc<0, 2, 1><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree);
-                    else if (kv_type_tpl == 1) k_mg2_attn_tc<0, 1, 1><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree);
-                    else k_mg2_attn_tc<0, 0, 1><<<ga, 128, 0, st>>>(s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nullptr, nullptr, nullptr, nch, M, 0, &d_sp->pos0, d_tree);
+                    if (L.is_swa) launch_verify_attn_tc<1, 0>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree);
+                    else if (kv_type_tpl == 2) launch_verify_attn_tc<0, 2>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree);
+                    else if (kv_type_tpl == 1) launch_verify_attn_tc<0, 1>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree);
+                    else launch_verify_attn_tc<0, 0>(st, ga, s_q_f16, L.swa_kv, L.glb_kv, s_part_m, s_part_l, s_part_o, nch, M, &d_sp->pos0, d_tree);
                 });
                 if (L.is_swa) t_aswa += ta; else t_aglb += ta;
                 const int inv_had_v = (!L.is_swa && opt.kv_mode == KV_TQ3) ? 1 : 0;
@@ -2095,7 +2230,7 @@ struct Engine::Impl {
                 });
                 float* pmg = s_part; float* pmu = pmg + (size_t)sp3g * M * FF;
                 t_b3 += time_fn([&](){
-                    Exl3CtaBatch b3; b3.add(L.mlp_up, xr1, pmu, sp3u); b3.add(L.mlp_gate, xr0, pmg, sp3g); dispatch_exl3_cta_f16<16>(st, b3);
+                    Exl3CtaBatch b3; add_b3_ordered(b3, L, xr0, xr1, pmg, pmu, sp3g, sp3u); dispatch_exl3_cta_f16<16>(st, b3);
                 });
                 t_swi += time_fn([&](){
                     k_mg2_swiglu_rot_f16<<<dim3(FF / 128, M), 32, 0, st>>>(pmg, L.mlp_gate.svh, nullptr, pmu, L.mlp_up.svh, nullptr, L.mlp_down.suh, xr0, nullptr, M, sp3g, sp3u, d_sp);
@@ -2123,18 +2258,15 @@ struct Engine::Impl {
                     }
                 });
             }
-            t_lm = time_fn([&](){ Exl3CtaBatch blm; blm.add(lm_head, s_q_f16, s_part, 1); dispatch_exl3_cta_f16<16>(st, blm); });
-            t_lmr = time_fn([&](){
-                k_mg2_lm_rot_softcap<<<dim3(LM_NBLKS, M), 32, 0, st>>>(s_part, lm_head.svh, nullptr, s_blk_max_v, s_blk_max_i, M, 1, d_sp);
-                k_mg2_argmax_reduce<<<M, 256, 0, st>>>(s_blk_max_v, s_blk_max_i, d_amax, M, d_sp);
-            });
+            t_lm = time_fn([&](){ launch_lm_head_fused<16>(st, s_q_f16, nullptr, 1, &d_sp->n_nodes, d_sp); });
+            t_lmr = time_fn([&](){ k_mg2_argmax_reduce<<<M, 256, 0, st>>>(s_blk_max_v, s_blk_max_i, d_amax, M, d_sp); });
             double t_gemm = t_b1 + t_b2 + t_b3 + t_b4 + t_lm;
             double t_tot  = t_emb + t_gemm + t_qkv + t_aswa + t_aglb + t_amrg + t_n1 + t_swi + t_n2 + t_lmr;
             // Also measure full CUDA Graph launch latency!
             cudaGraphExec_t gr = ensure_verify_graph(1, false);
             double t_graph = time_fn([&](){ for (int i = 0; i < 10; ++i) cudaGraphLaunch(gr, st); }) / 10.0;
             fprintf(stderr, "\n[PROF VERIFY M=16 pos=1024 sp=%d/%d/(%d,%d)/%d] Graph=%.2f ms | Sum=%.2f ms (GEMM=%.2f, non-GEMM=%.2f)\n",
-                    sp1, sp2, sp3g, sp3u, sp4, t_graph, t_tot, t_gemm, t_tot - t_gemm);
+                    sp1, sp2, sp3g_l0, sp3u_l0, sp4, t_graph, t_tot, t_gemm, t_tot - t_gemm);
             fprintf(stderr, "  emb=%.3f | b1(qkvg)=%.2f b2(o)=%.2f b3(gu)=%.2f b4(dn)=%.2f lm=%.2f\n",
                     t_emb, t_b1, t_b2, t_b3, t_b4, t_lm);
             fprintf(stderr, "  qkv_prep=%.2f attn_swa(39)=%.2f attn_glb(13)=%.2f attn_mrg=%.2f norm1=%.2f swiglu=%.2f norm2=%.2f lm_red=%.2f\n",
@@ -2153,33 +2285,37 @@ struct Engine::Impl {
             half* df_bk = s_q_f16 + (size_t)DF_BLOCK * Q_DIM; half* df_bv = df_bk + (size_t)DF_BLOCK * DF_KV_DIM;
 
             double t_emb=0, t_norm=0, t_cproj=0, t_cpre=0, t_gemm=0, t_qkv=0, t_attn=0, t_misc=0, t_sel=0, t_1b_prep=0, t_1b_scr=0, t_1b_pick=0, t_1b_resc=0, t_1b_t16=0;
+            const int sp_gu = (sm_count <= 56) ? 1 : 2;
             t_emb = time_fn([&](){ k_df_embed_raw<<<DF_BLOCK, 256, 0, st>>>(d_emb_bf16, d_df_dp, df_x); });
             for (int il = 0; il < DF_NLAY; ++il) {
                 const DfLayer& DL = df_layers[il];
                 t_norm  += time_fn([&](){ k_df_rmsnorm<<<DF_BLOCK, 256, 0, st>>>(df_x, DL.in_norm, df_hn, DF_BLOCK, xr0); });
-                t_cproj += time_fn([&](){ k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 256, 0, st>>>(xr0, DL.attn_conv_proj, df_dyn); });
+                t_cproj += time_fn([&](){ k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 128, 0, st>>>(xr0, DL.attn_conv_proj, df_dyn); });
                 t_cpre  += time_fn([&](){ k_df_conv_pre_rot<<<dim3(DIM / 128, DF_BLOCK), 32, 0, st>>>(df_hn, df_dyn, DL.attn_conv_base, DL.q.suh, xr0, DL.k.suh, xr1, DL.v.suh, xr2, 3); });
                 float* pq = s_part; float* pk = pq + (size_t)4 * DF_BLOCK * Q_DIM; float* pv = pk + (size_t)8 * DF_BLOCK * DF_KV_DIM;
                 t_gemm  += time_fn([&](){ Exl3CtaBatch b; b.add(DL.k, xr1, pk, 8); b.add(DL.v, xr2, pv, 8); b.add(DL.q, xr0, pq, 4); dispatch_exl3_cta_f16<DF_BLOCK>(st, b); });
                 t_qkv   += time_fn([&](){ k_df_blk_qkv_prep<<<dim3(DF_NQH + DF_NKVH, DF_BLOCK), 32, 0, st>>>(pq, DL.q.svh, pk, DL.k.svh, pv, DL.v.svh, DL.q_norm, DL.k_norm, s_q_f16, df_bk, df_bv, 4, 8, d_df_dp); });
-                t_attn  += time_fn([&](){ k_df_attn_tc_split<<<dim3(DF_ATTN_SPL, DF_NKVH), 128, 0, st>>>(s_q_f16, DL.kv, df_bk, df_bv, s_part_m, s_part_l, s_part_o, d_df_dp); });
+                t_attn  += time_fn([&](){ launch_df_attn_tc_split(st, s_q_f16, DL.kv, df_bk, df_bv, s_part_m, s_part_l, s_part_o, d_df_dp); });
                 t_misc  += time_fn([&](){ k_df_attn_merge_rot<<<dim3(DF_NQH, DF_BLOCK), 32, 0, st>>>(s_part_m, s_part_l, s_part_o, DL.o.suh, xr0); });
                 t_gemm  += time_fn([&](){ Exl3CtaBatch b; b.add(DL.o, xr0, s_part, 4); dispatch_exl3_cta_f16<DF_BLOCK>(st, b); });
                 t_misc  += time_fn([&](){ k_df_rot_out_conv_add<<<dim3(DIM / 128, 4), 32, 0, st>>>(s_part, DL.o.svh, df_dyn, DL.attn_conv_base, df_x, 4); });
                 t_norm  += time_fn([&](){ k_df_rmsnorm<<<DF_BLOCK, 256, 0, st>>>(df_x, DL.post_attn_norm, df_hn, DF_BLOCK, xr0); });
-                t_cproj += time_fn([&](){ k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 256, 0, st>>>(xr0, DL.mlp_conv_proj, df_dyn); });
+                t_cproj += time_fn([&](){ k_df_conv_proj_i4<<<DF_CONV_PROJ / 16, 128, 0, st>>>(xr0, DL.mlp_conv_proj, df_dyn); });
                 t_cpre  += time_fn([&](){ k_df_conv_pre_rot<<<dim3(DIM / 128, DF_BLOCK), 32, 0, st>>>(df_hn, df_dyn, DL.mlp_conv_base, DL.gate.suh, xr0, DL.up.suh, xr1, nullptr, nullptr, 2); });
-                float* pmg = s_part; float* pmu = pmg + (size_t)2 * DF_BLOCK * FF;
-                t_gemm  += time_fn([&](){ Exl3CtaBatch b; b.add(DL.gate, xr0, pmg, 2); b.add(DL.up, xr1, pmu, 2); dispatch_exl3_cta_f16<DF_BLOCK>(st, b); });
-                t_misc  += time_fn([&](){ k_mg2_swiglu_rot_f16<<<dim3(FF / 128, DF_BLOCK), 32, 0, st>>>(pmg, DL.gate.svh, nullptr, pmu, DL.up.svh, nullptr, DL.down.suh, xr0, nullptr, DF_BLOCK, 2, 2, nullptr); });
+                float* pmg = s_part; float* pmu = pmg + (size_t)sp_gu * DF_BLOCK * FF;
+                t_gemm  += time_fn([&](){ Exl3CtaBatch b; b.add(DL.gate, xr0, pmg, sp_gu); b.add(DL.up, xr1, pmu, sp_gu); dispatch_exl3_cta_f16<DF_BLOCK>(st, b); });
+                t_misc  += time_fn([&](){ k_mg2_swiglu_rot_f16<<<dim3(FF / 128, DF_BLOCK), 32, 0, st>>>(pmg, DL.gate.svh, nullptr, pmu, DL.up.svh, nullptr, DL.down.suh, xr0, nullptr, DF_BLOCK, sp_gu, sp_gu, nullptr); });
                 t_gemm  += time_fn([&](){ Exl3CtaBatch b; b.add(DL.down, xr0, s_part, 5); dispatch_exl3_cta_f16<DF_BLOCK>(st, b); });
                 t_misc  += time_fn([&](){ k_df_rot_out_conv_add<<<dim3(DIM / 128, 4), 32, 0, st>>>(s_part, DL.down.svh, df_dyn, DL.mlp_conv_base, df_x, 5); });
             }
-            t_norm += time_fn([&](){ k_df_rmsnorm<<<DF_BLOCK, 256, 0, st>>>(df_x, df_final_norm, df_hn, DF_BLOCK); });
-            t_sel  = time_fn([&](){ k_df_sel_proj_f16<<<DF_SEL_RANK / 4, 128, 0, st>>>(df_hn, df_sel_hidden, d_df_gate); });
+            t_norm += time_fn([&](){ k_df_rmsnorm<<<DF_BLOCK, 256, 0, st>>>(df_x, df_final_norm, df_hn, DF_BLOCK, xr0); });
+            t_sel  = time_fn([&](){
+                cudaMemsetAsync(d_df_gate, 0, (size_t)DF_BLOCK * DF_SEL_RANK * sizeof(float), st);
+                k_df_sel_proj_tc<<<dim3(DF_SEL_RANK / 16, 4), 128, 0, st>>>(xr0, df_sel_hidden, d_df_gate);
+            });
             if (opt.use_1b_head && lm1b.ready) {
                 const int R = std::max(8, std::min(DF_MAX_R, opt.screen_blocks));
-                const int U = (R <= 18) ? 70 : std::min(192, R * 4);
+                const int U = df_union_blocks(R);
                 uint8_t* sp_base    = reinterpret_cast<uint8_t*>(s_part);
                 int8_t*  x_s8       = reinterpret_cast<int8_t*>(sp_base);
                 float*   x_sum_q    = reinterpret_cast<float*>(sp_base + 128 * 1024);
@@ -2243,12 +2379,12 @@ struct Engine::Impl {
                 });
                 if (L.is_swa) t_aswa += ta; else t_aglb += ta;
                 const int inv_had_v = (!L.is_swa && opt.kv_mode == KV_TQ3) ? 1 : 0;
-                t_pfg += time_fn([&](){ k_mg2_pf_attn_gate_rot_s8<<<dim3(sp2, n), 256, 0, st>>>(s_part_o, s_part_m, s_part_l, s_part_o, pg, L.gate.svh, nullptr, L.o.suh, x8_0, sc0, nullptr, n, pf_nch, sp1, sp2, inv_had_v); });
+                t_pfg += time_fn([&](){ k_mg2_pf_attn_gate_rot_s8<2><<<dim3(sp2, n), 256, 0, st>>>(s_part_o, s_part_m, s_part_l, s_part_o, pg, L.gate.svh, nullptr, L.o.suh, x8_0, sc0, nullptr, n, pf_nch, sp1, inv_had_v); });
                 t_w2  += time_fn([&](){ WideBatch wb; wb.rows = n; wb.add(L.o, x8_0, sc0, s_part_h, sp2); run_exl3_wide_batch(st, wb); });
                 t_n1  += time_fn([&](){ k_mg2_pf_post_res_pre_rot_s8<<<n, 256, 0, st>>>(s_part_h, L.o.svh, nullptr, s_res, L.post_attn_norm, nullptr, -1, L.pre_ffn_norm, 1, nullptr, L.mlp_gate.suh, x8_0, sc0, L.mlp_up.suh, x8_1, sc1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, n, sp2, 2, sp3); });
                 half* pmg = s_part_h; half* pmu = pmg + (size_t)sp3 * n * FF;
                 t_w3  += time_fn([&](){ WideBatch wb; wb.rows = n; wb.add(L.mlp_up, x8_1, sc1, pmu, sp3); wb.add(L.mlp_gate, x8_0, sc0, pmg, sp3); run_exl3_wide_batch(st, wb); });
-                t_swi += time_fn([&](){ k_mg2_pf_swiglu_rot_s8<4><<<dim3(sp4, n), 256, 0, st>>>(pmg, L.mlp_gate.svh, nullptr, pmu, L.mlp_up.svh, nullptr, L.mlp_down.suh, x8_0, sc0, nullptr, n, sp3, sp3); });
+                t_swi += time_fn([&](){ k_mg2_pf_swiglu_rot_s8<4, float><<<dim3(sp4, n), 256, 0, st>>>(pmg, L.mlp_gate.svh, nullptr, pmu, L.mlp_up.svh, nullptr, L.mlp_down.suh, x8_0, sc0, nullptr, n, sp3, sp3); });
                 t_w4  += time_fn([&](){ WideBatch wb; wb.rows = n; wb.add(L.mlp_down, x8_0, sc0, s_part_h, sp4); run_exl3_wide_batch(st, wb); });
                 t_n2  += time_fn([&](){
                     if (l + 1 < NLAY) {
@@ -2329,7 +2465,7 @@ int Engine::prefill_slot(int slot, const int* toks, int n, int pos0, const Sampl
     if (!p->loaded || n <= 0 || slot < 0 || slot >= p->max_slots) return -1;
     int off = 0;
     int next_tok = -1;
-    const int max_c = p->lora_loaded ? 64 : WIDE_M;
+    const int max_c = WIDE_M;
     const int chunk = std::max(1, std::min(max_c, p->opt.pf_chunk));
     const bool use_df = p->df_loaded && claim_dflash;
     const int df_start_pos = std::max(0, pos0 + n - DF_SWA);
@@ -2394,7 +2530,7 @@ int Engine::prefill_multimodal_slot(int slot, const int* toks, int n, const uint
     }
 
     int off = 0, next_tok = -1;
-    const int max_c = p->lora_loaded ? 64 : WIDE_M;
+    const int max_c = WIDE_M;
     const int chunk = std::max(1, std::min(max_c, p->opt.pf_chunk));
     const bool use_df = p->df_loaded && claim_dflash;
     const int df_start_pos = std::max(0, pos0 + n - DF_SWA);

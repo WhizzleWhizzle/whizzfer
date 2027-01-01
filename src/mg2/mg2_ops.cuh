@@ -251,6 +251,138 @@ k_mg2_post_res_pre_rot(
     }
 }
 
+__device__ __forceinline__ float block_sum_1024(float v, float* sh) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    v = warp_sum(v);
+    if (lane == 0) sh[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float s = warp_sum(sh[lane]);
+        if (lane == 0) sh[0] = s;
+    }
+    __syncthreads();
+    const float out = sh[0];
+    __syncthreads();
+    return out;
+}
+
+// ---- 2A2. Single-Launch 1024-Thread (32-Warp) Ultra-Low-Latency Post/Pre-Norm + Multi-Rot (for M <= 4!)
+// Replaces 3 split-DIM launches + s_unrot_tmp DRAM roundtrip with ONE 32-warp CTA per token (only 2 iters/52 blks)!
+__global__ void __launch_bounds__(1024, 1)
+k_mg2_post_res_pre_rot_1024(
+    const float* __restrict__ part_sub,
+    const half*  __restrict__ svh_sub,
+    const float* __restrict__ lora_sub,
+    float*       __restrict__ res,
+    const uint16_t* __restrict__ post_w,
+    uint16_t*    __restrict__ tap_bf16,
+    int tap_slot,
+    const uint16_t* __restrict__ pre_w,
+    int pre_centered,
+    float*       __restrict__ x_norm_out,
+    const half* __restrict__ suh0, half* __restrict__ xr0,
+    const half* __restrict__ suh1, half* __restrict__ xr1,
+    const half* __restrict__ suh2, half* __restrict__ xr2,
+    const half* __restrict__ suh3, half* __restrict__ xr3,
+    int M_buf, int split, int n_rot, const StepParams* __restrict__ d_sp) {
+    const int m = blockIdx.x;
+    const int n_live = d_sp ? d_sp->n_nodes : M_buf;
+    if (m >= n_live) return;
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;   // 0..31
+    const int lane = tid & 31;
+
+    __shared__ float s_buf[DIM];
+    __shared__ float sh[32];
+
+    const size_t sp_stride = (size_t)M_buf * DIM;
+    float ss_post = 0.0f;
+    for (int blk = warp; blk < (DIM / 128); blk += 32) {
+        const int k0 = blk * 128 + lane * 4;
+        float v[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int s = 0; s < split; ++s) {
+            const float4 pv = *reinterpret_cast<const float4*>(part_sub + (size_t)s * sp_stride + (size_t)m * DIM + k0);
+            v[0] += pv.x; v[1] += pv.y; v[2] += pv.z; v[3] += pv.w;
+        }
+        hadamard128_warp(v);
+        if (svh_sub) {
+            const uint2 shv = *reinterpret_cast<const uint2*>(svh_sub + k0);
+            const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&shv.x));
+            const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&shv.y));
+            v[0] *= s0.x; v[1] *= s0.y; v[2] *= s1.x; v[3] *= s1.y;
+        }
+        if (lora_sub) {
+            const float4 lv = *reinterpret_cast<const float4*>(lora_sub + (size_t)m * DIM + k0);
+            v[0] += lv.x; v[1] += lv.y; v[2] += lv.z; v[3] += lv.w;
+        }
+        s_buf[k0 + 0] = v[0]; s_buf[k0 + 1] = v[1]; s_buf[k0 + 2] = v[2]; s_buf[k0 + 3] = v[3];
+        ss_post = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], fmaf(v[3], v[3], ss_post))));
+    }
+    ss_post = block_sum_1024(ss_post, sh);
+    const float inv_post = rsqrtf(ss_post * (1.0f / (float)DIM) + POST_EPS);
+
+    float* rrow = res + (size_t)m * DIM;
+    uint16_t* trow = (tap_bf16 && tap_slot >= 0) ? (tap_bf16 + ((size_t)m * DF_TAPS + tap_slot) * DIM) : nullptr;
+    float ss_pre = 0.0f;
+    for (int i = tid; i < (DIM >> 2); i += 1024) {
+        const int d0 = i * 4;
+        const float4 rv = reinterpret_cast<const float4*>(rrow)[i];
+        const uint2  pw = reinterpret_cast<const uint2*>(post_w)[i];
+        const float n0 = rv.x + s_buf[d0 + 0] * inv_post * (1.0f + bf2f(pw.x & 0xFFFFu));
+        const float n1 = rv.y + s_buf[d0 + 1] * inv_post * (1.0f + bf2f(pw.x >> 16));
+        const float n2 = rv.z + s_buf[d0 + 2] * inv_post * (1.0f + bf2f(pw.y & 0xFFFFu));
+        const float n3 = rv.w + s_buf[d0 + 3] * inv_post * (1.0f + bf2f(pw.y >> 16));
+        reinterpret_cast<float4*>(rrow)[i] = make_float4(n0, n1, n2, n3);
+        s_buf[d0 + 0] = n0; s_buf[d0 + 1] = n1; s_buf[d0 + 2] = n2; s_buf[d0 + 3] = n3;
+        if (trow) {
+            const uint32_t b01 = (uint32_t)f2bf(n0) | ((uint32_t)f2bf(n1) << 16);
+            const uint32_t b23 = (uint32_t)f2bf(n2) | ((uint32_t)f2bf(n3) << 16);
+            reinterpret_cast<uint2*>(trow)[i] = make_uint2(b01, b23);
+        }
+        ss_pre = fmaf(n0, n0, fmaf(n1, n1, fmaf(n2, n2, fmaf(n3, n3, ss_pre))));
+    }
+    if (!pre_w && !x_norm_out && n_rot == 0) return;
+
+    ss_pre = block_sum_1024(ss_pre, sh);
+    const float inv_pre = rsqrtf(ss_pre * (1.0f / (float)DIM) + RMS_EPS);
+
+    auto do_rot = [&](int k0, float y0, float y1, float y2, float y3, const half* suh, half* xr) {
+        float v[4] = {y0, y1, y2, y3};
+        if (suh) {
+            const uint2 shv = *reinterpret_cast<const uint2*>(suh + k0);
+            const float2 s0 = __half22float2(*reinterpret_cast<const half2*>(&shv.x));
+            const float2 s1 = __half22float2(*reinterpret_cast<const half2*>(&shv.y));
+            v[0] *= s0.x; v[1] *= s0.y; v[2] *= s1.x; v[3] *= s1.y;
+        }
+        hadamard128_warp(v);
+        store_xrot_f16(xr + (size_t)m * DIM, k0, v);
+    };
+    for (int blk = warp; blk < (DIM / 128); blk += 32) {
+        const int k0 = blk * 128 + lane * 4;
+        float y0 = s_buf[k0 + 0] * inv_pre;
+        float y1 = s_buf[k0 + 1] * inv_pre;
+        float y2 = s_buf[k0 + 2] * inv_pre;
+        float y3 = s_buf[k0 + 3] * inv_pre;
+        if (pre_w) {
+            const uint2 nw = *reinterpret_cast<const uint2*>(pre_w + k0);
+            const float w0 = bf2f(nw.x & 0xFFFFu), w1 = bf2f(nw.x >> 16);
+            const float w2 = bf2f(nw.y & 0xFFFFu), w3 = bf2f(nw.y >> 16);
+            y0 *= pre_centered ? (1.0f + w0) : w0;
+            y1 *= pre_centered ? (1.0f + w1) : w1;
+            y2 *= pre_centered ? (1.0f + w2) : w2;
+            y3 *= pre_centered ? (1.0f + w3) : w3;
+        }
+        if (x_norm_out) {
+            *reinterpret_cast<float4*>(x_norm_out + (size_t)m * DIM + k0) = make_float4(y0, y1, y2, y3);
+        }
+        if (n_rot >= 1) do_rot(k0, y0, y1, y2, y3, suh0, xr0);
+        if (n_rot >= 2) do_rot(k0, y0, y1, y2, y3, suh1, xr1);
+        if (n_rot >= 3) do_rot(k0, y0, y1, y2, y3, suh2, xr2);
+        if (n_rot >= 4) do_rot(k0, y0, y1, y2, y3, suh3, xr3);
+    }
+}
+
 // ---- 2B. High-Occupancy 208-CTA Split-DIM Post-Norm + Residual + Pre-Norm + Multi-Rot (for M <= 32 verify!)
 // Splits DIM=6656 into 13 chunks x 4 Hadamard-128 blocks (= 512 dims/CTA -> 208 CTAs @ M=16, 128 threads = 1 exact block/warp, ZERO loops!)
 constexpr int NORM_CHUNKS      = 13;
@@ -646,7 +778,9 @@ k_mg2_pf_post_res_pre_rot_s8(
 }
 
 // ---- 4B. ULTRA-FUSED Prefill Attention Combine (1 or 4 splits!) + Inv-Hadamard (TQ3) + * sigmoid(gate) + Per-Split INT8 o_proj Rotate!
-// Supports sp_o in {2, 4}: Grid dim3(sp_o, M), Block 256 (8 warps -> 16 or 8 heads/CTA!).
+// Templated on SP_O in {2, 4} so o_reg stays 100% in registers (eliminates STACK:48 spill!).
+// Grid: dim3(SP_O, M), Block: 256 (8 warps -> 16 or 8 heads/CTA!).
+template <int SP_O>
 __global__ void __launch_bounds__(256)
 k_mg2_pf_attn_gate_rot_s8(
     const float* __restrict__ pf_attn_in,   // used when nch == 1
@@ -655,20 +789,21 @@ k_mg2_pf_attn_gate_rot_s8(
     const half*  __restrict__ o_suh,
     int8_t*      __restrict__ o_xrot_s8, float* __restrict__ o_xsc,
     float*       __restrict__ attn_unrot_out,  // optional (non-null ONLY when LoRA active!)
-    int M, int nch, int split_gate, int sp_o, int inv_had_v) {
-    const int sp   = blockIdx.x;  // 0 .. sp_o - 1
+    int M, int nch, int split_gate, int inv_had_v) {
+    const int sp   = blockIdx.x;  // 0 .. SP_O - 1
     const int m    = blockIdx.y;
     if (m >= M) return;
     const int warp = threadIdx.x >> 5;  // 0 .. 7
     const int lane = threadIdx.x & 31;
-    const int h_per_sp = NQH / sp_o;    // 8 (sp_o=4) or 16 (sp_o=2)
-    const int h0 = sp * h_per_sp;
+    constexpr int H_PER_SP = NQH / SP_O;        // 8 (SP_O=4) or 16 (SP_O=2)
+    constexpr int N_ITER   = (H_PER_SP + 7) >> 3;  // 1 or 2 compile-time -> 0 stack spill!
+    const int h0 = sp * H_PER_SP;
     const size_t sp_stride = (size_t)M * Q_DIM;
 
-    float o_reg[2][4];
+    float o_reg[N_ITER][4];
     float local_max = 0.0f;
-    const int n_iter = (h_per_sp + 7) >> 3;  // 1 (sp_o=4) or 2 (sp_o=2)!
-    for (int it = 0; it < n_iter; ++it) {
+#pragma unroll
+    for (int it = 0; it < N_ITER; ++it) {
         const int hh  = h0 + it * 8 + warp;
         const int off = hh * HD + lane * 4;
         float o[4] = {0.f, 0.f, 0.f, 0.f};
@@ -742,7 +877,8 @@ k_mg2_pf_attn_gate_rot_s8(
     const float sc = fmaxf(sp_max / 127.0f, 1e-8f);
     const float inv_sc = (sp_max > 0.0f) ? (1.0f / sc) : 0.0f;
     if (threadIdx.x == 0) o_xsc[(size_t)sp * WIDE_M + m] = sc;
-    for (int it = 0; it < n_iter; ++it) {
+#pragma unroll
+    for (int it = 0; it < N_ITER; ++it) {
         const int hh = h0 + it * 8 + warp;
         store_xrot_s8_warp(o_xrot_s8 + (size_t)m * Q_DIM, hh * HD, o_reg[it], inv_sc);
     }
@@ -750,15 +886,16 @@ k_mg2_pf_attn_gate_rot_s8(
 
 // ---- 4C. ULTRA-FUSED Prefill MLP SwiGLU (FP16 partials!) + Per-Split INT8 mlp_down Rotate!
 // 1 CTA per mlp_down split (sp_dn=4 -> 39 blks, 9.98 KB SMEM; sp_dn=2 -> 78 blks, 19.97 KB SMEM!).
+// Supports both float and half LoRA delta buffers (half enables full WIDE_M=256 prefill with LoRA!).
 // Grid: dim3(sp_dn, M), Block: 256 (8 warps).
-template <int SP_DN>
+template <int SP_DN, typename LoraT = float>
 __global__ void __launch_bounds__(256)
 k_mg2_pf_swiglu_rot_s8(
-    const half* __restrict__ part_gate, const half* __restrict__ svh_gate, const float* __restrict__ lora_gate,
-    const half* __restrict__ part_up,   const half* __restrict__ svh_up,   const float* __restrict__ lora_up,
-    const half* __restrict__ down_suh,
-    int8_t*     __restrict__ down_xrot_s8, float* __restrict__ down_xsc,
-    float*      __restrict__ mlp_unrot_f32,  // optional (non-null ONLY when LoRA active!)
+    const half*  __restrict__ part_gate, const half* __restrict__ svh_gate, const LoraT* __restrict__ lora_gate,
+    const half*  __restrict__ part_up,   const half* __restrict__ svh_up,   const LoraT* __restrict__ lora_up,
+    const half*  __restrict__ down_suh,
+    int8_t*      __restrict__ down_xrot_s8, float* __restrict__ down_xsc,
+    float*       __restrict__ mlp_unrot_f32,  // optional (non-null ONLY when LoRA active!)
     int M, int sp_gate, int sp_up) {
     const int sp   = blockIdx.x;
     const int m    = blockIdx.y;
@@ -805,12 +942,26 @@ k_mg2_pf_swiglu_rot_s8(
             u[0] *= s0.x; u[1] *= s0.y; u[2] *= s1.x; u[3] *= s1.y;
         }
         if (lora_gate) {
-            const float4 lg = *reinterpret_cast<const float4*>(lora_gate + (size_t)m * FF + off);
-            g[0] += lg.x; g[1] += lg.y; g[2] += lg.z; g[3] += lg.w;
+            if constexpr (sizeof(LoraT) == 2) {
+                const uint2 pk = *reinterpret_cast<const uint2*>(lora_gate + (size_t)m * FF + off);
+                const float2 l0 = __half22float2(*reinterpret_cast<const half2*>(&pk.x));
+                const float2 l1 = __half22float2(*reinterpret_cast<const half2*>(&pk.y));
+                g[0] += l0.x; g[1] += l0.y; g[2] += l1.x; g[3] += l1.y;
+            } else {
+                const float4 lg = *reinterpret_cast<const float4*>(lora_gate + (size_t)m * FF + off);
+                g[0] += lg.x; g[1] += lg.y; g[2] += lg.z; g[3] += lg.w;
+            }
         }
         if (lora_up) {
-            const float4 lu = *reinterpret_cast<const float4*>(lora_up + (size_t)m * FF + off);
-            u[0] += lu.x; u[1] += lu.y; u[2] += lu.z; u[3] += lu.w;
+            if constexpr (sizeof(LoraT) == 2) {
+                const uint2 pk = *reinterpret_cast<const uint2*>(lora_up + (size_t)m * FF + off);
+                const float2 l0 = __half22float2(*reinterpret_cast<const half2*>(&pk.x));
+                const float2 l1 = __half22float2(*reinterpret_cast<const half2*>(&pk.y));
+                u[0] += l0.x; u[1] += l0.y; u[2] += l1.x; u[3] += l1.y;
+            } else {
+                const float4 lu = *reinterpret_cast<const float4*>(lora_up + (size_t)m * FF + off);
+                u[0] += lu.x; u[1] += lu.y; u[2] += lu.z; u[3] += lu.w;
+            }
         }
         float y[4];
 #pragma unroll

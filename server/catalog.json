@@ -7,6 +7,8 @@
            "legacy_model_id": "mistral5-nano", "platform": "cuda"},
     "mg": {"label": "Whizzfer Muse Glimmer 1.5", "script": "serve_mg.py", "available": true, "ctx_key": "mg_ctx",
            "legacy_model_id": "muse-glimmer-1.5-30b", "platform": "cuda"},
+    "q35": {"label": "Whizzfer Qwen3.5 / Ajax-9B (GGUF & EXL3 + Multi-LoRA)", "script": "serve_q35.py", "available": true,
+            "ctx_key": "ctx", "legacy_model_id": "ajax-9b", "platform": "cuda"},
     "mlx": {"label": "Whizzfer MLX (Apple Silicon)", "script": "serve_mlx.py", "available": true, "ctx_key": "mlx_ctx",
             "legacy_model_id": "mlx-custom", "python_native": true, "generic": true, "platform": "apple_silicon"},
     "mlx-cluster": {"label": "Whizzfer Cluster (Distributed MLX)", "script": "serve_mlx_cluster.py", "available": true,
@@ -209,6 +211,50 @@
                          "second_fixed_mb": 200, "kv_bytes_per_token": 3744, "kv_fixed_bytes": 215000000,
                          "ram_mb": 2000},
               "default_deployment": {"name": "muse-glimmer-1.5", "settings": {}},
+              "addons": []
+            }
+          ],
+          "addons": []
+        }
+      ]
+    },
+    {
+      "id": "qwen35", "label": "Qwen3.5 / Ajax-9B", "publisher": "Qwen · pewdsiepie", "platform": "cuda",
+      "models": [
+        {
+          "id": "ajax-9b", "label": "Ajax-9B (Qwen3.5-9B Hybrid GatedDeltaNet)", "publisher": "pewdsiepie · Qwen", "license": "Apache-2.0",
+          "modalities": ["text"], "params": "9B Dense (24x GatedDeltaNet + 8x FullAttn)", "context_max": 262144,
+          "description": "Qwen3.5-9B / pewdsiepie/Ajax-9B native CUDA engine supporting both Option A (GGUF Q4_K_M/Q8_0) and Option B (EXL3 trellis) with up to 2 simultaneous live composable LoRAs (ajax-adapter + S2S-OPSD) and continuous multi-slot batching.",
+          "variants": [
+            {
+              "id": "q4_k_m", "label": "Q4_K_M GGUF + Ajax LoRA (Option A)", "format": "GGUF (Q4_K_M + F32/FP16 Composable Multi-LoRA)",
+              "engines": ["q35"], "legacy_id": "ajax-9b", "dest_subdir": "ajax-9b-gguf",
+              "size_bytes": 6126359616,
+              "files": [
+                {"repo": "pewdsiepie/Ajax-9B-GGUF", "path": "ajax-base-Q4_K_M.gguf", "size_bytes": 5780098720},
+                {"repo": "pewdsiepie/Ajax-9B-GGUF", "path": "ajax-adapter-f32.gguf", "size_bytes": 346260896},
+                {"repo": "pewdsiepie/Ajax-9B", "path": "tokenizer.json", "size_bytes": 19989492},
+                {"repo": "pewdsiepie/Ajax-9B", "path": "chat_template.jinja", "size_bytes": 7756}
+              ],
+              "install": {"model": "ajax-base-Q4_K_M.gguf", "lora0": "ajax-adapter-f32.gguf", "tokenizer": "."},
+              "check": {"model": "gguf", "tokenizer": "dir:tokenizer.json,chat_template.jinja"},
+              "memory": {"gpus": 1, "weights_mb": 5800, "second_gpu_weights_mb": 0, "main_fixed_mb": 350,
+                         "second_fixed_mb": 0, "kv_bytes_per_token": 17408, "kv_fixed_bytes": 56000000,
+                         "ram_mb": 1024},
+              "default_deployment": {"name": "ajax-9b-gguf", "settings": {}},
+              "addons": []
+            },
+            {
+              "id": "exl3-4.25bpw", "label": "EXL3 4.25 bpw (Option B)", "format": "EXL3 (ExLlamaV3 Trellis + Composable Multi-LoRA)",
+              "engines": ["q35"], "dest_subdir": "ajax-9b-exl3",
+              "size_bytes": 5400000000,
+              "files": [],
+              "install": {"model": ".", "tokenizer": "."},
+              "check": {"model": "dir:tokenizer.json,config.json"},
+              "memory": {"gpus": 1, "weights_mb": 5200, "second_gpu_weights_mb": 0, "main_fixed_mb": 350,
+                         "second_fixed_mb": 0, "kv_bytes_per_token": 17408, "kv_fixed_bytes": 56000000,
+                         "ram_mb": 1024},
+              "default_deployment": {"name": "ajax-9b-exl3", "settings": {}},
               "addons": []
             }
           ],

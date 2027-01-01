@@ -14,6 +14,8 @@ struct Options {
     std::string lora_path;              // optional converted FP16 r=16 LoRA binary (mg2_lora.bin)
     int   max_ctx         = 262144;     // max context (262K fits in 650 MiB pure VRAM with KV_TQ3!)
     int   max_slots       = 1;          // concurrent KV cache slots (1..64) for continuous batching
+    int   gpu             = 0;          // CUDA device index (0-based within CUDA_VISIBLE_DEVICES)
+    int   alias_layers    = 0;          // 0 = full 52 layers; >0 = load first N layers and alias weights modulo N (for 8GB GPU testing)
     int   kv_mode         = 0;          // 0 = TQ3 (3-bit Hadamard Lloyd-Max, 2,600 B/tok), 1 = Q4_0 (3,744 B/tok), 2 = FP16
     int   swa_q8          = 0;          // 1 = store 39 SWA layers in Q8_0 (47 MiB vs 89 MiB FP16; saves 42 MiB VRAM!)
     int   use_dflash      = 1;          // 1 = load & use DFlash-2 drafter if draft_dir given

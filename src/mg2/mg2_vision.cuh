@@ -412,8 +412,8 @@ k_vit_rope2d_f16(half* __restrict__ q, half* __restrict__ k,
     }
 }
 
-// ULTRA-FAST FP16 Tensor Core Segmented ViT FlashAttention (VIT_HD=96 = 6 exact m16n8k16 tiles!)
-// 4 warps/CTA = 64 query patches/CTA (16 queries/warp), 14.3 KB bank-conflict-free SMEM -> ~20x faster than scalar!
+// ULTRA-FAST 2x-Rate FP16-Accum Tensor Core Segmented ViT FlashAttention (VIT_HD=96 = 6 exact m16n8k16 tiles!)
+// Writes FP16 out_f16 (12 MiB vs 24 MiB -> enables dual-stream ping-pong DMA overlap across all 50 ViT layers!)
 // Grid: dim3(VIT_NH=16, (N_p + 63) / 64), Block: 128 (4 warps).
 __global__ void __launch_bounds__(128, 3)
 k_vit_attn_tc(
@@ -422,7 +422,7 @@ k_vit_attn_tc(
     const half*    __restrict__ v_f16,     // [N_p, 16, 96]
     const int32_t* __restrict__ tok_seg0,  // [N_p] segment start index
     const int32_t* __restrict__ tok_seg1,  // [N_p] segment end index (exclusive)
-    float*         __restrict__ out_f32,   // [N_p, 1536]
+    half*          __restrict__ out_f16,   // [N_p, 1536] FP16!
     int N_p) {
     const int h      = blockIdx.x;
     const int q_base = blockIdx.y * 64;
@@ -516,8 +516,10 @@ k_vit_attn_tc(
         }
         __syncthreads();
 
-        // Q * K^T via FP16 TC
-        float s[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+        // Q * K^T via FP32-accum Tensor Cores (preserves exact ViT logit range!)
+        float s[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
 #pragma unroll
         for (int kt = 0; kt < 6; ++kt) {
             const int d0 = kt * 16 + tig * 2;
@@ -554,8 +556,8 @@ k_vit_attn_tc(
         mb1 = fmaxf(mb1, __shfl_xor_sync(0xffffffffu, mb1, 1)); mb1 = fmaxf(mb1, __shfl_xor_sync(0xffffffffu, mb1, 2));
 
         const float mn0 = fmaxf(m0, mb0), mn1 = fmaxf(m1, mb1);
-        const float corr0 = (m0 == -INFINITY) ? 0.0f : expf(m0 - mn0);
-        const float corr1 = (m1 == -INFINITY) ? 0.0f : expf(m1 - mn1);
+        const float corr0 = (m0 == -INFINITY) ? 0.0f : __expf(m0 - mn0);
+        const float corr1 = (m1 == -INFINITY) ? 0.0f : __expf(m1 - mn1);
         if (corr0 != 1.0f || corr1 != 1.0f) {
 #pragma unroll
             for (int dt = 0; dt < 12; ++dt) {
@@ -568,10 +570,10 @@ k_vit_attn_tc(
         uint32_t pa[2][4];
 #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
-            const float e0 = (s[nt][0] == -INFINITY) ? 0.0f : expf(s[nt][0] - mn0);
-            const float e1 = (s[nt][1] == -INFINITY) ? 0.0f : expf(s[nt][1] - mn0);
-            const float e2 = (s[nt][2] == -INFINITY) ? 0.0f : expf(s[nt][2] - mn1);
-            const float e3 = (s[nt][3] == -INFINITY) ? 0.0f : expf(s[nt][3] - mn1);
+            const float e0 = (s[nt][0] == -INFINITY) ? 0.0f : __expf(s[nt][0] - mn0);
+            const float e1 = (s[nt][1] == -INFINITY) ? 0.0f : __expf(s[nt][1] - mn0);
+            const float e2 = (s[nt][2] == -INFINITY) ? 0.0f : __expf(s[nt][2] - mn1);
+            const float e3 = (s[nt][3] == -INFINITY) ? 0.0f : __expf(s[nt][3] - mn1);
             lb0 += e0 + e1; lb1 += e2 + e3;
             const half2 p01 = __floats2half2_rn(e0, e1), p23 = __floats2half2_rn(e2, e3);
             pa[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const uint32_t*>(&p01);
@@ -582,7 +584,7 @@ k_vit_attn_tc(
         m0 = mn0; l0 = fmaf(l0, corr0, lb0);
         m1 = mn1; l1 = fmaf(l1, corr1, lb1);
 
-        // P * V via FP16 TC
+        // P * V via FP32-accum Tensor Cores
 #pragma unroll
         for (int dt = 0; dt < 12; ++dt) {
             const half* vp = &Vs(dt * 8 + g, 0);
@@ -599,19 +601,19 @@ k_vit_attn_tc(
     const float il0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float il1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
     if (v0) {
-        float* op = out_f32 + ((size_t)q0 * VIT_NH + h) * VIT_HD;
+        half* op = out_f16 + ((size_t)q0 * VIT_NH + h) * VIT_HD;
 #pragma unroll
         for (int dt = 0; dt < 12; ++dt) {
             const int d0 = dt * 8 + tig * 2;
-            op[d0] = o[dt][0] * il0; op[d0 + 1] = o[dt][1] * il0;
+            *reinterpret_cast<half2*>(op + d0) = __floats2half2_rn(o[dt][0] * il0, o[dt][1] * il0);
         }
     }
     if (v1) {
-        float* op = out_f32 + ((size_t)q1 * VIT_NH + h) * VIT_HD;
+        half* op = out_f16 + ((size_t)q1 * VIT_NH + h) * VIT_HD;
 #pragma unroll
         for (int dt = 0; dt < 12; ++dt) {
             const int d0 = dt * 8 + tig * 2;
-            op[d0] = o[dt][2] * il1; op[d0 + 1] = o[dt][3] * il1;
+            *reinterpret_cast<half2*>(op + d0) = __floats2half2_rn(o[dt][2] * il1, o[dt][3] * il1);
         }
     }
 }
@@ -702,14 +704,38 @@ struct VisionRunner {
         SafeTensors vst;
         if (!vst.open(vision_safetensors_path, err)) return false;
 
-        // Allocate temporary 24 MiB pinned DMA host staging buffer (freed on exit -> 0 persistent RAM/VRAM!)
+        // Allocate temporary 32 MiB pinned DMA host staging buffers (Slot A 9 MiB + Slot B 23 MiB, freed on exit!)
+        // Enables full 2-stream async ping-pong overlap across all 50 ViT layers (0 blocking cudaStreamSynchronize stalls!)
         uint8_t* h_pin = nullptr;
-        constexpr size_t PIN_BYTES = 24ULL * 1024 * 1024;
+        constexpr size_t PIN_A_BYTES = 9ULL  * 1024 * 1024;
+        constexpr size_t PIN_B_BYTES = 23ULL * 1024 * 1024;
+        constexpr size_t PIN_BYTES   = PIN_A_BYTES + PIN_B_BYTES;
         if (cudaHostAlloc(&h_pin, PIN_BYTES, cudaHostAllocWriteCombined) != cudaSuccess) {
             if (err) *err = "cudaHostAlloc failed for Vision pinned staging";
             return false;
         }
-        struct PinGuard { uint8_t* p; ~PinGuard() { if (p) cudaFreeHost(p); } } pguard{h_pin};
+        uint8_t* h_pin_A = h_pin;
+        uint8_t* h_pin_B = h_pin + PIN_A_BYTES;
+        cudaStream_t copy_st = nullptr;
+        cudaEvent_t ev_A_ready = nullptr, ev_B_ready = nullptr, ev_A_done = nullptr, ev_B_done = nullptr;
+        cudaStreamCreateWithFlags(&copy_st, cudaStreamNonBlocking);
+        cudaEventCreateWithFlags(&ev_A_ready, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&ev_B_ready, cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&ev_A_done,  cudaEventDisableTiming);
+        cudaEventCreateWithFlags(&ev_B_done,  cudaEventDisableTiming);
+        struct VisionGuard {
+            uint8_t* p;
+            cudaStream_t cst;
+            cudaEvent_t e0, e1, e2, e3;
+            ~VisionGuard() {
+                if (e0) cudaEventDestroy(e0);
+                if (e1) cudaEventDestroy(e1);
+                if (e2) cudaEventDestroy(e2);
+                if (e3) cudaEventDestroy(e3);
+                if (cst) cudaStreamDestroy(cst);
+                if (p) cudaFreeHost(p);
+            }
+        } pguard{h_pin, copy_st, ev_A_ready, ev_B_ready, ev_A_done, ev_B_done};
 
         // 1. Build window_index, reverse_indices, segment bounds, and 2D Axial RoPE tables (~0.3 ms on CPU)
         const int nwh = (grid_h + VIT_WIN_P - 1) / VIT_WIN_P;
@@ -847,87 +873,146 @@ struct VisionRunner {
         float* sc1 = sc0 + vit_sc_str;
         float* sc2 = sc1 + vit_sc_str;
 
-        // 4. Stream 50 ViT layers using WIDE_M=256 INT8-TC GEMMs + FP16-TC FlashAttention!
-        for (int l = 0; l < VIT_NLAY; ++l) {
-            const std::string pre = "model.vision_tower.layers." + std::to_string(l) + ".";
-            const bool is_full = ((l % 4) == 3) || (l == 49);
+        // 4. Dual-Stream Async Ping-Pong 50 ViT Layers (0 blocking stalls between Phase A & Phase B!)
+        //    d_phase layout (42 MiB <= 43.8+ MiB free):
+        //      [0..12 MiB)  : d_attn_out (FP16 [N_p, 1536])
+        //      [12..20 MiB) : d_slot_A (Phase A weights ~7.2 MiB)
+        //      [20..42 MiB) : d_slot_B (Phase B weights ~20.7 MiB)
+        {
+            const size_t attn_bytes = ((size_t)N_p * VIT_DIM * sizeof(half) + 255) & ~size_t(255);
+            half*    d_attn_out = (half*)d_phase;
+            uint8_t* d_slot_A   = d_phase + attn_bytes;
+            uint8_t* d_slot_B   = d_slot_A + 8ULL * 1024 * 1024;
 
-            // ---- Phase A: Attention (norm1 -> q/k/v [WIDE_M=256] -> 2D RoPE -> FP16-TC FlashAttn -> proj [WIDE_M=256] + res)
-            {
-                uint8_t* pcur = d_phase;
-                h_cur = h_pin;
-                float* d_attn_out = (float*)pcur; pcur += ((size_t)N_p * VIT_DIM * 4 + 255) & ~size_t(255);
+            auto load_dev_on = [&](const std::string& name, uint8_t*& hc, uint8_t*& dc, cudaStream_t dst_st, void** out_ptr) -> bool {
+                const STensor* t = vst.find(name);
+                if (!t) { if (err) *err = "missing vision tensor " + name; return false; }
+                const size_t aligned = (t->nbytes + 255) & ~size_t(255);
+                if (!vst.read(*t, hc, err)) return false;
+                void* dp = dc;
+                dc += aligned;
+                cudaMemcpyAsync(dp, hc, t->nbytes, cudaMemcpyHostToDevice, dst_st);
+                hc += aligned;
+                *out_ptr = dp;
+                return true;
+            };
+            auto load_exl3_on = [&](const std::string& pfx, uint8_t*& hc, uint8_t*& dc, cudaStream_t dst_st, Exl3Mat* out) -> bool {
+                const STensor* tr = vst.find(pfx + ".trellis");
+                if (!tr) { if (err) *err = "missing vision EXL3 " + pfx; return false; }
+                out->K = (int)tr->shape[0] * 16; out->N = (int)tr->shape[1] * 16; out->w16 = (int)tr->shape[2];
+                void *dtr = nullptr, *dsu = nullptr, *dsv = nullptr;
+                if (!load_dev_on(pfx + ".trellis", hc, dc, dst_st, &dtr)) return false;
+                if (!load_dev_on(pfx + ".suh",     hc, dc, dst_st, &dsu)) return false;
+                if (!load_dev_on(pfx + ".svh",     hc, dc, dst_st, &dsv)) return false;
+                out->trellis = (const uint32_t*)dtr; out->suh = (const half*)dsu; out->svh = (const half*)dsv;
+                return true;
+            };
+
+            struct PhaseAWts {
                 uint16_t *n1w = nullptr, *n1b = nullptr, *qb = nullptr, *kb = nullptr, *vb = nullptr, *pb = nullptr;
                 Exl3Mat mq, mk, mv, mp;
-                if (!load_dev(pre + "norm1.weight",     pcur, (void**)&n1w)) return false;
-                if (!load_dev(pre + "norm1.bias",       pcur, (void**)&n1b)) return false;
-                if (!load_exl3(pre + "attn.q_proj",     pcur, &mq))          return false;
-                if (!load_dev(pre + "attn.q_proj.bias", pcur, (void**)&qb))  return false;
-                if (!load_exl3(pre + "attn.k_proj",     pcur, &mk))          return false;
-                if (!load_dev(pre + "attn.k_proj.bias", pcur, (void**)&kb))  return false;
-                if (!load_exl3(pre + "attn.v_proj",     pcur, &mv))          return false;
-                if (!load_dev(pre + "attn.v_proj.bias", pcur, (void**)&vb))  return false;
-                if (!load_exl3(pre + "attn.proj",       pcur, &mp))          return false;
-                if (!load_dev(pre + "attn.proj.bias",   pcur, (void**)&pb))  return false;
+            };
+            struct PhaseBWts {
+                uint16_t *n2w = nullptr, *n2b = nullptr, *b1 = nullptr, *b2 = nullptr;
+                Exl3Mat m1, m2;
+            };
 
-                int8_t* x8_0 = d_xr_s8;
-                int8_t* x8_1 = x8_0 + (size_t)WIDE_M * VIT_DIM;
-                int8_t* x8_2 = x8_1 + (size_t)WIDE_M * VIT_DIM;
-                half* pq = d_part;
-                half* pk = pq + (size_t)WIDE_M * VIT_DIM;
-                half* pv = pk + (size_t)WIDE_M * VIT_DIM;
+            auto stage_phase_A = [&](int l, PhaseAWts& A) -> bool {
+                const std::string pre = "model.vision_tower.layers." + std::to_string(l) + ".";
+                uint8_t *hc = h_pin_A, *dc = d_slot_A;
+                if (!load_dev_on(pre + "norm1.weight",     hc, dc, copy_st, (void**)&A.n1w)) return false;
+                if (!load_dev_on(pre + "norm1.bias",       hc, dc, copy_st, (void**)&A.n1b)) return false;
+                if (!load_exl3_on(pre + "attn.q_proj",     hc, dc, copy_st, &A.mq))          return false;
+                if (!load_dev_on(pre + "attn.q_proj.bias", hc, dc, copy_st, (void**)&A.qb))  return false;
+                if (!load_exl3_on(pre + "attn.k_proj",     hc, dc, copy_st, &A.mk))          return false;
+                if (!load_dev_on(pre + "attn.k_proj.bias", hc, dc, copy_st, (void**)&A.kb))  return false;
+                if (!load_exl3_on(pre + "attn.v_proj",     hc, dc, copy_st, &A.mv))          return false;
+                if (!load_dev_on(pre + "attn.v_proj.bias", hc, dc, copy_st, (void**)&A.vb))  return false;
+                if (!load_exl3_on(pre + "attn.proj",       hc, dc, copy_st, &A.mp))          return false;
+                if (!load_dev_on(pre + "attn.proj.bias",   hc, dc, copy_st, (void**)&A.pb))  return false;
+                cudaEventRecord(ev_A_ready, copy_st);
+                return true;
+            };
+            auto stage_phase_B = [&](int l, PhaseBWts& B) -> bool {
+                const std::string pre = "model.vision_tower.layers." + std::to_string(l) + ".";
+                uint8_t *hc = h_pin_B, *dc = d_slot_B;
+                if (!load_dev_on(pre + "norm2.weight",  hc, dc, copy_st, (void**)&B.n2w)) return false;
+                if (!load_dev_on(pre + "norm2.bias",    hc, dc, copy_st, (void**)&B.n2b)) return false;
+                if (!load_exl3_on(pre + "mlp.fc1",      hc, dc, copy_st, &B.m1))          return false;
+                if (!load_dev_on(pre + "mlp.fc1.bias",  hc, dc, copy_st, (void**)&B.b1))  return false;
+                if (!load_exl3_on(pre + "mlp.fc2",      hc, dc, copy_st, &B.m2))          return false;
+                if (!load_dev_on(pre + "mlp.fc2.bias",  hc, dc, copy_st, (void**)&B.b2))  return false;
+                cudaEventRecord(ev_B_ready, copy_st);
+                return true;
+            };
+
+            PhaseAWts curA{};
+            PhaseBWts curB{};
+            if (!stage_phase_A(0, curA)) return false;
+
+            int8_t* x8_0 = d_xr_s8;
+            int8_t* x8_1 = x8_0 + (size_t)WIDE_M * VIT_DIM;
+            int8_t* x8_2 = x8_1 + (size_t)WIDE_M * VIT_DIM;
+            half* pq = d_part;
+            half* pk = pq + (size_t)WIDE_M * VIT_DIM;
+            half* pv = pk + (size_t)WIDE_M * VIT_DIM;
+
+            for (int l = 0; l < VIT_NLAY; ++l) {
+                const bool is_full = ((l % 4) == 3) || (l == 49);
+
+                // ---- Launch Layer l Phase A on compute stream (waits only for Slot A DMA)
+                cudaStreamWaitEvent(st, ev_A_ready, 0);
                 for (int off = 0; off < N_p; off += WIDE_M) {
                     const int cur = std::min(WIDE_M, N_p - off);
                     k_vit_layernorm_rot_s8<<<cur, 256, 0, st>>>(
-                        d_x, n1w, n1b, nullptr, mq.suh, x8_0, sc0, mk.suh, x8_1, sc1, mv.suh, x8_2, sc2, off, cur, 3);
+                        d_x, curA.n1w, curA.n1b, nullptr, curA.mq.suh, x8_0, sc0, curA.mk.suh, x8_1, sc1, curA.mv.suh, x8_2, sc2, off, cur, 3);
                     WideBatch wb; wb.rows = cur;
-                    wb.add(mq, x8_0, sc0, pq, 1); wb.add(mk, x8_1, sc1, pk, 1); wb.add(mv, x8_2, sc2, pv, 1);
+                    wb.add(curA.mq, x8_0, sc0, pq, 1); wb.add(curA.mk, x8_1, sc1, pk, 1); wb.add(curA.mv, x8_2, sc2, pv, 1);
                     run_exl3_wide_batch(st, wb);
-                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pq, mq.svh, qb, nullptr, d_q, off, cur, VIT_DIM, 0, 0);
-                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pk, mk.svh, kb, nullptr, d_k, off, cur, VIT_DIM, 0, 0);
-                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pv, mv.svh, vb, nullptr, d_v, off, cur, VIT_DIM, 0, 0);
+                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pq, curA.mq.svh, curA.qb, nullptr, d_q, off, cur, VIT_DIM, 0, 0);
+                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pk, curA.mk.svh, curA.kb, nullptr, d_k, off, cur, VIT_DIM, 0, 0);
+                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pv, curA.mv.svh, curA.vb, nullptr, d_v, off, cur, VIT_DIM, 0, 0);
                 }
                 k_vit_rope2d_f16<<<dim3(VIT_NH, N_p), 48, 0, st>>>(d_q, d_k, d_cos, d_sin, N_p);
                 k_vit_attn_tc<<<dim3(VIT_NH, (N_p + 63) / 64), 128, 0, st>>>(
                     d_q, d_k, d_v, is_full ? d_fs0 : d_ws0, is_full ? d_fs1 : d_ws1, d_attn_out, N_p);
                 for (int off = 0; off < N_p; off += WIDE_M) {
                     const int cur = std::min(WIDE_M, N_p - off);
-                    k_exl3_rot_in_s8_wide<<<dim3(1, cur), 256, 0, st>>>(
-                        d_attn_out + (size_t)off * VIT_DIM, mp.suh, x8_0, sc0, VIT_DIM, 1);
-                    WideBatch wb; wb.rows = cur; wb.add(mp, x8_0, sc0, pq, 1);
+                    k_exl3_rot_in_s8_wide<half><<<dim3(1, cur), 256, 0, st>>>(
+                        d_attn_out + (size_t)off * VIT_DIM, curA.mp.suh, x8_0, sc0, VIT_DIM, 1);
+                    WideBatch wb; wb.rows = cur; wb.add(curA.mp, x8_0, sc0, pq, 1);
                     run_exl3_wide_batch(st, wb);
-                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pq, mp.svh, pb, d_x, nullptr, off, cur, VIT_DIM, 0, /*add_res=*/1);
+                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(pq, curA.mp.svh, curA.pb, d_x, nullptr, off, cur, VIT_DIM, 0, /*add_res=*/1);
                 }
-                cudaStreamSynchronize(st);
-            }
+                cudaEventRecord(ev_A_done, st);
 
-            // ---- Phase B: MLP (norm2 -> fc1 [WIDE_M=256] + GELU -> fc2 [WIDE_M=256] + residual)
-            {
-                uint8_t* pcur = d_phase;
-                h_cur = h_pin;
-                uint16_t *n2w = nullptr, *n2b = nullptr, *b1 = nullptr, *b2 = nullptr;
-                Exl3Mat m1, m2;
-                if (!load_dev(pre + "norm2.weight",    pcur, (void**)&n2w)) return false;
-                if (!load_dev(pre + "norm2.bias",      pcur, (void**)&n2b)) return false;
-                if (!load_exl3(pre + "mlp.fc1",        pcur, &m1))          return false;
-                if (!load_dev(pre + "mlp.fc1.bias",    pcur, (void**)&b1))  return false;
-                if (!load_exl3(pre + "mlp.fc2",        pcur, &m2))          return false;
-                if (!load_dev(pre + "mlp.fc2.bias",    pcur, (void**)&b2))  return false;
+                // ---- Overlap: while GPU runs Phase A, read & DMA Layer l Phase B into Slot B!
+                if (l > 0) cudaEventSynchronize(ev_B_done);
+                if (!stage_phase_B(l, curB)) return false;
 
+                // ---- Launch Layer l Phase B on compute stream (waits only for Slot B DMA)
+                cudaStreamWaitEvent(st, ev_B_ready, 0);
                 for (int off = 0; off < N_p; off += WIDE_M) {
                     const int cur = std::min(WIDE_M, N_p - off);
                     k_vit_layernorm_rot_s8<<<cur, 256, 0, st>>>(
-                        d_x, n2w, n2b, nullptr, m1.suh, d_xr_s8, sc0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, off, cur, 1);
-                    WideBatch wf1; wf1.rows = cur; wf1.add(m1, d_xr_s8, sc0, d_part, 1);
+                        d_x, curB.n2w, curB.n2b, nullptr, curB.m1.suh, d_xr_s8, sc0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, off, cur, 1);
+                    WideBatch wf1; wf1.rows = cur; wf1.add(curB.m1, d_xr_s8, sc0, d_part, 1);
                     run_exl3_wide_batch(st, wf1);
                     k_vit_fc1_gelu_rot_s8<<<cur, 256, 0, st>>>(
-                        d_part, m1.svh, b1, m2.suh, d_xr_s8, sc0, cur, VIT_FF);
-                    WideBatch wf2; wf2.rows = cur; wf2.add(m2, d_xr_s8, sc0, d_part, 1);
+                        d_part, curB.m1.svh, curB.b1, curB.m2.suh, d_xr_s8, sc0, cur, VIT_FF);
+                    WideBatch wf2; wf2.rows = cur; wf2.add(curB.m2, d_xr_s8, sc0, d_part, 1);
                     run_exl3_wide_batch(st, wf2);
-                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(d_part, m2.svh, b2, d_x, nullptr, off, cur, VIT_DIM, 0, /*add_res=*/1);
+                    k_vit_unrot_op<<<dim3(VIT_DIM / 128, cur), 32, 0, st>>>(d_part, curB.m2.svh, curB.b2, d_x, nullptr, off, cur, VIT_DIM, 0, /*add_res=*/1);
                 }
-                cudaStreamSynchronize(st);
+                cudaEventRecord(ev_B_done, st);
+
+                // ---- Overlap: while GPU runs Phase B, read & DMA Layer l+1 Phase A into Slot A!
+                if (l + 1 < VIT_NLAY) {
+                    cudaEventSynchronize(ev_A_done);
+                    if (!stage_phase_A(l + 1, curA)) return false;
+                }
             }
+            cudaStreamSynchronize(st);
         }
 
         // 5. Reverse window order + ln_post + 2x2 pixel_shuffle [N_tok, 6144]!

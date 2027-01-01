@@ -35,6 +35,8 @@ int main(int argc, char** argv) {
         else if (a == "--lora-scale") opt.lora_scale = std::stof(next());
         else if (a == "--ctx") opt.max_ctx = std::stoi(next());
         else if (a == "--slots") opt.max_slots = std::stoi(next());
+        else if (a == "--gpu") opt.gpu = std::stoi(next());
+        else if (a == "--alias-layers") opt.alias_layers = std::stoi(next());
         else if (a == "--kv") {
             std::string m = next();
             if (m == "tq3") opt.kv_mode = 0;

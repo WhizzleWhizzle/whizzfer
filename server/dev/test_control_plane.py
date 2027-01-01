@@ -307,8 +307,9 @@ class ConcurrentGatewayAndAuthTest(ControlPlaneBase):
         # /api/models returns catalog + installs + fit
         c, lib, _ = _http(self.UI_PORT, "GET", "/api/models")
         self.assertEqual(c, 200)
-        self.assertEqual(len(lib["families"]), 3)
+        self.assertEqual(len(lib["families"]), 4)
         self.assertIn("muse-glimmer", {f["id"] for f in lib["families"]})
+        self.assertIn("qwen35", {f["id"] for f in lib["families"]})
 
         # API key enforcement
         c, krec, _ = _http(self.UI_PORT, "POST", "/api/keys", {"label": "CI test"})

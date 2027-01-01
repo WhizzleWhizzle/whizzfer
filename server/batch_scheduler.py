@@ -464,6 +464,103 @@ class M5BatchAdapter(EngineAdapter):
         return [int(out_t[i]) for i in range(b)], [bool(out_e[i]) for i in range(b)]
 
 
+class Q35BatchAdapter(EngineAdapter):
+    """ctypes adapter for Whizzfer q35 (Qwen3.5-9B / Ajax-9B GGUF & EXL3 + Multi-LoRA, libq35.so / q35.dll)."""
+
+    backend = "q35"
+
+    def __init__(self, lib, handle, eos_ids=(248046, 248044), lock=None):
+        self.lib = L = lib
+        self.h = handle
+        self.eos_ids = frozenset(int(x) for x in eos_ids)
+        self.lock = lock
+
+        L.q35_last_error.restype = ctypes.c_char_p
+        L.q35_max_ctx.restype = ctypes.c_int
+        L.q35_max_ctx.argtypes = [ctypes.c_void_p]
+        L.q35_max_slots.restype = ctypes.c_int
+        L.q35_max_slots.argtypes = [ctypes.c_void_p]
+        L.q35_slot_reset.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q35_slot_pos.restype = ctypes.c_int
+        L.q35_slot_pos.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q35_slot_cur_tok.restype = ctypes.c_int
+        L.q35_slot_cur_tok.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        L.q35_slot_history.restype = ctypes.c_int
+        L.q35_slot_history.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        L.q35_slot_set_sampling.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_uint32
+        ]
+        L.q35_slot_fork.restype = ctypes.c_int
+        L.q35_slot_fork.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.q35_slot_prefill_chunk.restype = ctypes.c_int
+        L.q35_slot_prefill_chunk.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.c_int
+        ]
+        L.q35_decode_batch.restype = ctypes.c_int
+        L.q35_decode_batch.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ]
+
+        self._max_slots = int(L.q35_max_slots(self.h))
+        self._max_ctx = int(L.q35_max_ctx(self.h))
+
+    def max_slots(self):
+        return self._max_slots
+
+    def max_ctx(self):
+        return self._max_ctx
+
+    def supports_sampling(self):
+        return True
+
+    def supports_spec(self):
+        return False
+
+    def last_error(self):
+        raw = self.lib.q35_last_error()
+        return raw.decode("utf-8", "replace") if raw else ""
+
+    def slot_reset(self, slot):
+        self.lib.q35_slot_reset(self.h, int(slot))
+
+    def slot_pos(self, slot):
+        return int(self.lib.q35_slot_pos(self.h, int(slot)))
+
+    def slot_history(self, slot):
+        n = int(self.lib.q35_slot_history(self.h, int(slot), None, 0))
+        if n <= 0:
+            return []
+        buf = (ctypes.c_int * n)()
+        self.lib.q35_slot_history(self.h, int(slot), buf, n)
+        return list(buf[:n])
+
+    def slot_set_sampling(self, slot, temperature, top_p, top_k, seed):
+        self.lib.q35_slot_set_sampling(
+            self.h, int(slot), float(temperature), float(top_p), int(top_k), int(seed) & 0xFFFFFFFF
+        )
+
+    def slot_fork(self, src_slot, dst_slot, n_prefix):
+        return int(self.lib.q35_slot_fork(self.h, int(src_slot), int(dst_slot), int(n_prefix)))
+
+    def slot_prefill_chunk(self, slot, toks, pos0, compute_logits, claim_spec):
+        n = len(toks)
+        arr = (ctypes.c_int * n)(*toks)
+        return int(self.lib.q35_slot_prefill_chunk(
+            self.h, int(slot), arr, n, int(pos0), 1 if compute_logits else 0
+        ))
+
+    def decode_batch(self, slots, eos_ids):
+        b = len(slots)
+        s_arr = (ctypes.c_int * b)(*[int(s) for s in slots])
+        out_t = (ctypes.c_int * b)()
+        out_e = (ctypes.c_int * b)()
+        r = int(self.lib.q35_decode_batch(self.h, s_arr, b, out_t, out_e))
+        if r < 0:
+            raise RuntimeError(f"q35_decode_batch failed: {self.last_error()}")
+        return [int(out_t[i]) for i in range(b)], [bool(out_e[i]) for i in range(b)]
+
+
 # ------------------------------------------------------------------ request handle & scheduler
 def _common_prefix_len(a, b):
     m = min(len(a), len(b))

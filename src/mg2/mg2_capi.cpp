@@ -106,6 +106,8 @@ MG_API void* mg_create(const char* kv_text) {
             else if (k == "lora_scale") h->opt.lora_scale = F();
             else if (k == "ctx") h->opt.max_ctx = I();
             else if (k == "max_slots") h->opt.max_slots = I();
+            else if (k == "gpu") h->opt.gpu = I();
+            else if (k == "alias_layers") h->opt.alias_layers = I();
             else if (k == "kv") {
                 if (v == "tq3") h->opt.kv_mode = 0;
                 else if (v == "q4") h->opt.kv_mode = 1;

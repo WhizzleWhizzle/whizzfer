@@ -166,19 +166,26 @@ __device__ __constant__ float c_rope_inv_freq[64] = {
 };
 
 // ---- Optimal 3-bit Gaussian Lloyd-Max codebook (unit variance, cos = 0.9826, MSE = 0.0345)
-__device__ __constant__ float c_tq3_lut[8] = {
-    -2.151945f, -1.343909f, -0.756005f, -0.245094f,
-    +0.245094f, +0.756005f, +1.343909f, +2.151945f
-};
-
+// Direct sign-magnitude encoding: lo2 = mag in {0..3} -> {0.245094, 0.756005, 1.343909, 2.151945}; hi1 = sign (1 if z < 0).
+// Enables zero-scale warp-register half2 pair LUT (__shfl_sync) + 1-inst sign XOR in attention!
 __device__ __forceinline__ uint32_t quant_tq3_scalar(float z) {
-    if (z < 0.0f) {
-        return (z < -1.049957f) ? ((z < -1.747927f) ? 0u : 1u)
-                                : ((z < -0.500550f) ? 2u : 3u);
-    } else {
-        return (z >  1.049957f) ? ((z >  1.747927f) ? 7u : 6u)
-                                : ((z >  0.500550f) ? 5u : 4u);
-    }
+    const float az = fabsf(z);
+    const uint32_t mag = (az > 1.049957f) ? ((az > 1.747927f) ? 3u : 2u)
+                                          : ((az > 0.500550f) ? 1u : 0u);
+    return mag | ((z < 0.0f) ? 4u : 0u);
+}
+
+// Build warp-register 16-entry half2 magnitude-pair LUT (lane & 15 -> {m[lo2], m[hi2]})
+__device__ __forceinline__ uint32_t make_tq3_pair_lut(int lane) {
+    constexpr uint16_t kMag[4] = {0x33D8u, 0x3A0Cu, 0x3D60u, 0x404Eu};  // fp16({0.245094, 0.756005, 1.343909, 2.151945})
+    return (uint32_t)kMag[lane & 3] | ((uint32_t)kMag[(lane >> 2) & 3] << 16);
+}
+
+// Decode 2 TQ3 sign-magnitude elements -> packed half2 (100% warp-uniform SHFL + 1-inst sign XOR!)
+__device__ __forceinline__ uint32_t decode_tq3_pair(uint32_t tq3_lut, uint32_t nib4, uint32_t sg2) {
+    const uint32_t mag2 = __shfl_sync(0xffffffffu, tq3_lut, (int)nib4, 16);
+    const uint32_t sgn2 = ((sg2 & 3u) * 0x40008000u) & 0x80008000u;
+    return mag2 ^ sgn2;
 }
 
 // Store one 128-dim head (4 floats per lane in a 32-thread warp!) into TQ3 arrays at `[slot, kh]`.
@@ -474,11 +481,14 @@ k_mg2_attn_tc(
     const half* q0p = (MODE == 1) ? (qrow + g * HD)       : (my_sQ + g * 136);
     const half* q1p = (MODE == 1) ? (qrow + (g + 8) * HD) : (my_sQ + (g + 8) * 136);
 
-    // Separate Ks[32][136] (8704 B) + Vs[128][40] + 16-half bank-shift (10272 B) -> 100% coalesced + ZERO bank conflicts for BOTH 4-seg & 8-seg!
-    __shared__ half sK[32 * 136];
-    __shared__ half sV[128 * 40 + 16];
+    // Separate Ks[32][136] (8704 B) + Vs[128][40] + 16-half bank-shift (10272 B) + factored TQ3 scales (256 B)
+    __shared__ half  sK[32 * 136];
+    __shared__ half  sV[128 * 40 + 16];
+    __shared__ float sKsc[32];
+    __shared__ float sVsc[32];
     auto Ks = [&](int ii, int d) -> half& { return sK[ii * 136 + d]; };
     auto Vs = [&](int d, int ii) -> half& { return sV[d * 40 + ((d >> 4) << 1) + ii]; };
+    const uint32_t tq3_lut = (!IS_SWA && KV_TYPE == 2) ? make_tq3_pair_lut(lane) : 0u;
 
     float m0 = -INFINITY, m1 = -INFINITY;
     float l0 = 0.0f, l1 = 0.0f;
@@ -486,25 +496,50 @@ k_mg2_attn_tc(
 #pragma unroll
     for (int dt = 0; dt < 16; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
 
-    // 16-element-per-thread parallel K/V loaders for 512t prefill (256t K + 256t V -> HALF work/thread & HALF CTAs = 4x faster!)
+    // 16-element-per-thread parallel K/V loaders for 512t prefill (256t K + 256t V -> HALF work/thread & HALF CTAs!)
     auto load_k_tile16 = [&](int t_idx, int k0, int cnt) {
         const int ii   = t_idx >> 3;   // 0..31
         const int seg8 = t_idx & 7;    // 0..7 (each = 16 dims!)
         const int seg4 = seg8 >> 1;    // 0..3
         const int hlf  = seg8 & 1;     // 0 or 1
         const int d0   = seg8 * 16;
+        const bool valid = (ii < cnt);
         half* kdst = &Ks(ii, d0);
-        if (ii < cnt) {
+        if constexpr (!IS_SWA && KV_TYPE == 2) {
+            const size_t hidx = (size_t)(k0 + ii) * NKVH + kh;
+            if (seg8 == 0) sKsc[ii] = valid ? __half2float(__ldg(glb_kv.k_sc + hidx)) : 0.0f;
+            const uint32_t lw = valid ? __ldg(glb_kv.k_lo2 + hidx * 8 + seg8) : 0u;
+            const uint32_t hw = valid ? (__ldg(glb_kv.k_hi1 + hidx * 4 + seg4) >> (hlf * 16)) : 0u;
+            uint4 pk0, pk1;
+            const uint32_t msk = valid ? 0xFFFFFFFFu : 0u;
+            pk0.x = decode_tq3_pair(tq3_lut, (lw >>  0) & 0xFu, (hw >>  0) & 3u) & msk;
+            pk0.y = decode_tq3_pair(tq3_lut, (lw >>  4) & 0xFu, (hw >>  2) & 3u) & msk;
+            pk0.z = decode_tq3_pair(tq3_lut, (lw >>  8) & 0xFu, (hw >>  4) & 3u) & msk;
+            pk0.w = decode_tq3_pair(tq3_lut, (lw >> 12) & 0xFu, (hw >>  6) & 3u) & msk;
+            pk1.x = decode_tq3_pair(tq3_lut, (lw >> 16) & 0xFu, (hw >>  8) & 3u) & msk;
+            pk1.y = decode_tq3_pair(tq3_lut, (lw >> 20) & 0xFu, (hw >> 10) & 3u) & msk;
+            pk1.z = decode_tq3_pair(tq3_lut, (lw >> 24) & 0xFu, (hw >> 12) & 3u) & msk;
+            pk1.w = decode_tq3_pair(tq3_lut, (lw >> 28) & 0xFu, (hw >> 14) & 3u) & msk;
+            reinterpret_cast<uint4*>(kdst)[0] = pk0;
+            reinterpret_cast<uint4*>(kdst)[1] = pk1;
+            return;
+        }
+        if (valid) {
             const int p = k0 + ii;
             if constexpr (IS_SWA) {
                 const int slot = p % SWA_RING;
                 const size_t hidx = (size_t)slot * NKVH + kh;
                 if (swa_kv.use_q8) {
-                    const float sc = __half2float(swa_kv.k_sc[hidx * 4 + seg4]);
-                    const int8_t* kp = swa_kv.k_q8 + hidx * HD + d0;
+                    const float sc = __half2float(__ldg(swa_kv.k_sc + hidx * 4 + seg4));
+                    const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(swa_kv.k_q8 + hidx * HD + d0));
+                    const uint32_t ws[4] = {q4.x, q4.y, q4.z, q4.w};
+                    half2* kd2 = reinterpret_cast<half2*>(kdst);
 #pragma unroll
-                    for (int i = 0; i < 16; i += 2)
-                        *reinterpret_cast<half2*>(kdst + i) = __floats2half2_rn((float)kp[i] * sc, (float)kp[i + 1] * sc);
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t u = ws[w];
+                        kd2[w * 2 + 0] = __floats2half2_rn((float)(int8_t)(u & 0xFFu) * sc, (float)(int8_t)((u >> 8) & 0xFFu) * sc);
+                        kd2[w * 2 + 1] = __floats2half2_rn((float)(int8_t)((u >> 16) & 0xFFu) * sc, (float)(int8_t)(u >> 24) * sc);
+                    }
                 } else {
                     const half* ksrc = swa_kv.K + hidx * HD + d0;
                     ((uint4*)kdst)[0] = ((const uint4*)ksrc)[0]; ((uint4*)kdst)[1] = ((const uint4*)ksrc)[1];
@@ -512,32 +547,6 @@ k_mg2_attn_tc(
             } else if constexpr (KV_TYPE == 0) {
                 const half* ksrc = glb_kv.k_f16 + ((size_t)p * NKVH + kh) * HD + d0;
                 ((uint4*)kdst)[0] = ((const uint4*)ksrc)[0]; ((uint4*)kdst)[1] = ((const uint4*)ksrc)[1];
-            } else if constexpr (KV_TYPE == 2) {
-                const size_t hidx = (size_t)p * NKVH + kh;
-                const float sc = __half2float(__ldg(glb_kv.k_sc + hidx));
-                const uint32_t m0 = __half_as_ushort(__float2half_rn(0.245094f * sc));
-                const uint32_t m1 = __half_as_ushort(__float2half_rn(0.756005f * sc));
-                const uint32_t m2 = __half_as_ushort(__float2half_rn(1.343909f * sc));
-                const uint32_t m3 = __half_as_ushort(__float2half_rn(2.151945f * sc));
-                const uint32_t n01 = (m3 | 0x8000u) | ((m2 | 0x8000u) << 16);
-                const uint32_t n23 = (m1 | 0x8000u) | ((m0 | 0x8000u) << 16);
-                const uint32_t p01 = m0 | (m1 << 16);
-                const uint32_t p23 = m2 | (m3 << 16);
-                const uint32_t lw = __ldg(glb_kv.k_lo2 + hidx * 8 + seg8);
-                const uint32_t hw = __ldg(glb_kv.k_hi1 + hidx * 4 + seg4) >> (hlf * 16);
-                uint32_t* kdst32 = reinterpret_cast<uint32_t*>(kdst);
-                auto dec1 = [&](uint32_t l2, uint32_t sg) -> uint32_t {
-                    const uint32_t r0 = (l2 & 2u) ? n23 : n01;
-                    const uint32_t r1 = (l2 & 2u) ? p23 : p01;
-                    const uint32_t pr = sg ? r1 : r0;
-                    return (l2 & 1u) ? (pr >> 16) : (pr & 0xFFFFu);
-                };
-#pragma unroll
-                for (int i = 0; i < 16; i += 2) {
-                    const uint32_t a = dec1((lw >> (2 * i)) & 3u, (hw >> i) & 1u);
-                    const uint32_t b = dec1((lw >> (2 * i + 2)) & 3u, (hw >> (i + 1)) & 1u);
-                    kdst32[i >> 1] = a | (b << 16);
-                }
             } else {
                 const size_t hidx = (size_t)p * NKVH + kh;
                 const float sc = __half2float(__ldg(glb_kv.k_s4 + hidx * 4 + seg4));
@@ -564,16 +573,38 @@ k_mg2_attn_tc(
         const int seg4 = seg8 >> 1;
         const int hlf  = seg8 & 1;
         const int d0   = seg8 * 16;
-        if (ii < cnt) {
+        const bool valid = (ii < cnt);
+        if constexpr (!IS_SWA && KV_TYPE == 2) {
+            const size_t hidx = (size_t)(k0 + ii) * NKVH + kh;
+            if (seg8 == 0) sVsc[ii] = valid ? __half2float(__ldg(glb_kv.v_sc + hidx)) : 0.0f;
+            const uint32_t lw = valid ? __ldg(glb_kv.v_lo2 + hidx * 8 + seg8) : 0u;
+            const uint32_t hw = valid ? (__ldg(glb_kv.v_hi1 + hidx * 4 + seg4) >> (hlf * 16)) : 0u;
+            const uint32_t msk = valid ? 0xFFFFFFFFu : 0u;
+#pragma unroll
+            for (int i = 0; i < 16; i += 2) {
+                const uint32_t v2 = decode_tq3_pair(tq3_lut, (lw >> (2 * i)) & 0xFu, (hw >> i) & 3u) & msk;
+                Vs(d0 + i + 0, ii) = __ushort_as_half((uint16_t)v2);
+                Vs(d0 + i + 1, ii) = __ushort_as_half((uint16_t)(v2 >> 16));
+            }
+            return;
+        }
+        if (valid) {
             const int p = k0 + ii;
             if constexpr (IS_SWA) {
                 const int slot = p % SWA_RING;
                 const size_t hidx = (size_t)slot * NKVH + kh;
                 if (swa_kv.use_q8) {
-                    const float sc = __half2float(swa_kv.v_sc[hidx * 4 + seg4]);
-                    const int8_t* vp = swa_kv.v_q8 + hidx * HD + d0;
+                    const float sc = __half2float(__ldg(swa_kv.v_sc + hidx * 4 + seg4));
+                    const uint4 q4 = __ldg(reinterpret_cast<const uint4*>(swa_kv.v_q8 + hidx * HD + d0));
+                    const uint32_t ws[4] = {q4.x, q4.y, q4.z, q4.w};
 #pragma unroll
-                    for (int k = 0; k < 16; ++k) Vs(d0 + k, ii) = __float2half_rn((float)vp[k] * sc);
+                    for (int w = 0; w < 4; ++w) {
+                        const uint32_t u = ws[w];
+                        Vs(d0 + w * 4 + 0, ii) = __float2half_rn((float)(int8_t)(u & 0xFFu) * sc);
+                        Vs(d0 + w * 4 + 1, ii) = __float2half_rn((float)(int8_t)((u >> 8) & 0xFFu) * sc);
+                        Vs(d0 + w * 4 + 2, ii) = __float2half_rn((float)(int8_t)((u >> 16) & 0xFFu) * sc);
+                        Vs(d0 + w * 4 + 3, ii) = __float2half_rn((float)(int8_t)(u >> 24) * sc);
+                    }
                 } else {
                     const uint4* vsrc = reinterpret_cast<const uint4*>(swa_kv.V + hidx * HD + d0);
 #pragma unroll
@@ -601,28 +632,6 @@ k_mg2_attn_tc(
                         Vs(d0 + g8 * 8 + j * 2 + 1, ii) = __high2half(h2);
                     }
                 }
-            } else if constexpr (KV_TYPE == 2) {
-                const size_t hidx = (size_t)p * NKVH + kh;
-                const float sc = __half2float(__ldg(glb_kv.v_sc + hidx));
-                const uint32_t m0 = __half_as_ushort(__float2half_rn(0.245094f * sc));
-                const uint32_t m1 = __half_as_ushort(__float2half_rn(0.756005f * sc));
-                const uint32_t m2 = __half_as_ushort(__float2half_rn(1.343909f * sc));
-                const uint32_t m3 = __half_as_ushort(__float2half_rn(2.151945f * sc));
-                const uint32_t n01 = (m3 | 0x8000u) | ((m2 | 0x8000u) << 16);
-                const uint32_t n23 = (m1 | 0x8000u) | ((m0 | 0x8000u) << 16);
-                const uint32_t p01 = m0 | (m1 << 16);
-                const uint32_t p23 = m2 | (m3 << 16);
-                const uint32_t lw = __ldg(glb_kv.v_lo2 + hidx * 8 + seg8);
-                const uint32_t hw = __ldg(glb_kv.v_hi1 + hidx * 4 + seg4) >> (hlf * 16);
-#pragma unroll
-                for (int i = 0; i < 16; ++i) {
-                    const uint32_t l2 = (lw >> (2 * i)) & 3u;
-                    const uint32_t sg = (hw >> i) & 1u;
-                    const uint32_t r0 = (l2 & 2u) ? n23 : n01;
-                    const uint32_t r1 = (l2 & 2u) ? p23 : p01;
-                    const uint32_t pr = sg ? r1 : r0;
-                    Vs(d0 + i, ii) = __ushort_as_half((l2 & 1u) ? (uint16_t)(pr >> 16) : (uint16_t)pr);
-                }
             } else {
                 const size_t hidx = (size_t)p * NKVH + kh;
                 const float sc = __half2float(__ldg(glb_kv.v_s4 + hidx * 4 + seg4));
@@ -643,22 +652,58 @@ k_mg2_attn_tc(
         }
     };
 
-    // Fast FP16-LUT TQ3 decode directly to Ks (ONLY 4 float->half converts/seg + XOR sign bit, ZERO tmp[32] regs!)
+    // Factored-scale warp-LUT TQ3 decode directly to Ks (2 insts/elem, coalesced STS.128, ZERO scale ALU!)
     auto load_k_tile = [&](int t_idx, int k0, int cnt) {
         const int ii  = t_idx >> 2;
         const int seg = t_idx & 3;
+        const bool valid = (ii < cnt);
         half* kdst = &Ks(ii, seg * 32);
-        if (ii < cnt) {
+        if constexpr (!IS_SWA && KV_TYPE == 2) {
+            const size_t hidx = (size_t)(k0 + ii) * NKVH + kh;
+            if (seg == 0) sKsc[ii] = valid ? __half2float(__ldg(glb_kv.k_sc + hidx)) : 0.0f;
+            const uint2 lo = valid ? __ldg(reinterpret_cast<const uint2*>(glb_kv.k_lo2 + hidx * 8 + seg * 2)) : make_uint2(0u, 0u);
+            const uint32_t hi = valid ? __ldg(glb_kv.k_hi1 + hidx * 4 + seg) : 0u;
+            const uint32_t msk = valid ? 0xFFFFFFFFu : 0u;
+            const uint32_t los[2] = {lo.x, lo.y};
+            uint4* kdst4 = reinterpret_cast<uint4*>(kdst);
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint32_t lw = los[w];
+                const uint32_t hw = (w == 0) ? hi : (hi >> 16);
+                uint4 pk0, pk1;
+                pk0.x = decode_tq3_pair(tq3_lut, (lw >>  0) & 0xFu, (hw >>  0) & 3u) & msk;
+                pk0.y = decode_tq3_pair(tq3_lut, (lw >>  4) & 0xFu, (hw >>  2) & 3u) & msk;
+                pk0.z = decode_tq3_pair(tq3_lut, (lw >>  8) & 0xFu, (hw >>  4) & 3u) & msk;
+                pk0.w = decode_tq3_pair(tq3_lut, (lw >> 12) & 0xFu, (hw >>  6) & 3u) & msk;
+                pk1.x = decode_tq3_pair(tq3_lut, (lw >> 16) & 0xFu, (hw >>  8) & 3u) & msk;
+                pk1.y = decode_tq3_pair(tq3_lut, (lw >> 20) & 0xFu, (hw >> 10) & 3u) & msk;
+                pk1.z = decode_tq3_pair(tq3_lut, (lw >> 24) & 0xFu, (hw >> 12) & 3u) & msk;
+                pk1.w = decode_tq3_pair(tq3_lut, (lw >> 28) & 0xFu, (hw >> 14) & 3u) & msk;
+                kdst4[w * 2 + 0] = pk0;
+                kdst4[w * 2 + 1] = pk1;
+            }
+            return;
+        }
+        if (valid) {
             const int p = k0 + ii;
             if constexpr (IS_SWA) {
                 const int slot = p % SWA_RING;
                 const size_t hidx = (size_t)slot * NKVH + kh;
                 if (swa_kv.use_q8) {
-                    const float sc = __half2float(swa_kv.k_sc[hidx * 4 + seg]);
-                    const int8_t* kp = swa_kv.k_q8 + hidx * HD + seg * 32;
+                    const float sc = __half2float(__ldg(swa_kv.k_sc + hidx * 4 + seg));
+                    const uint4* qp = reinterpret_cast<const uint4*>(swa_kv.k_q8 + hidx * HD + seg * 32);
+                    half2* kd2 = reinterpret_cast<half2*>(kdst);
 #pragma unroll
-                    for (int i = 0; i < 32; i += 2)
-                        *reinterpret_cast<half2*>(kdst + i) = __floats2half2_rn((float)kp[i] * sc, (float)kp[i + 1] * sc);
+                    for (int g = 0; g < 2; ++g) {
+                        const uint4 q4 = __ldg(qp + g);
+                        const uint32_t ws[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const uint32_t u = ws[w];
+                            kd2[g * 8 + w * 2 + 0] = __floats2half2_rn((float)(int8_t)(u & 0xFFu) * sc, (float)(int8_t)((u >> 8) & 0xFFu) * sc);
+                            kd2[g * 8 + w * 2 + 1] = __floats2half2_rn((float)(int8_t)((u >> 16) & 0xFFu) * sc, (float)(int8_t)(u >> 24) * sc);
+                        }
+                    }
                 } else {
                     const half* ksrc = swa_kv.K + hidx * HD + seg * 32;
                     ((uint4*)kdst)[0] = ((const uint4*)ksrc)[0]; ((uint4*)kdst)[1] = ((const uint4*)ksrc)[1];
@@ -668,36 +713,6 @@ k_mg2_attn_tc(
                 const half* ksrc = glb_kv.k_f16 + ((size_t)p * NKVH + kh) * HD + seg * 32;
                 ((uint4*)kdst)[0] = ((const uint4*)ksrc)[0]; ((uint4*)kdst)[1] = ((const uint4*)ksrc)[1];
                 ((uint4*)kdst)[2] = ((const uint4*)ksrc)[2]; ((uint4*)kdst)[3] = ((const uint4*)ksrc)[3];
-            } else if constexpr (KV_TYPE == 2) {
-                const size_t hidx = (size_t)p * NKVH + kh;
-                const float sc = __half2float(__ldg(glb_kv.k_sc + hidx));
-                const uint32_t h0 = __half_as_ushort(__float2half_rn(0.245094f * sc));
-                const uint32_t h1 = __half_as_ushort(__float2half_rn(0.756005f * sc));
-                const uint32_t h2 = __half_as_ushort(__float2half_rn(1.343909f * sc));
-                const uint32_t h3 = __half_as_ushort(__float2half_rn(2.151945f * sc));
-                const uint32_t p01 = h0 | (h1 << 16);
-                const uint32_t p23 = h2 | (h3 << 16);
-                const uint2 lo = __ldg(reinterpret_cast<const uint2*>(glb_kv.k_lo2 + hidx * 8 + seg * 2));
-                const uint32_t hi = __ldg(glb_kv.k_hi1 + hidx * 4 + seg);
-                uint32_t* kdst32 = reinterpret_cast<uint32_t*>(kdst);
-                auto dec1 = [&](uint32_t l2, uint32_t sg) -> uint32_t {
-                    const uint32_t mm = sg ? l2 : (3u - l2);
-                    const uint32_t pr = (mm & 2u) ? p23 : p01;
-                    const uint32_t mag = (mm & 1u) ? (pr >> 16) : (pr & 0xFFFFu);
-                    return mag ^ ((sg ^ 1u) << 15);
-                };
-                const uint32_t los[2] = {lo.x, lo.y};
-#pragma unroll
-                for (int w = 0; w < 2; ++w) {
-                    const uint32_t lw = los[w];
-                    const uint32_t hw = (w == 0) ? hi : (hi >> 16);
-#pragma unroll
-                    for (int i = 0; i < 16; i += 2) {
-                        const uint32_t a = dec1((lw >> (2 * i)) & 3u, (hw >> i) & 1u);
-                        const uint32_t b = dec1((lw >> (2 * i + 2)) & 3u, (hw >> (i + 1)) & 1u);
-                        kdst32[w * 8 + (i >> 1)] = a | (b << 16);
-                    }
-                }
             } else {
                 const size_t hidx = (size_t)p * NKVH + kh;
                 const float sc = __half2float(__ldg(glb_kv.k_s4 + hidx * 4 + seg));
@@ -726,16 +741,48 @@ k_mg2_attn_tc(
         const int ii  = t_idx >> 2;
         const int seg = t_idx & 3;
         const int d0  = seg * 32;
-        if (ii < cnt) {
+        const bool valid = (ii < cnt);
+        if constexpr (!IS_SWA && KV_TYPE == 2) {
+            const size_t hidx = (size_t)(k0 + ii) * NKVH + kh;
+            if (seg == 0) sVsc[ii] = valid ? __half2float(__ldg(glb_kv.v_sc + hidx)) : 0.0f;
+            const uint2 lo = valid ? __ldg(reinterpret_cast<const uint2*>(glb_kv.v_lo2 + hidx * 8 + seg * 2)) : make_uint2(0u, 0u);
+            const uint32_t hi = valid ? __ldg(glb_kv.v_hi1 + hidx * 4 + seg) : 0u;
+            const uint32_t msk = valid ? 0xFFFFFFFFu : 0u;
+            const uint32_t los[2] = {lo.x, lo.y};
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint32_t lw = los[w];
+                const uint32_t hw = (w == 0) ? hi : (hi >> 16);
+#pragma unroll
+                for (int i = 0; i < 16; i += 2) {
+                    const uint32_t v2 = decode_tq3_pair(tq3_lut, (lw >> (2 * i)) & 0xFu, (hw >> i) & 3u) & msk;
+                    Vs(d0 + w * 16 + i + 0, ii) = __ushort_as_half((uint16_t)v2);
+                    Vs(d0 + w * 16 + i + 1, ii) = __ushort_as_half((uint16_t)(v2 >> 16));
+                }
+            }
+            return;
+        }
+        if (valid) {
             const int p = k0 + ii;
             if constexpr (IS_SWA) {
                 const int slot = p % SWA_RING;
                 const size_t hidx = (size_t)slot * NKVH + kh;
                 if (swa_kv.use_q8) {
-                    const float sc = __half2float(swa_kv.v_sc[hidx * 4 + seg]);
-                    const int8_t* vp = swa_kv.v_q8 + hidx * HD + d0;
+                    const float sc = __half2float(__ldg(swa_kv.v_sc + hidx * 4 + seg));
+                    const uint4* qp = reinterpret_cast<const uint4*>(swa_kv.v_q8 + hidx * HD + d0);
 #pragma unroll
-                    for (int k = 0; k < 32; ++k) Vs(d0 + k, ii) = __float2half_rn((float)vp[k] * sc);
+                    for (int g = 0; g < 2; ++g) {
+                        const uint4 q4 = __ldg(qp + g);
+                        const uint32_t ws[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const uint32_t u = ws[w];
+                            Vs(d0 + g * 16 + w * 4 + 0, ii) = __float2half_rn((float)(int8_t)(u & 0xFFu) * sc);
+                            Vs(d0 + g * 16 + w * 4 + 1, ii) = __float2half_rn((float)(int8_t)((u >> 8) & 0xFFu) * sc);
+                            Vs(d0 + g * 16 + w * 4 + 2, ii) = __float2half_rn((float)(int8_t)((u >> 16) & 0xFFu) * sc);
+                            Vs(d0 + g * 16 + w * 4 + 3, ii) = __float2half_rn((float)(int8_t)(u >> 24) * sc);
+                        }
+                    }
                 } else {
                     const uint4* vsrc = reinterpret_cast<const uint4*>(swa_kv.V + hidx * HD + d0);
 #pragma unroll
@@ -761,32 +808,6 @@ k_mg2_attn_tc(
                         const half2 h2 = *reinterpret_cast<const half2*>(&us[j]);
                         Vs(d0 + g8 * 8 + j * 2 + 0, ii) = __low2half(h2);
                         Vs(d0 + g8 * 8 + j * 2 + 1, ii) = __high2half(h2);
-                    }
-                }
-            } else if constexpr (KV_TYPE == 2) {
-                const size_t hidx = (size_t)p * NKVH + kh;
-                const float sc = __half2float(__ldg(glb_kv.v_sc + hidx));
-                const uint32_t h0 = __half_as_ushort(__float2half_rn(0.245094f * sc));
-                const uint32_t h1 = __half_as_ushort(__float2half_rn(0.756005f * sc));
-                const uint32_t h2 = __half_as_ushort(__float2half_rn(1.343909f * sc));
-                const uint32_t h3 = __half_as_ushort(__float2half_rn(2.151945f * sc));
-                const uint32_t p01 = h0 | (h1 << 16);
-                const uint32_t p23 = h2 | (h3 << 16);
-                const uint2 lo = __ldg(reinterpret_cast<const uint2*>(glb_kv.v_lo2 + hidx * 8 + seg * 2));
-                const uint32_t hi = __ldg(glb_kv.v_hi1 + hidx * 4 + seg);
-                const uint32_t los[2] = {lo.x, lo.y};
-#pragma unroll
-                for (int w = 0; w < 2; ++w) {
-                    const uint32_t lw = los[w];
-                    const uint32_t hw = (w == 0) ? hi : (hi >> 16);
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        const uint32_t l2 = (lw >> (2 * i)) & 3u;
-                        const uint32_t sg = (hw >> i) & 1u;
-                        const uint32_t mm = sg ? l2 : (3u - l2);
-                        const uint32_t pr = (mm & 2u) ? p23 : p01;
-                        const uint16_t mag = (mm & 1u) ? (uint16_t)(pr >> 16) : (uint16_t)pr;
-                        Vs(d0 + w * 16 + i, ii) = __ushort_as_half(mag ^ (uint16_t)((sg ^ 1u) << 15));
                     }
                 }
             } else {
@@ -870,6 +891,18 @@ k_mg2_attn_tc(
             }
         }
 
+        // Apply factored TQ3 K-scale ONCE per key column (outside 128-dim dot product!)
+        if constexpr (!IS_SWA && KV_TYPE == 2) {
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int jj = nt * 8 + tig * 2;
+                const float ks0 = sKsc[jj];
+                const float ks1 = sKsc[jj + 1];
+                s[nt][0] *= ks0; s[nt][2] *= ks0;
+                s[nt][1] *= ks1; s[nt][3] *= ks1;
+            }
+        }
+
         // Apply Tree / Causal / SWA masks (with fast-path skip for 99% of interior tiles!)
         float mb0 = -INFINITY, mb1 = -INFINITY;
         if (k0 >= full_beg && k0 + 32 <= full_end) {
@@ -921,8 +954,16 @@ k_mg2_attn_tc(
             const float e2 = (s[nt][2] == -INFINITY) ? 0.0f : __expf(s[nt][2] - mn1);
             const float e3 = (s[nt][3] == -INFINITY) ? 0.0f : __expf(s[nt][3] - mn1);
             lb0 += e0 + e1; lb1 += e2 + e3;
-            const half2 p01 = __floats2half2_rn(e0, e1);
-            const half2 p23 = __floats2half2_rn(e2, e3);
+            float p0 = e0, p1 = e1, p2 = e2, p3 = e3;
+            if constexpr (!IS_SWA && KV_TYPE == 2) {
+                const int jj = nt * 8 + tig * 2;
+                const float vs0 = sVsc[jj];
+                const float vs1 = sVsc[jj + 1];
+                p0 *= vs0; p2 *= vs0;
+                p1 *= vs1; p3 *= vs1;
+            }
+            const half2 p01 = __floats2half2_rn(p0, p1);
+            const half2 p23 = __floats2half2_rn(p2, p3);
             pa[nt >> 1][(nt & 1) * 2 + 0] = *reinterpret_cast<const uint32_t*>(&p01);
             pa[nt >> 1][(nt & 1) * 2 + 1] = *reinterpret_cast<const uint32_t*>(&p23);
         }
@@ -1007,6 +1048,22 @@ inline void launch_pf_attn_tc(
         nch, M, pos0, nullptr, nullptr);
 }
 
+template <int IS_SWA, int KV_TYPE>
+inline void launch_verify_attn_tc(
+    cudaStream_t st, dim3 grid,
+    const half* q_in, SwaKv swa_kv, GlobalKv glb_kv,
+    float* part_m, float* part_l, float* part_o,
+    int nch, int M, const int32_t* d_pos, const Tree32* d_tree, const int32_t* d_slot = nullptr) {
+    static bool cfg = false;
+    if (!cfg) {
+        cudaFuncSetAttribute(k_mg2_attn_tc<IS_SWA, KV_TYPE, 1>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        cfg = true;
+    }
+    k_mg2_attn_tc<IS_SWA, KV_TYPE, 1><<<grid, 128, 0, st>>>(
+        q_in, swa_kv, glb_kv, part_m, part_l, part_o, nullptr, nullptr, nullptr,
+        nch, M, 0, d_pos, d_tree, d_slot);
+}
+
 // ---- Fused Attention Split-K Combine + Inverse-Hadamard (if TQ3) + * sigmoid(gate) + o_proj suh + Hadamard-128 -> xrot_o!
 // Grid: dim3(NQH, M), Block: 32 (1 warp per 128-dim head = 1 Hadamard-128 block -> ZERO shared memory!!).
 // Also writes unrotated gated attention output `attn_unrot_f32` ONLY if non-null (when LoRA active on this layer!).
@@ -1017,11 +1074,13 @@ k_mg2_attn_merge_gate_rot(
     const half* __restrict__ o_suh,
     half* __restrict__ o_xrot_f16,
     float* __restrict__ attn_unrot_f32,  // optional (non-null only when LoRA active on L24..L51!)
-    int nch, int split_gate, int M, int inv_had_v, const Tree32* __restrict__ d_tree) {
+    int nch, int split_gate, int M, int inv_had_v, const Tree32* __restrict__ d_tree,
+    const int32_t* __restrict__ d_n_live = nullptr) {
     const int hh   = blockIdx.x;  // 0..31 (each head = 128 dims = exact 1 Hadamard block!)
     const int m    = blockIdx.y;
     if (m >= M) return;
     if (d_tree && m >= d_tree->n_nodes) return;
+    if (d_n_live && m >= *d_n_live) return;
     const int lane = threadIdx.x; // 0..31 (4 contiguous dims: lane*4 .. lane*4+3)
     const int kh   = hh / GQA;
     const int hloc = hh % GQA;
@@ -1331,9 +1390,12 @@ k_mg2_attn_batch_tc(
     __shared__ SmemUnion su;
     __shared__ float sm_m[4][16];
     __shared__ float sm_l[4][16];
+    __shared__ float sKsc[32];
+    __shared__ float sVsc[32];
 
     auto Ks = [&](int ii, int d) -> half& { return su.kv.sK[ii * 136 + d]; };
     auto Vs = [&](int d, int ii) -> half& { return su.kv.sV[d * 40 + ((d >> 4) << 1) + ii]; };
+    const uint32_t tq3_lut = (!IS_SWA && KV_TYPE == 2) ? make_tq3_pair_lut(lane) : 0u;
 
     float m0 = -INFINITY, m1 = -INFINITY;
     float l0 = 0.0f, l1 = 0.0f;
@@ -1344,18 +1406,54 @@ k_mg2_attn_batch_tc(
     auto load_k_tile = [&](int t_idx, int k0, int cnt) {
         const int ii  = t_idx >> 2;
         const int seg = t_idx & 3;
+        const bool valid = (ii < cnt);
         half* kdst = &Ks(ii, seg * 32);
-        if (ii < cnt) {
+        if constexpr (!IS_SWA && KV_TYPE == 2) {
+            const size_t hidx = (size_t)(k0 + ii) * NKVH + kh;
+            if (seg == 0) sKsc[ii] = valid ? __half2float(__ldg(glb_kv.k_sc + hidx)) : 0.0f;
+            const uint2 lo = valid ? __ldg(reinterpret_cast<const uint2*>(glb_kv.k_lo2 + hidx * 8 + seg * 2)) : make_uint2(0u, 0u);
+            const uint32_t hi = valid ? __ldg(glb_kv.k_hi1 + hidx * 4 + seg) : 0u;
+            const uint32_t msk = valid ? 0xFFFFFFFFu : 0u;
+            const uint32_t los[2] = {lo.x, lo.y};
+            uint4* kdst4 = reinterpret_cast<uint4*>(kdst);
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint32_t lw = los[w];
+                const uint32_t hw = (w == 0) ? hi : (hi >> 16);
+                uint4 pk0, pk1;
+                pk0.x = decode_tq3_pair(tq3_lut, (lw >>  0) & 0xFu, (hw >>  0) & 3u) & msk;
+                pk0.y = decode_tq3_pair(tq3_lut, (lw >>  4) & 0xFu, (hw >>  2) & 3u) & msk;
+                pk0.z = decode_tq3_pair(tq3_lut, (lw >>  8) & 0xFu, (hw >>  4) & 3u) & msk;
+                pk0.w = decode_tq3_pair(tq3_lut, (lw >> 12) & 0xFu, (hw >>  6) & 3u) & msk;
+                pk1.x = decode_tq3_pair(tq3_lut, (lw >> 16) & 0xFu, (hw >>  8) & 3u) & msk;
+                pk1.y = decode_tq3_pair(tq3_lut, (lw >> 20) & 0xFu, (hw >> 10) & 3u) & msk;
+                pk1.z = decode_tq3_pair(tq3_lut, (lw >> 24) & 0xFu, (hw >> 12) & 3u) & msk;
+                pk1.w = decode_tq3_pair(tq3_lut, (lw >> 28) & 0xFu, (hw >> 14) & 3u) & msk;
+                kdst4[w * 2 + 0] = pk0;
+                kdst4[w * 2 + 1] = pk1;
+            }
+            return;
+        }
+        if (valid) {
             const int p = k0 + ii;
             if constexpr (IS_SWA) {
                 const int rslot = p % SWA_RING;
                 const size_t hidx = (size_t)rslot * NKVH + kh;
                 if (swa_kv.use_q8) {
-                    const float sc = __half2float(swa_kv.k_sc[hidx * 4 + seg]);
-                    const int8_t* kp = swa_kv.k_q8 + hidx * HD + seg * 32;
+                    const float sc = __half2float(__ldg(swa_kv.k_sc + hidx * 4 + seg));
+                    const uint4* qp = reinterpret_cast<const uint4*>(swa_kv.k_q8 + hidx * HD + seg * 32);
+                    half2* kd2 = reinterpret_cast<half2*>(kdst);
 #pragma unroll
-                    for (int i = 0; i < 32; i += 2)
-                        *reinterpret_cast<half2*>(kdst + i) = __floats2half2_rn((float)kp[i] * sc, (float)kp[i + 1] * sc);
+                    for (int g = 0; g < 2; ++g) {
+                        const uint4 q4 = __ldg(qp + g);
+                        const uint32_t ws[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const uint32_t u = ws[w];
+                            kd2[g * 8 + w * 2 + 0] = __floats2half2_rn((float)(int8_t)(u & 0xFFu) * sc, (float)(int8_t)((u >> 8) & 0xFFu) * sc);
+                            kd2[g * 8 + w * 2 + 1] = __floats2half2_rn((float)(int8_t)((u >> 16) & 0xFFu) * sc, (float)(int8_t)(u >> 24) * sc);
+                        }
+                    }
                 } else {
                     const half* ksrc = swa_kv.K + hidx * HD + seg * 32;
                     ((uint4*)kdst)[0] = ((const uint4*)ksrc)[0]; ((uint4*)kdst)[1] = ((const uint4*)ksrc)[1];
@@ -1365,36 +1463,6 @@ k_mg2_attn_batch_tc(
                 const half* ksrc = glb_kv.k_f16 + ((size_t)p * NKVH + kh) * HD + seg * 32;
                 ((uint4*)kdst)[0] = ((const uint4*)ksrc)[0]; ((uint4*)kdst)[1] = ((const uint4*)ksrc)[1];
                 ((uint4*)kdst)[2] = ((const uint4*)ksrc)[2]; ((uint4*)kdst)[3] = ((const uint4*)ksrc)[3];
-            } else if constexpr (KV_TYPE == 2) {
-                const size_t hidx = (size_t)p * NKVH + kh;
-                const float sc = __half2float(__ldg(glb_kv.k_sc + hidx));
-                const uint32_t h0 = __half_as_ushort(__float2half_rn(0.245094f * sc));
-                const uint32_t h1 = __half_as_ushort(__float2half_rn(0.756005f * sc));
-                const uint32_t h2 = __half_as_ushort(__float2half_rn(1.343909f * sc));
-                const uint32_t h3 = __half_as_ushort(__float2half_rn(2.151945f * sc));
-                const uint32_t p01 = h0 | (h1 << 16);
-                const uint32_t p23 = h2 | (h3 << 16);
-                const uint2 lo = __ldg(reinterpret_cast<const uint2*>(glb_kv.k_lo2 + hidx * 8 + seg * 2));
-                const uint32_t hi = __ldg(glb_kv.k_hi1 + hidx * 4 + seg);
-                uint32_t* kdst32 = reinterpret_cast<uint32_t*>(kdst);
-                auto dec1 = [&](uint32_t l2, uint32_t sg) -> uint32_t {
-                    const uint32_t mm = sg ? l2 : (3u - l2);
-                    const uint32_t pr = (mm & 2u) ? p23 : p01;
-                    const uint32_t mag = (mm & 1u) ? (pr >> 16) : (pr & 0xFFFFu);
-                    return mag ^ ((sg ^ 1u) << 15);
-                };
-                const uint32_t los[2] = {lo.x, lo.y};
-#pragma unroll
-                for (int w = 0; w < 2; ++w) {
-                    const uint32_t lw = los[w];
-                    const uint32_t hw = (w == 0) ? hi : (hi >> 16);
-#pragma unroll
-                    for (int i = 0; i < 16; i += 2) {
-                        const uint32_t a = dec1((lw >> (2 * i)) & 3u, (hw >> i) & 1u);
-                        const uint32_t b = dec1((lw >> (2 * i + 2)) & 3u, (hw >> (i + 1)) & 1u);
-                        kdst32[w * 8 + (i >> 1)] = a | (b << 16);
-                    }
-                }
             } else {
                 const size_t hidx = (size_t)p * NKVH + kh;
                 const float sc = __half2float(__ldg(glb_kv.k_s4 + hidx * 4 + seg));
@@ -1422,16 +1490,48 @@ k_mg2_attn_batch_tc(
         const int ii  = t_idx >> 2;
         const int seg = t_idx & 3;
         const int d0  = seg * 32;
-        if (ii < cnt) {
+        const bool valid = (ii < cnt);
+        if constexpr (!IS_SWA && KV_TYPE == 2) {
+            const size_t hidx = (size_t)(k0 + ii) * NKVH + kh;
+            if (seg == 0) sVsc[ii] = valid ? __half2float(__ldg(glb_kv.v_sc + hidx)) : 0.0f;
+            const uint2 lo = valid ? __ldg(reinterpret_cast<const uint2*>(glb_kv.v_lo2 + hidx * 8 + seg * 2)) : make_uint2(0u, 0u);
+            const uint32_t hi = valid ? __ldg(glb_kv.v_hi1 + hidx * 4 + seg) : 0u;
+            const uint32_t msk = valid ? 0xFFFFFFFFu : 0u;
+            const uint32_t los[2] = {lo.x, lo.y};
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const uint32_t lw = los[w];
+                const uint32_t hw = (w == 0) ? hi : (hi >> 16);
+#pragma unroll
+                for (int i = 0; i < 16; i += 2) {
+                    const uint32_t v2 = decode_tq3_pair(tq3_lut, (lw >> (2 * i)) & 0xFu, (hw >> i) & 3u) & msk;
+                    Vs(d0 + w * 16 + i + 0, ii) = __ushort_as_half((uint16_t)v2);
+                    Vs(d0 + w * 16 + i + 1, ii) = __ushort_as_half((uint16_t)(v2 >> 16));
+                }
+            }
+            return;
+        }
+        if (valid) {
             const int p = k0 + ii;
             if constexpr (IS_SWA) {
                 const int rslot = p % SWA_RING;
                 const size_t hidx = (size_t)rslot * NKVH + kh;
                 if (swa_kv.use_q8) {
-                    const float sc = __half2float(swa_kv.v_sc[hidx * 4 + seg]);
-                    const int8_t* vp = swa_kv.v_q8 + hidx * HD + d0;
+                    const float sc = __half2float(__ldg(swa_kv.v_sc + hidx * 4 + seg));
+                    const uint4* qp = reinterpret_cast<const uint4*>(swa_kv.v_q8 + hidx * HD + d0);
 #pragma unroll
-                    for (int k = 0; k < 32; ++k) Vs(d0 + k, ii) = __float2half_rn((float)vp[k] * sc);
+                    for (int g = 0; g < 2; ++g) {
+                        const uint4 q4 = __ldg(qp + g);
+                        const uint32_t ws[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const uint32_t u = ws[w];
+                            Vs(d0 + g * 16 + w * 4 + 0, ii) = __float2half_rn((float)(int8_t)(u & 0xFFu) * sc);
+                            Vs(d0 + g * 16 + w * 4 + 1, ii) = __float2half_rn((float)(int8_t)((u >> 8) & 0xFFu) * sc);
+                            Vs(d0 + g * 16 + w * 4 + 2, ii) = __float2half_rn((float)(int8_t)((u >> 16) & 0xFFu) * sc);
+                            Vs(d0 + g * 16 + w * 4 + 3, ii) = __float2half_rn((float)(int8_t)(u >> 24) * sc);
+                        }
+                    }
                 } else {
                     const uint4* vsrc = reinterpret_cast<const uint4*>(swa_kv.V + hidx * HD + d0);
 #pragma unroll
@@ -1457,32 +1557,6 @@ k_mg2_attn_batch_tc(
                         const half2 h2 = *reinterpret_cast<const half2*>(&us[j]);
                         Vs(d0 + g8 * 8 + j * 2 + 0, ii) = __low2half(h2);
                         Vs(d0 + g8 * 8 + j * 2 + 1, ii) = __high2half(h2);
-                    }
-                }
-            } else if constexpr (KV_TYPE == 2) {
-                const size_t hidx = (size_t)p * NKVH + kh;
-                const float sc = __half2float(__ldg(glb_kv.v_sc + hidx));
-                const uint32_t h0 = __half_as_ushort(__float2half_rn(0.245094f * sc));
-                const uint32_t h1 = __half_as_ushort(__float2half_rn(0.756005f * sc));
-                const uint32_t h2 = __half_as_ushort(__float2half_rn(1.343909f * sc));
-                const uint32_t h3 = __half_as_ushort(__float2half_rn(2.151945f * sc));
-                const uint32_t p01 = h0 | (h1 << 16);
-                const uint32_t p23 = h2 | (h3 << 16);
-                const uint2 lo = __ldg(reinterpret_cast<const uint2*>(glb_kv.v_lo2 + hidx * 8 + seg * 2));
-                const uint32_t hi = __ldg(glb_kv.v_hi1 + hidx * 4 + seg);
-                const uint32_t los[2] = {lo.x, lo.y};
-#pragma unroll
-                for (int w = 0; w < 2; ++w) {
-                    const uint32_t lw = los[w];
-                    const uint32_t hw = (w == 0) ? hi : (hi >> 16);
-#pragma unroll
-                    for (int i = 0; i < 16; ++i) {
-                        const uint32_t l2 = (lw >> (2 * i)) & 3u;
-                        const uint32_t sg = (hw >> i) & 1u;
-                        const uint32_t mm = sg ? l2 : (3u - l2);
-                        const uint32_t pr = (mm & 2u) ? p23 : p01;
-                        const uint16_t mag = (mm & 1u) ? (uint16_t)(pr >> 16) : (uint16_t)pr;
-                        Vs(d0 + w * 16 + i, ii) = __ushort_as_half(mag ^ (uint16_t)((sg ^ 1u) << 15));
                     }
                 }
             } else {
@@ -1529,6 +1603,13 @@ k_mg2_attn_batch_tc(
                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(kp + 8);
                 mma_f16_16816(s0, s1, s2, s3, q0, q1, q2, q3, b0, b1);
             }
+            if constexpr (!IS_SWA && KV_TYPE == 2) {
+                const int jj = warp * 8 + tig * 2;
+                const float ks0 = sKsc[jj];
+                const float ks1 = sKsc[jj + 1];
+                s0 *= ks0; s2 *= ks0;
+                s1 *= ks1; s3 *= ks1;
+            }
             if (p0 >= c1) { s0 = -INFINITY; s2 = -INFINITY; }
             if (p1 >= c1) { s1 = -INFINITY; s3 = -INFINITY; }
 
@@ -1558,8 +1639,16 @@ k_mg2_attn_batch_tc(
             m0 = mn0; l0 = fmaf(l0, corr0, lb0);
             m1 = mn1; l1 = fmaf(l1, corr1, lb1);
 
-            const half2 p01 = __floats2half2_rn(e0, e1);
-            const half2 p23 = __floats2half2_rn(e2, e3);
+            float pv0 = e0, pv1 = e1, pv2 = e2, pv3 = e3;
+            if constexpr (!IS_SWA && KV_TYPE == 2) {
+                const int jj = warp * 8 + tig * 2;
+                const float vs0 = sVsc[jj];
+                const float vs1 = sVsc[jj + 1];
+                pv0 *= vs0; pv2 *= vs0;
+                pv1 *= vs1; pv3 *= vs1;
+            }
+            const half2 p01 = __floats2half2_rn(pv0, pv1);
+            const half2 p23 = __floats2half2_rn(pv2, pv3);
             const uint32_t pa0 = *reinterpret_cast<const uint32_t*>(&p01);
             const uint32_t pa1 = *reinterpret_cast<const uint32_t*>(&p23);
 #pragma unroll
@@ -1618,6 +1707,21 @@ k_mg2_attn_batch_tc(
         }
         __syncthreads();
     }
+}
+
+template <int IS_SWA, int KV_TYPE>
+inline void launch_batch_attn_tc(
+    cudaStream_t st, dim3 grid,
+    const half* q_in, SwaKv swa_base, GlobalKv glb_base,
+    float* part_m, float* part_l, float* part_o,
+    int nch, const BatchParams* d_bp) {
+    static bool cfg = false;
+    if (!cfg) {
+        cudaFuncSetAttribute(k_mg2_attn_batch_tc<IS_SWA, KV_TYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        cfg = true;
+    }
+    k_mg2_attn_batch_tc<IS_SWA, KV_TYPE><<<grid, 128, 0, st>>>(
+        q_in, swa_base, glb_base, part_m, part_l, part_o, nch, d_bp);
 }
 
 // Fast GPU-to-GPU shared-prefix clone across all 52 layers (Global [0..n_prefix) + SWA [max(0,n_prefix-SWA_WIN)..n_prefix)).
